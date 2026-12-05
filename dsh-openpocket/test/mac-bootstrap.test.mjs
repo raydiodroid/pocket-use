@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { bindMacCommands } from '../lib/mac-bootstrap.js'
+import { apply } from '../lib/index.js'
+
+const url = 'http://127.0.0.1:52389/p/' + 'a'.repeat(64) + '/'
+const signal = () => new AbortController().signal
+function agent(id) {
+  const disposed = new Set()
+  const result = { id, ctx: { on(event, fn) {
+    assert.equal(event, 'agent/disposed')
+    disposed.add(fn)
+    return () => disposed.delete(fn)
+  } } }
+  return Object.assign(result, {dispose() { for (const fn of disposed) fn({agent: result}) }})
+}
+function setup(overrides = {}, deps = {}) {
+  let command, options, opened = 0, listened = 0, closed = 0
+  const ctx = {commands: {register(c) { command = c }}, ...overrides}
+  const mac = bindMacCommands(ctx, {}, '/example/openpocket-mac', {
+    mac: true,
+    async listen(_host, opts) {
+      options = opts; listened++
+      return {url, async close() { closed++ }}
+    },
+    async open(address) { assert.equal(address, url); opened++ },
+    ...deps,
+  })
+  return {mac, command, counts: () => [listened, opened, closed], options: () => options,
+    run: (who, rawInput = '', op = signal()) => command.handler({agent: who, rawInput, signal: op})}
+}
+
+test('Cordis apply registers the eight tools and a late Mac command without a platform or side effects', async () => {
+  let command, register, disposed, host
+  const tools = []
+  apply({
+    tools: {register(t) { tools.push(t) }},
+    inject(services, cb) { if(services[0]==='commands')register=cb; else assert.deepEqual(services,['connection']) },
+    provide(name, value) { assert.equal(name, 'openpocket'); host = value },
+    on(event, cb) { assert.equal(event, 'dispose'); disposed = cb },
+  })
+  assert.equal(tools.length, 8)
+  assert.equal(host.session('sample'), undefined)
+  if (process.platform === 'darwin') {
+    register({commands: {register(c) { command = c }}})
+    assert.equal(command.name, 'pocket')
+    assert.equal(command.recordInput, false)
+  } else assert.equal(register, undefined)
+  const idle = await tools.find(t => t.name === 'pocket_status').execute({}, {agent: {id: 'sample'}, signal: signal()})
+  assert.equal(idle.rtmp, 'stopped')
+  await disposed()
+})
+
+test('commands exclusively bind a panel to the invoking conversation until explicit close or agent disposal', async () => {
+  const a = agent('a'), b = agent('b'), h = setup()
+  assert.deepEqual(h.counts(), [0, 0, 0])
+  const [first, other] = await Promise.all([h.run(a), h.run(b)])
+  assert.equal(first.kind, 'success')
+  assert.equal(other.kind, 'error')
+  assert.deepEqual(h.counts(), [1, 1, 0])
+  assert.equal(h.options().sessionId, a.id)
+  assert.equal(h.options().helperPath, '/example/openpocket-mac')
+  assert.equal((await h.run(a)).kind, 'success')
+  assert.equal((await h.run(b, ' close')).kind, 'error')
+  assert.deepEqual(h.counts(), [1, 2, 0])
+  assert.equal((await h.run(a, ' close ')).kind, 'success')
+  assert.equal((await h.run(b)).kind, 'success')
+  b.dispose()
+  assert.equal((await h.run(a)).kind, 'success')
+  await h.mac.dispose()
+  assert.deepEqual(h.counts(), [3, 4, 3])
+  assert.equal((await h.run(b)).kind, 'error')
+  assert.doesNotMatch(JSON.stringify([first, other]), /127\.0\.0\.1|aaaaaaaa/)
+})
+
+test('connect explicitly probes the exact current DSH model and resolves credentials per provider request', async () => {
+  const a = agent('a')
+  let route = {provider: 'test', model:'alpha'}, calls = 0, keyCalls = 0
+  a.model = { current: () => route }
+  const services = {
+    llm: {async resolveModelInfo(provider, id) { calls++; return {provider, id, inputModalities:['image']} }},
+    credentials: {async resolve(ref) {
+      keyCalls++; assert.equal(ref, 'MOCK_REF')
+      return {value:'synthetic-' + keyCalls}
+    }},
+  }
+  const h = setup({get: key => services[key]})
+  await h.run(a)
+  const platform = h.options()
+  assert.equal(platform.acceptsImages(), false)
+  assert.deepEqual([calls, keyCalls], [0, 0])
+  await platform.prepareSession(signal())
+  assert.equal(platform.acceptsImages(), true)
+  route = {provider:'test', model:'beta'}
+  assert.equal(platform.acceptsImages(), false)
+  services.llm.resolveModelInfo = async () => ({provider: 'test', id:'alpha', inputModalities:['image']})
+  await platform.prepareSession(signal())
+  assert.equal(platform.acceptsImages(), false)
+  services.llm.resolveModelInfo = async () => { throw Error('offline') }
+  await platform.prepareSession(signal())
+  assert.equal(platform.acceptsImages(), false)
+  assert.equal((await platform.resolveCredential('MOCK_REF')).get('authorization'), 'Bearer synthetic-1')
+  assert.equal((await platform.resolveCredential('MOCK_REF')).get('authorization'), 'Bearer synthetic-2')
+  await assert.rejects(platform.resolveCredential('bad/ref'))
+  assert.equal(keyCalls, 2)
+  await h.mac.dispose()
+})
+
+test('a slow provider cannot block GUI control, and user cancellation propagates', async () => {
+  const a = agent('a')
+  a.model = {current: () => ({provider:'test', model:'slow'})}
+  let lookupSignal
+  const h = setup({llm: {resolveModelInfo(_provider, _id, op) {
+    lookupSignal = op
+    return new Promise(() => {})
+  }}})
+  await h.run(a)
+  const service = h.options()
+  // Keep Node's test process alive while the unref'ed AbortSignal timeout expires.
+  const keepAlive = setTimeout(() => {}, 5000)
+  try {
+    await service.prepareSession(signal())
+    assert.ok(lookupSignal.aborted)
+    assert.equal(service.acceptsImages(), false)
+    const cancelled = new AbortController()
+    const pending = service.prepareSession(cancelled.signal)
+    cancelled.abort()
+    await assert.rejects(pending)
+  } finally { clearTimeout(keepAlive); await h.mac.dispose() }
+})
+
+test('browser failures or cancellation close an unused listener without returning its private URL', async () => {
+  const a = agent('a')
+  const errs = setup({}, {async open() { throw Error(url) }})
+  assert.equal((await errs.run(a, ' other-private-input')).kind, 'error')
+  assert.equal((await errs.run(a, '', AbortSignal.abort())).kind, 'error')
+  assert.deepEqual(errs.counts(), [0, 0, 0])
+  const failure = await errs.run(a)
+  assert.equal(failure.kind, 'error')
+  assert.doesNotMatch(failure.text, /127\.0\.0\.1|aaaaaaaa/)
+  assert.deepEqual(errs.counts(), [1, 0, 1])
+  await errs.mac.dispose()
+
+  let mark, resume, closed = 0
+  const listening = new Promise(ok => { mark = ok })
+  const blocked = setup({}, { async listen() {
+    mark()
+    await new Promise(ok => { resume = ok })
+    return {url, async close() { closed++ }}
+  }})
+  const cmd = blocked.run(a)
+  await listening
+  const finishing = blocked.mac.dispose()
+  resume()
+  assert.equal((await cmd).kind, 'error')
+  await finishing
+  assert.equal(closed, 1)
+  assert.deepEqual(blocked.counts(), [0, 0, 0])
+})
+
+test('Cordis strict property lookup uses ctx.get for optional services and awaits the fiber cleanup effect', async () => {
+  let dispose, host, commandRegistration
+  const tools = []
+  const ctx = new Proxy({
+    get: key => key === 'openpocket' ? host : undefined,
+    provide(_name, value) { host = value },
+    tools:{register(t){ tools.push(t) }},
+    effect(setup,label) { assert.equal(label, 'openpocket.close()'); dispose = setup() },
+    on() { return () => {} },
+    inject(_service, fn) { commandRegistration = fn },
+  }, {get(target, prop) {
+    if (!(prop in target)) throw Error('cannot get property without inject: ' + String(prop))
+    return target[prop]
+  }})
+  apply(ctx)
+  assert.equal(tools.length, 8)
+  if (process.platform === 'darwin') assert.equal(typeof commandRegistration, 'function')
+  assert.ok(host.panel)
+  await dispose()
+  assert.equal((await host.panel.handle(new Request('http://127.0.0.1/api/state'))).status, 410)
+})
+
+test('plugin-scope listener survives agent scope disposal and unload of commands closes only its own lease', async () => {
+  let cmd, releaseScope, observation
+  const scope = {
+    commands:{register(value) { cmd = value }},
+    on(event, fn) {
+      assert.equal(event, 'agent/disposed')
+      observation = fn
+      return () => { if (observation === fn) observation = undefined }
+    },
+    effect(setup){ releaseScope = setup() },
+  }
+  let closed = 0
+  const boot = bindMacCommands({inject(_deps, register) { register(scope) }}, {}, undefined, {
+    mac:true, async listen() { return {url, async close() {closed++}} }, async open() {},
+  })
+  const owner = {id:'modelled-agent', ctx:{on() { throw Error('Agent scope will be disposed before dispatch') }}}
+  const run = (rawInput='') => cmd.handler({agent:owner, rawInput, signal:signal()})
+  assert.equal((await run()).kind, 'success')
+  observation({agent:{...owner}})
+  assert.equal((await run()).kind, 'success')
+  assert.equal(closed,0)
+  observation({agent:owner})
+  await run()
+  assert.equal(closed,1)
+  await releaseScope()
+  assert.equal(closed,2)
+  await boot.dispose()
+  assert.equal(closed,2)
+})
+
+test('owner Connection routes open, refocus and release only the matching sidebar lease', async t=>{
+  const routes=new Map(), a=agent('workspace-a'), b=agent('workspace-b')
+  const h=setup({connection:{fetch:{register(route){
+    assert.equal(route.requestBody,'buffered');assert.deepEqual(route.methods,['POST'])
+    routes.set(route.path,route);return async()=>{routes.delete(route.path)}
+  }}},get:key=>key==='agents' ? {get:id=>id===a.id?a:id===b.id?b:undefined} : undefined})
+  t.after(()=>h.mac.dispose())
+  async function request(op,id,revision,abort=new AbortController().signal) {
+    const rpcId=crypto.randomUUID(),endpoint='openpocket/'+op
+    const route=routes.get('/api/'+endpoint)
+    const req=new Request('http://localhost'+route.path,{method:'POST',headers:{'Content-Type':'application/json'},
+      signal:abort,body:JSON.stringify({rpcId,type:'client-request',method:endpoint,payload:{sessionId:id,revision}})})
+    const response=await route.fetch(req)
+    assert.equal(response.headers.get('cache-control'),'no-store')
+    const result=await response.json()
+    assert.equal(result.rpcId,rpcId)
+    return result.result
+  }
+  const wait=(op,id,rev)=>request(op,id,rev)
+  assert.equal(routes.size,3)
+  const watching=wait('watch',a.id,0)
+  await new Promise(resolve=>setImmediate(resolve))
+  const command=await h.run(a)
+  assert.match(command.text,/右侧栏/);assert.ok(!JSON.stringify(command).includes(url))
+  const first=(await watching).value
+  assert.equal(first.action,'open');assert.equal(first.url,url)
+  assert.deepEqual(h.counts(),[1,0,0])
+  const focus=wait('watch',a.id,first.revision)
+  await new Promise(resolve=>setImmediate(resolve))
+  await h.run(a)
+  const second=(await focus).value
+  assert.ok(second.revision>first.revision);assert.equal(second.url,url)
+  assert.equal((await request('start',b.id)).ok,false)
+  const idleTab=wait('watch',b.id,0)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal((await h.run(b,'close')).kind,'success')
+  assert.equal((await idleTab).value.action,'close')
+  await request('release',a.id,first.revision)
+  assert.equal(h.counts()[2],0)
+  const close=wait('watch',a.id,second.revision)
+  await h.run(a,'close')
+  assert.equal((await close).value.action,'close')
+  const guide=(await request('start',b.id)).value
+  assert.equal(guide.url,url);assert.deepEqual(h.counts(),[2,0,1])
+  const disposal=wait('watch',b.id,guide.revision)
+  b.dispose()
+  assert.equal((await disposal).value.action,'close')
+  const again=(await request('start',a.id)).value
+  await request('release',a.id,again.revision);assert.deepEqual(h.counts(),[3,0,3])
+  assert.equal((await request('start','unknown')).ok,false)
+  await h.mac.dispose();assert.equal(routes.size,0)
+})

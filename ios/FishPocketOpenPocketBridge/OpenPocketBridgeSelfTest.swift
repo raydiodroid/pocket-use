@@ -1,0 +1,301 @@
+#if OPENPOCKET_SELF_TEST && os(macOS)
+import Foundation
+import Darwin
+import CoreBluetooth
+import CoreGraphics
+import ImageIO
+
+@main enum OpenPocketBridgeSelfTest {
+    static func testGattTransfers() {
+        let bytes = Data((0..<93).map(UInt8.init))
+        var unacknowledged = PocketATTWrite(frame:bytes,mtu:20,withResponse:false)!
+        var collected = Data()
+        for length in [20,20,20,20,13] {
+            precondition(unacknowledged.next(hasCredit:false) == nil)
+            let chunk = unacknowledged.next(hasCredit:true)!
+            precondition(chunk.count == length)
+            collected.append(chunk)
+        }
+        precondition(collected == bytes && unacknowledged.complete && unacknowledged.chunks == 5 && unacknowledged.mtu == 20 && unacknowledged.bytes == 93 && unacknowledged.next(hasCredit:true) == nil)
+        precondition(!unacknowledged.acknowledge())
+        for length in [1,20,40,93,1023] {
+            let frame = Data(repeating:5,count:length)
+            var acknowledged = PocketATTWrite(frame:frame,mtu:20,withResponse:true)!
+            var received = Data()
+            while let chunk = acknowledged.next(hasCredit:false) {
+                received.append(chunk)
+                precondition(chunk.count <= 20 && !acknowledged.complete)
+                precondition(acknowledged.next(hasCredit:true) == nil && acknowledged.acknowledge())
+                precondition(!acknowledged.acknowledge())
+            }
+            precondition(acknowledged.complete && received == frame)
+        }
+        precondition(PocketATTWrite(frame:bytes,mtu:0,withResponse:false) == nil)
+        precondition(PocketATTWrite(frame:Data(count:1024),mtu:20,withResponse:false) == nil)
+        precondition(PocketNotifyDecision.result(required:true,notifying:true,succeeded:true) == .ready)
+        precondition(PocketNotifyDecision.result(required:true,notifying:true,succeeded:false) == .fail)
+        precondition(PocketNotifyDecision.result(required:true,notifying:false,succeeded:true) == .fail)
+        precondition(PocketNotifyDecision.result(required:false,notifying:false,succeeded:false) == .ignore)
+        precondition(PocketNotifyDecision.result(required:false,notifying:true,succeeded:true) == .ignore)
+        let underlying = NSError(domain:CBATTErrorDomain,code:5,userInfo:[NSLocalizedDescriptionKey:"private fixture"])
+        let safe = nativeErrorFields(PocketBLEFailure(.write,cause:underlying))
+        precondition(safe.count == 2 && safe["code"] as? String == "BLE_WRITE_FAILED" && safe["attStatus"] as? Int == 5)
+        for error in [NSError(domain:"other",code:5),NSError(domain:CBATTErrorDomain,code:256)] {
+            let fields = nativeErrorFields(PocketBLEFailure(.write,cause:error))
+            precondition(fields.count == 1 && fields["code"] as? String == "BLE_WRITE_FAILED")
+        }
+        precondition(nativeErrorFields(underlying) as? [String:String] == ["code":"NATIVE_UNAVAILABLE"])
+
+        func packet(_ cmd:UInt8) -> Data {
+            var data:[UInt8] = [0x55, UInt8(13+register.count), 4]
+            data.append(UInt8(checksum(data[...],initial:0x77,polynomial:0x8c)))
+            data += [2,0x48,1,0,0x40,0,cmd] + register
+            let crc = checksum(data[...],initial:0x3692,polynomial:0x8408)
+            data += [UInt8(truncatingIfNeeded:crc),UInt8(crc>>8)]
+            return Data(data)
+        }
+        let address = "192.168.9.1", valid = packet(0x81)
+        precondition(checkedBLEWrite(valid.base64EncodedString(),receiverAddress:address) == valid)
+        // Verify 02->48 00/81 (flags=0xC0) APP_IDENTITY_RECORD reply is allowed for UDP:9004 1 Hz poll.
+        var idReply:[UInt8] = [0x55, UInt8(13+appIdentityReply.count), 4]
+        idReply.append(UInt8(checksum(idReply[...],initial:0x77,polynomial:0x8c)))
+        idReply += [2,0x48,0x34,0x12,0xc0,0,0x81] + appIdentityReply
+        let idCrc = checksum(idReply[...],initial:0x3692,polynomial:0x8408)
+        idReply += [UInt8(truncatingIfNeeded:idCrc),UInt8(idCrc>>8)]
+        precondition(Frame(idReply).map { allowed($0, receiverAddress: address) } == true)
+        // Verify 04/4C FE 09 bidirectional 180° flip and manual steer 04/14 rate ceiling (<= 25 deg/s).
+        func gimbalFrame(_ cmdId:UInt8,_ payload:[UInt8]) -> Frame {
+            var d:[UInt8] = [0x55, UInt8(13+payload.count), 4]
+            d.append(UInt8(checksum(d[...],initial:0x77,polynomial:0x8c)))
+            d += [2,4,0x31,0,0x40,4,cmdId] + payload
+            let c = checksum(d[...],initial:0x3692,polynomial:0x8408)
+            d += [UInt8(truncatingIfNeeded:c),UInt8(c>>8)]
+            return Frame(d)!
+        }
+        precondition(allowed(gimbalFrame(0x4c,[0xfe,0x09]), receiverAddress: address))
+        precondition(allowed(gimbalFrame(0x4c,[0xfe,0x08]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x4c,[0xfe,0x0a]), receiverAddress: address))
+        // Verify 04/14 hard angular speed bounds: 5..90 deg/s and >=0.2s (2 ticks) motor floor.
+        // 15 deg in 0.2s (75 deg/s) and 15 deg in 3.0s (5 deg/s) are allowed.
+        precondition(allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,2]), receiverAddress: address))
+        precondition(allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,30]), receiverAddress: address))
+        // 15 deg in 0.1s (150 deg/s), 15+10 deg diagonal in 0.2s (>90 deg/s), 5 deg in 0.1s (<0.2s floor),
+        // and 10 deg in 2.1s (<5 deg/s lower bound) are all rejected.
+        precondition(!allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,1]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x14,[0x96,0,0,0,0x64,0,4,2]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x14,[0x32,0,0,0,0,0,4,1]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x14,[0x64,0,0,0,0,0,4,21]), receiverAddress: address))
+        // Verify Round 20 gimbal mode/speed (04/4C, 04/50) and bounded camera controls (02/xx) allowlist.
+        func ctrlFrame(_ rcv:UInt8,_ set:UInt8,_ id:UInt8,_ payload:[UInt8]) -> Frame {
+            var d:[UInt8] = [0x55, UInt8(13+payload.count), 4]
+            d.append(UInt8(checksum(d[...],initial:0x77,polynomial:0x8c)))
+            d += [2,rcv,0x41,0,0x40,set,id] + payload
+            let c = checksum(d[...],initial:0x3692,polynomial:0x8408)
+            d += [UInt8(truncatingIfNeeded:c),UInt8(c>>8)]
+            return Frame(d)!
+        }
+        precondition(allowed(ctrlFrame(4,4,0x4c,[2,8]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(4,4,0x50,[0,4,1,1]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(4,4,0x50,[0,5,1,0]), receiverAddress: address))
+        precondition(!allowed(ctrlFrame(4,4,0x50,[0,5,1,9]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0x01,[1]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0x02,[1]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0x1e,[4,0]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0x2a,[5]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0x2c,[6,56,0,0,0]), receiverAddress: address))
+        precondition(!allowed(ctrlFrame(1,2,0x2c,[6,10,0,0,0]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0x2e,[0x10]), receiverAddress: address))
+        precondition(!allowed(ctrlFrame(1,2,0x2e,[0x20]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0x42,[0x3d]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0xb8,[0x0a,0x4e,0xc8,0x00]), receiverAddress: address))
+        precondition(!allowed(ctrlFrame(1,2,0xb8,[0x0a,0x4e,0xf4,0x01]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0xff,[0,0x15,0,0x0d,0,0,0]), receiverAddress: address))
+        // Verify Pocket 3 ActiveTrack 02/A5 poll and 02/A6 start/stop tracking box bounds.
+        precondition(allowed(ctrlFrame(1,2,0xa5,[0]), receiverAddress: address))
+        precondition(!allowed(ctrlFrame(1,2,0xa5,[1]), receiverAddress: address))
+        let stopTrack = [UInt8](repeating: 0, count: 21)
+        precondition(allowed(ctrlFrame(1,2,0xa6,stopTrack), receiverAddress: address))
+        var badZeroEnable = [UInt8](repeating: 0, count: 21); badZeroEnable[0] = 1
+        precondition(!allowed(ctrlFrame(1,2,0xa6,badZeroEnable), receiverAddress: address))
+        func f32Bytes(_ v: Float) -> [UInt8] {
+            let b = v.bitPattern
+            return [UInt8(b & 0xff), UInt8((b >> 8) & 0xff), UInt8((b >> 16) & 0xff), UInt8((b >> 24) & 0xff)]
+        }
+        let startTrack = [UInt8(1), 0, 0, 1, 0] + f32Bytes(0.5) + f32Bytes(0.5) + f32Bytes(0.25) + f32Bytes(0.3)
+        let minTrack = [UInt8(1), 0, 0, 2, 0] + f32Bytes(0.5) + f32Bytes(0.5) + f32Bytes(0.02) + f32Bytes(0.02)
+        precondition(allowed(ctrlFrame(1,2,0xa6,startTrack), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0xa6,minTrack), receiverAddress: address))
+        let badTrack = [UInt8(1), 0, 0, 1, 0] + f32Bytes(1.5) + f32Bytes(0.5) + f32Bytes(0.25) + f32Bytes(0.3)
+        precondition(!allowed(ctrlFrame(1,2,0xa6,badTrack), receiverAddress: address))
+        precondition(!allowed(ctrlFrame(1,2,0x72,[0]), receiverAddress: address)) // format SD strictly blocked
+        precondition(allowed(ctrlFrame(8,8,0x79,[0]), receiverAddress: address))
+        // Verify FishPocketBridge.validDatagram accepts UDP pktType=5 STA datagrams for all approved STA
+        // coordinates (including 02/A5 and 02/A6 ActiveTrack) and rejects unapproved/BLE-only frames.
+        func staWrap(_ frame: Frame) -> String {
+            let bodyCount = 12 + frame.bytes.count
+            let total = 8 + bodyCount
+            var pkt = [UInt8](repeating: 0, count: total)
+            let sizeField = total | 0x8000
+            pkt[0] = UInt8(sizeField & 0xff); pkt[1] = UInt8((sizeField >> 8) & 0xff)
+            pkt[2] = 0x34; pkt[3] = 0x12 // session
+            pkt[4] = 0x10; pkt[5] = 0x00 // seq
+            pkt[6] = 5 // pktType=5 (command)
+            for i in 0..<7 { pkt[7] ^= pkt[i] }
+            pkt[8] = 0x08; pkt[9] = 0x00 // peerAck
+            pkt[10] = 0x10; pkt[11] = 0x00 // routing seq
+            pkt[16] = 1; pkt[17] = 1
+            for (i, b) in frame.bytes.enumerated() { pkt[20 + i] = b }
+            return Data(pkt).base64EncodedString()
+        }
+        for staFrame in [
+            ctrlFrame(1,2,0xa5,[0]),
+            ctrlFrame(1,2,0xa6,startTrack),
+            ctrlFrame(1,2,0xa6,minTrack),
+            ctrlFrame(1,2,0xa6,stopTrack),
+            gimbalFrame(0x14,[0x96,0,0,0,0,0,4,2]),
+            gimbalFrame(0x4c,[0xfe,0x09]),
+            ctrlFrame(4,4,0x50,[0,5,1,0]),
+            ctrlFrame(1,2,0xb8,[0x0a,0x4e,0xc8,0x00]),
+            ctrlFrame(1,2,0xff,[0,0x15,0,0x0d,0,0,0]),
+            ctrlFrame(8,8,0x79,[0]),
+            Frame(idReply)!,
+        ] {
+            precondition(FishPocketBridge.validDatagram(staWrap(staFrame), address))
+        }
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0xa6,badTrack)), address))
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0xa5,[1])), address))
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x72,[0])), address))
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(7,7,0x45,pairPayload)), address))
+        var broken = valid; broken[broken.count-1] ^= 1
+        for invalid in [packet(0x82), broken, Data(count:1024)] {
+            precondition(checkedBLEWrite(invalid.base64EncodedString(),receiverAddress:address) == nil)
+        }
+        let id = UUID()
+        precondition(PocketCandidate(id:id,advertisedName:nil,cachedName:nil,hasFFF0:false,rssi:-42,selected:id) != nil)
+        precondition(PocketCandidate(id:UUID(),advertisedName:"Pocket 3",cachedName:nil,hasFFF0:true,rssi:-42,selected:id) == nil)
+    }
+    static func main() throws {
+        guard CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) else { exit(2) }
+        testGattTransfers()
+        let raw = Data([0x55,0x15,4,0xa9,2,4,0x55,0x70,0x40,4,0x14,0x32,0,0,0,0,0,4,10,1,0x46])
+        var channels = PocketNotificationChannels(), arm = PocketArmGate()
+        precondition(channels.receive("FFF4", raw.prefix(3)).isEmpty)
+        precondition(channels.receive("FFF5", raw.prefix(8)).isEmpty)
+        precondition(channels.receive("FFF4", raw.dropFirst(3)).first?.bytes == Array(raw))
+        precondition(channels.receive("FFF5", raw.dropFirst(8)).first?.bytes == Array(raw))
+        precondition(!arm.begin(connected:false) && !arm.confirmed)
+        precondition(arm.begin(connected:true) && !arm.confirmed)
+        precondition(!arm.acknowledge(channel:"FFF5",success:true))
+        precondition(!arm.acknowledge(channel:"FFF4",success:false))
+        precondition(arm.begin(connected:true) && arm.acknowledge(channel:"FFF4",success:true))
+        precondition(!matchesPublisher("192.168.9.3",selected:"192.168.9.2"))
+        precondition(!matchesPublisher("192.168.9.2",selected:nil))
+        precondition(matchesPublisher("192.168.9.2",selected:"192.168.9.2"))
+        let peer = "192.168.9.2"
+        precondition(permitsStaPeer(peer,configured:nil,confirmed:peer,piped:true,publishing:true))
+        precondition(!permitsStaPeer(peer,configured:nil,confirmed:"192.168.9.3",piped:true,publishing:true))
+        precondition(!permitsStaPeer(peer,configured:nil,confirmed:peer,piped:true,publishing:false))
+        precondition(!permitsStaPeer(peer,configured:nil,confirmed:peer,piped:false,publishing:true))
+        precondition(!permitsStaPeer(peer,configured:"192.168.9.3",confirmed:peer,piped:true,publishing:true))
+        let queue = PocketMediaQueue(capacity:2)
+        for i in 0..<4 {
+            _ = queue.offer(PocketMediaEvent(name:"frame",data:[:],at:Double(i)))
+            _ = queue.offer(PocketMediaEvent(name:"camera",data:[:],at:Double(i)))
+        }
+        var items = [PocketMediaEvent]()
+        while let item = queue.next() { items.append(item) }
+        precondition(items.filter{$0.name == "frame"}.map(\.at) == [3])
+        precondition(items.filter{$0.name == "camera"}.map(\.at) == [2,3])
+        precondition(items.first?.data["dropped"] as? Int == 2)
+        let pixels = (0..<144).map(UInt8.init)
+        precondition(pixels.withUnsafeBufferPointer { pocketLuma($0.baseAddress!,width:16,height:9,stride:16) } == pixels)
+        var reasm = PocketUDPMediaReassembler()
+        let hdr1: [UInt8] = [0,0,1,0xff, 10,0,0,0, 0,0,0,0,0,0,0,0]
+        precondition(reasm.push([1,2,3]) == nil) // ignores orphan continuation before start marker
+        precondition(reasm.push(hdr1 + [0,0,0,1,0x67,0x42]) == nil)
+        precondition(reasm.push([0,0,1,0x68,0xce]) == nil)
+        let flushed = reasm.push(hdr1 + [0,0,0,1,0x65,0x88])
+        precondition(flushed == [0,0,0,1,0x67,0x42,0,0,1,0x68,0xce])
+        let nalus = splitAnnexBNALUs(flushed!)
+        precondition(nalus.count == 2 && nalus[0] == [0x67,0x42] && nalus[1] == [0x68,0xce])
+        // Verify pocketCrop produces a valid JPEG for valid normalized ROI and rejects invalid boxes.
+        let sampleCtx = CGContext(data:nil,width:160,height:90,bitsPerComponent:8,bytesPerRow:160*4,
+                                  space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+        sampleCtx.setFillColor(red:0.2,green:0.5,blue:0.8,alpha:1)
+        sampleCtx.fill(CGRect(x:0,y:0,width:160,height:90))
+        let sampleImg = sampleCtx.makeImage()!
+        let sampleData = NSMutableData()
+        let sampleDst = CGImageDestinationCreateWithData(sampleData,"public.jpeg" as CFString,1,nil)!
+        CGImageDestinationAddImage(sampleDst,sampleImg,nil)
+        precondition(CGImageDestinationFinalize(sampleDst))
+        let sampleB64 = (sampleData as Data).base64EncodedString()
+        let cropped = pocketCrop(["jpeg":sampleB64,"x":0.25,"y":0.2,"width":0.5,"height":0.5])
+        precondition(cropped != nil && cropped!.starts(with:[0xff,0xd8]))
+        precondition(pocketCrop(["jpeg":sampleB64,"x":0.8,"y":0.2,"width":0.5,"height":0.5]) == nil)
+        precondition(pocketCrop(["jpeg":sampleB64,"x":0.1,"y":0.1,"width":0.01,"height":0.5]) == nil)
+        try testRound6Rtmp()
+        // Fixed RTMP publish and FLV media tags from the independent Gate 0 reference encoder.
+        let bytes = Data(base64Encoded:"AwAAAAAAIxQAAAAAAgAHY29ubmVjdAA/8AAAAAAAAAMAA2FwcAIABGxpdmUAAAkDAAAAAAAZFAAAAAACAAxjcmVhdGVTdHJlYW0AQAAAAAAAAAAFAwAAAAAAJBQBAAAAAgAHcHVibGlzaAAAAAAAAAAAAAUCAAZwb2NrZXQCAARsaXZlBgAAAAAABgkBAAAAFwEAAAABBAAAAAAAAwgBAAAArwEC")!
+        var response = Data(), kinds = [Int]()
+        let receiver = RTMPPublisher(send:{response = $0}, media:{kind,_,_ in kinds.append(kind)})
+        try receiver.feed(Data([3])+Data(repeating:0,count:1536))
+        try receiver.feed(Data(response[1..<1537]))
+        for byte in bytes { try receiver.feed(Data([byte])) }
+        precondition(receiver.published && kinds == [9,8])
+
+        let cameraID = UUID()
+        let candidate = PocketCandidate(id:cameraID,advertisedName:nil,cachedName:"DJI Osmo Pocket 3",
+                                        hasFFF0:false,rssi:-41)!
+        precondition(candidate.scanResult["rssi"] as? Int == -41 && candidate.scanResult["id"] as? String == cameraID.uuidString)
+        let unknownRSSI = PocketCandidate(id:cameraID,advertisedName:"HG212",cachedName:nil,hasFFF0:true,rssi:127)!
+        precondition(unknownRSSI.scanResult["rssi"] is NSNull)
+        precondition(PocketCandidate(id:cameraID,advertisedName:"Other device",cachedName:nil,hasFFF0:false,rssi:-33) == nil)
+        precondition(PocketCandidate(id:cameraID,advertisedName:nil,cachedName:nil,hasFFF0:true,rssi:-33)?.name == "FFF0 设备")
+        let lease = try FishPocketBridge.embedded(deviceID:nil,address:nil)
+        defer { lease.bridge.close(); Darwin.close(lease.nodeFD) }
+        let file = FileHandle(fileDescriptor:lease.nodeFD,closeOnDealloc:false)
+        func rpc(_ file:FileHandle,_ request:[String:Any]) throws -> [String:Any] {
+            try file.write(contentsOf:JSONSerialization.data(withJSONObject:request)+Data([10]))
+            var line = Data()
+            while line.last != 10 && line.count < 4096 {
+                var fd = pollfd(fd:file.fileDescriptor,events:Int16(POLLIN),revents:0)
+                guard poll(&fd,1,2000)>0, let bytes = try file.read(upToCount:1), bytes.count == 1 else { throw BridgeFault.closed }
+                line.append(bytes)
+            }
+            return try JSONSerialization.jsonObject(with:line) as! [String:Any]
+        }
+        let hello = try rpc(file,["v":1,"kind":"auth","token":lease.token])
+        let denied = ["ble.connect","ble.arm","ble.write","rtmp.listen","mic.open","audio.begin","rtmp.pipeOpenSta","ble.scan"]
+        for (index,method) in denied.enumerated() {
+            // Nonempty scan args also fail admission before any real scanner is created.
+            let reply = try rpc(file,["v":1,"kind":"call","id":index+1,"method":method,"args":["id":cameraID.uuidString],
+                    "epoch":hello["epoch"]!, "expires":Int64(Date().timeIntervalSince1970*1000)+5000])
+            precondition(reply["ok"] as? Bool == false)
+            precondition(reply["value"] is NSNull && reply["error"] as? [String:String] == ["code":"NATIVE_REJECTED"])
+        }
+        let stopped = try rpc(file,["v":1,"kind":"call","id":denied.count+1,"method":"stop","args":[:],
+            "epoch":hello["epoch"]!, "expires":Int64(Date().timeIntervalSince1970*1000)+5000])
+        precondition(stopped["ok"] as? Bool == true)
+        let bound = try FishPocketBridge.embedded(deviceID:cameraID.uuidString,address:"192.168.9.1")
+        defer { bound.bridge.close(); Darwin.close(bound.nodeFD) }
+        let fd = FileHandle(fileDescriptor:bound.nodeFD,closeOnDealloc:false)
+        let ready = try rpc(fd,["v":1,"kind":"auth","token":bound.token])
+        precondition(ready["clockProbe"] as? Bool == true)
+        let probe=UUID().uuidString
+        let pong=try rpc(fd,["v":1,"kind":"ping","probe":probe,"epoch":ready["epoch"]!,
+            "expires":Int64(Date().timeIntervalSince1970*1000)+5000])
+        precondition(pong["kind"] as? String == "pong" && pong["probe"] as? String == probe)
+        precondition((pong["atMs"] as! Double) >= (ready["atMs"] as! Double))
+        // Both operations fail before instantiating CBCentralManager.
+        for (index,op) in ["ble.arm","ble.write"].enumerated() {
+            let args:[String:Any] = op == "ble.arm" ? [:] : ["bytes":"malformed-input"]
+            let failure = try rpc(fd,["v":1,"kind":"call","id":index+1,"method":op,"args":args,
+                "epoch":ready["epoch"]!, "expires":Int64(Date().timeIntervalSince1970*1000)+5000])
+            let code = op == "ble.arm" ? "BLE_DISCONNECTED" : "NATIVE_REJECTED"
+            precondition(failure["ok"] as? Bool == false && failure["value"] is NSNull)
+            precondition(failure["error"] as? [String:String] == ["code":code])
+        }
+        print("PASS selected UUID, required FFF4/optional FFF5, MTU/pacing, arm ACK, safe IPC errors, RTMP/FLV and bounded media")
+    }
+}
+#endif

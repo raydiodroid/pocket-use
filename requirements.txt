@@ -1,0 +1,6 @@
+# Optional runtime dependencies, not installed by project setup.
+# Versions observed in the original environment:
+bleak==3.0.2
+pyusb==1.3.1
+pycryptodome==4.3.0
+# External tools for selected scripts: ffmpeg, ffprobe, libusb.

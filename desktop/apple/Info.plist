@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.openpocket.desktop.bridge</string>
+<key>CFBundleName</key><string>OpenPocket Bridge</string>
+<key>NSBluetoothAlwaysUsageDescription</key><string>连接你为 DSH 选择的 Pocket 3。</string>
+<key>NSMicrophoneUsageDescription</key><string>在你启用本机或耳机麦克风时接收语音。</string>
+<key>NSLocalNetworkUsageDescription</key><string>在指定局域网地址接收 Pocket 3 音视频。</string>
+</dict></plist>

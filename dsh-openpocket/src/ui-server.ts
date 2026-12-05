@@ -1,0 +1,913 @@
+import type { HardwareBridge, UiAction, ViewState } from './bridge.js'
+import { motionLimits } from './commands.js'
+import type { CameraColorProfile, CameraExposureMode, CameraIso, GimbalMode, GimbalSpeed, GimbalWorkModeRequest } from './commands.js'
+import type {
+  CameraControlInput, ControlCommandResult, GimbalSettingsInput, PresetSlot, TrackingState, TrackSubjectInput,
+} from './index.js'
+import { createDiagnosticLog } from './diagnostic-log.js'
+import type { DiagnosticLog } from './diagnostic-log.js'
+import { validateStreamConfig } from './livestream.js'
+import { publicDiagnostic, startupFailure } from './startup-diagnostics.js'
+import type { DiagnosticCode, PublicDiagnostic, StartupError } from './startup-diagnostics.js'
+import { pickerNetworks, validWifiSsid } from './wifi-networks.js'
+import type { PanelWifiNetwork, PanelWifiPicker } from './wifi-networks.js'
+export type { PanelWifiNetwork } from './wifi-networks.js'
+
+export interface PanelImage {
+  bytes: Uint8Array
+  type: 'image/jpeg' | 'image/png' | 'image/webp'
+}
+
+export interface PanelOptions {
+  /** Resolve only a host-managed expression or card that is currently displayed. */
+  readImage?(ref: string, signal: AbortSignal): Promise<PanelImage | null>
+  diagnostics?: DiagnosticLog
+}
+
+export interface PanelConnectInput {
+  deviceId: string
+  localAddress: string
+  networkMode?: 'sta' | 'ap'
+  autoSwitchWifi?: boolean
+  restoreSsid?: string
+  ssid: string
+  password: string
+  useKeychainPassword?: boolean
+  useSavedWifi?: boolean
+  rememberWifi?: boolean
+  resolution: '480p'|'720p'
+  controlRoute: 'ble'|'sta'
+  publisher?: string
+  requireNewPairing: boolean
+  maximumDelayMs?: number
+}
+export interface LocalStreamStatus {
+  enabled: boolean
+  port: number
+  mjpegUrl: string | null
+  snapshotUrl: string | null
+  wavUrl: string | null
+  pcmUrl: string | null
+  videoClients: number
+  audioClients: number
+  hasVideo: boolean
+  audioRateHz: number | null
+  audioChannels: number | null
+}
+export interface SavedWifiMeta {
+  ssid: string
+  hasPassword: boolean
+  savedAt: string
+}
+export interface DebugAccessStatus {
+  enabled: boolean
+  expiresAt: string | null
+  ttlMinutes: number
+  leaseFile: string | null
+}
+export interface PanelConnectionController {
+  interfaces(): Promise<readonly {name:string; address:string}[]>
+  wifiNetworks?(): Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
+  scan(): Promise<readonly {id:string; name:string; rssi:number|null}[]>
+  connect(input: PanelConnectInput): Promise<void>
+  stop(): Promise<void>
+  getLocalStream?(): LocalStreamStatus
+  setLocalStream?(options: { enabled: boolean; port?: number }): Promise<LocalStreamStatus>
+  getDebugAccess?(): DebugAccessStatus
+  setDebugAccess?(options: { enabled: boolean; ttlMinutes?: number }): Promise<DebugAccessStatus>
+  getSavedWifi?(): SavedWifiMeta | null
+  clearSavedWifi?(): Promise<void>
+}
+export type PanelProgress = 'idle'|'scanning'|'connecting'|'keychain'|'ap-prepare'|'wifi-switch'|'arming'|'pair-request'|'pairing'|'entering'|'wifi'|'rtmp'|'starting'|'waiting'|'connected'|'stopping'|'error'
+export interface PanelAttitude {
+  yawDeg: number
+  pitchDeg: number
+  rollDeg: number
+  blocked: boolean
+  limit: boolean
+}
+export interface PanelDeviceTelemetry {
+  batteryPercent: number | null
+  temperatureC: number | null
+  overheat: boolean | null
+  voltageMv: number | null
+  currentMa: number | null
+  gimbalMode: GimbalMode | null
+  yawRelativeDeg: number | null
+  recording: boolean | null
+  playback: boolean | null
+  captureMode: string | null
+  sdPresent: boolean | null
+  sdFreeMb?: number | null
+  sdTotalMb?: number | null
+  presets: readonly PresetSlot[]
+  tracking?: TrackingState | null
+  rotationSpeedDegPerSec?: number
+}
+export interface PanelTelemetry { dbfs?: number | null; attitude?: PanelAttitude | null; device?: PanelDeviceTelemetry | null }
+export type PanelDeviceControlRequest =
+  | { scope: 'gimbal'; input: GimbalSettingsInput }
+  | { scope: 'camera'; input: CameraControlInput }
+  | { scope: 'tracking'; input: TrackSubjectInput }
+export type PanelDeviceControlHandler = (req: PanelDeviceControlRequest, signal: AbortSignal) => Promise<ControlCommandResult>
+
+const startingStages: readonly PanelProgress[] = ['connecting','keychain','ap-prepare','wifi-switch','arming','pair-request','pairing','entering','wifi','rtmp','starting','waiting']
+const cameraId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const connectionPaths = new Set(['/api/interfaces','/api/wifi-networks','/api/scan','/api/connect','/api/stop','/api/confirm-publisher','/api/diagnostics','/api/diagnostics/clear','/api/local-stream','/api/debug-access','/api/saved-wifi','/api/device-control'])
+
+const allowedIsoValues: readonly CameraIso[] = ['auto', 50, 100, 200, 400, 800, 1600, 3200, 6400]
+function parseDeviceControlPayload(data: Record<string, unknown>): PanelDeviceControlRequest | null {
+  const scope = data.scope
+  if (scope === 'gimbal') {
+    const keys = Object.keys(data)
+    if (keys.some(k => !['epoch', 'scope', 'mode', 'speed', 'preset', 'rotationSpeedDegPerSec'].includes(k))) return null
+    const input: GimbalSettingsInput = {}
+    if (data.mode !== undefined) {
+      if (!['follow', 'tilt_locked', 'fpv', 'lock'].includes(String(data.mode))) return null
+      input.mode = data.mode as GimbalWorkModeRequest
+    }
+    if (data.speed !== undefined) {
+      if (!['slow', 'default', 'fast'].includes(String(data.speed))) return null
+      input.speed = data.speed as GimbalSpeed
+    }
+    if (data.rotationSpeedDegPerSec !== undefined) {
+      if (typeof data.rotationSpeedDegPerSec !== 'number' || !Number.isFinite(data.rotationSpeedDegPerSec) ||
+          data.rotationSpeedDegPerSec < motionLimits.minDegreesPerSecond ||
+          data.rotationSpeedDegPerSec > motionLimits.maxDegreesPerSecond) return null
+      input.rotationSpeedDegPerSec = Math.round(data.rotationSpeedDegPerSec * 10) / 10
+    }
+    if (data.preset !== undefined) {
+      const p = data.preset as Record<string, unknown>
+      if (!p || typeof p !== 'object' || Array.isArray(p)) return null
+      if (Object.keys(p).some(k => k !== 'action' && k !== 'slot')) return null
+      if (!['save', 'goto', 'clear'].includes(String(p.action)) || !['A', 'B', 'C'].includes(String(p.slot))) return null
+      input.preset = { action: p.action as 'save' | 'goto' | 'clear', slot: p.slot as PresetSlot }
+    }
+    return input.mode || input.speed || input.rotationSpeedDegPerSec !== undefined || input.preset ? { scope: 'gimbal', input } : null
+  }
+  if (scope === 'camera') {
+    const keys = Object.keys(data)
+    const allowed = ['epoch', 'scope', 'zoom', 'medTele', 'exposureMode', 'ev', 'iso', 'whiteBalance', 'color', 'action']
+    if (keys.some(k => !allowed.includes(k))) return null
+    const input: CameraControlInput = {}
+    if (data.zoom !== undefined) {
+      if (typeof data.zoom !== 'number' || !Number.isFinite(data.zoom) || data.zoom < 1 || data.zoom > 4) return null
+      input.zoom = data.zoom
+    }
+    if (data.medTele !== undefined) {
+      if (typeof data.medTele !== 'boolean') return null
+      input.medTele = data.medTele
+    }
+    if (data.exposureMode !== undefined) {
+      if (data.exposureMode !== 'auto' && data.exposureMode !== 'manual') return null
+      input.exposureMode = data.exposureMode as CameraExposureMode
+    }
+    if (data.ev !== undefined) {
+      if (typeof data.ev !== 'number' || !Number.isFinite(data.ev) || data.ev < -3 || data.ev > 3) return null
+      input.ev = data.ev
+    }
+    if (data.iso !== undefined) {
+      if (!allowedIsoValues.includes(data.iso as CameraIso)) return null
+      input.iso = data.iso as CameraIso
+    }
+    if (data.whiteBalance !== undefined) {
+      if (data.whiteBalance === 'auto') input.whiteBalance = 'auto'
+      else if (typeof data.whiteBalance === 'number' && Number.isFinite(data.whiteBalance) &&
+               data.whiteBalance >= 2000 && data.whiteBalance <= 10000) input.whiteBalance = data.whiteBalance
+      else return null
+    }
+    if (data.color !== undefined) {
+      if (!['normal', 'hlg', 'dlog_m'].includes(String(data.color))) return null
+      input.color = data.color as CameraColorProfile
+    }
+    if (data.action !== undefined) {
+      if (!['photo', 'record_start', 'record_stop'].includes(String(data.action))) return null
+      input.action = data.action as 'photo' | 'record_start' | 'record_stop'
+    }
+    return Object.keys(input).length ? { scope: 'camera', input } : null
+  }
+  if (scope === 'tracking') {
+    const keys = Object.keys(data)
+    if (keys.some(k => !['epoch', 'scope', 'action', 'centerX', 'centerY', 'width', 'height'].includes(k))) return null
+    if (data.action === 'stop' || data.action === 'status') {
+      return { scope: 'tracking', input: { action: data.action } }
+    }
+    if (data.action === 'start') {
+      const { centerX, centerY, width, height } = data
+      if (typeof centerX !== 'number' || typeof centerY !== 'number' ||
+          typeof width !== 'number' || typeof height !== 'number' ||
+          ![centerX, centerY, width, height].every(Number.isFinite) ||
+          centerX < 0 || centerX > 1 || centerY < 0 || centerY > 1 ||
+          width < 0.02 || width > 1 || height < 0.02 || height > 1) return null
+      return { scope: 'tracking', input: { action: 'start', centerX, centerY, width, height } }
+    }
+    return null
+  }
+  return null
+}
+
+function privateAddress(value:unknown): value is string {
+  if (typeof value !== 'string') return false
+  try {
+    validateStreamConfig({receiver:value, ssid:'_', password:'', resolution:'480p'})
+    return true
+  } catch { return false }
+}
+
+function validConnection(data:Record<string,unknown>, candidates:Set<string>): PanelConnectInput|null {
+  const keys = ['generation','scanGeneration','deviceId','localAddress','networkMode','autoSwitchWifi','restoreSsid','ssid','password','useKeychainPassword','useSavedWifi','rememberWifi','resolution','controlRoute','publisher','requireNewPairing','maximumDelayMs']
+  const {deviceId,localAddress,networkMode,autoSwitchWifi,restoreSsid,ssid,password,useKeychainPassword,useSavedWifi,rememberWifi,resolution,controlRoute,publisher,requireNewPairing,maximumDelayMs} = data
+  const mode = networkMode === undefined ? 'sta' : networkMode
+  const autoSwitch = autoSwitchWifi === true
+  if (Object.keys(data).some(k=>!keys.includes(k)) || typeof deviceId!=='string' || !candidates.has(deviceId) ||
+      typeof localAddress!=='string' || (mode !== 'sta' && mode !== 'ap') ||
+      (autoSwitchWifi!==undefined && typeof autoSwitchWifi!=='boolean') ||
+      (restoreSsid!==undefined && (typeof restoreSsid!=='string' || (restoreSsid!=='' && !validWifiSsid(restoreSsid)))) ||
+      (autoSwitch && mode !== 'ap') ||
+      typeof ssid!=='string' || typeof password!=='string' ||
+      (useKeychainPassword!==undefined && typeof useKeychainPassword!=='boolean') ||
+      (useSavedWifi!==undefined && typeof useSavedWifi!=='boolean') ||
+      (rememberWifi!==undefined && typeof rememberWifi!=='boolean') ||
+      (mode === 'ap' && (useKeychainPassword===true || useSavedWifi===true || rememberWifi===true || ssid!=='' || password!=='')) ||
+      (mode === 'sta' && useKeychainPassword===true && useSavedWifi===true) ||
+      (mode === 'sta' && useKeychainPassword===true && (password!=='' || !validWifiSsid(ssid))) ||
+      (mode === 'sta' && useSavedWifi===true && (password!=='' || !validWifiSsid(ssid))) ||
+      (resolution!=='480p' && resolution!=='720p') || (controlRoute!=='ble' && controlRoute!=='sta') ||
+      (publisher!==undefined && (!privateAddress(publisher) || (localAddress !== '' && publisher === localAddress))) || typeof requireNewPairing!=='boolean' ||
+      (maximumDelayMs!==undefined && (typeof maximumDelayMs!=='number' || !Number.isFinite(maximumDelayMs) || maximumDelayMs<1 || maximumDelayMs>60000))) return null
+  const receiverToCheck = autoSwitch && localAddress === '' ? '192.168.2.2' : localAddress
+  try { validateStreamConfig({receiver:receiverToCheck,networkMode:mode,ssid,password,resolution}) } catch { return null }
+  return {deviceId,localAddress,ssid,password,resolution,controlRoute,requireNewPairing,
+    ...(networkMode===undefined?{}:{networkMode:mode}),
+    ...(autoSwitchWifi===undefined?{}:{autoSwitchWifi}),
+    ...(restoreSsid===undefined?{}:{restoreSsid}),
+    ...(useKeychainPassword===undefined?{}:{useKeychainPassword}),
+    ...(useSavedWifi===undefined?{}:{useSavedWifi}),
+    ...(rememberWifi===undefined?{}:{rememberWifi}),
+    ...(publisher===undefined?{}:{publisher}), ...(maximumDelayMs===undefined?{}:{maximumDelayMs})}
+}
+
+async function readPost(req:Request, limit:number):Promise<Record<string,unknown>|Response> {
+  if (req.method !== 'POST') return response(405)
+  if (req.headers.get('X-OpenPocket-Action') !== '1' || req.headers.get('Content-Type')?.split(';')[0] !== 'application/json') return response(415)
+  const reader=req.body?.getReader()
+  if (!reader) return response(400)
+  const bytes=new Uint8Array(limit)
+  let size=0
+  try {
+    while (true) {
+      const {value,done}=await reader.read()
+      if (done) break
+      if (value.length > limit-size) {
+        void reader.cancel().catch(()=>{})
+        return response(413)
+      }
+      bytes.set(value,size)
+      size+=value.length
+    }
+    const obj:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,size)))
+    return obj && typeof obj==='object' && !Array.isArray(obj) ? obj as Record<string,unknown> : response(400)
+  } catch { return response(400) }
+  finally { bytes.fill(0); reader.releaseLock() }
+}
+
+const actions: ReadonlySet<UiAction> = new Set([
+  'emergencyStop', 'mute', 'startWatch', 'stopWatch', 'center', 'interrupt', 'toggleLayout', 'togglePreview',
+  'nudgeLeft', 'nudgeRight', 'nudgeUp', 'nudgeDown',
+  'steerLeft', 'steerRight', 'steerUp', 'steerDown', 'steerStop', 'selfie',
+  'inputCamera', 'inputUser', 'inputBoth', 'profile480', 'profile720',
+])
+const assetFiles = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']], ['/panel.css', ['panel.css', 'text/css; charset=utf-8']],
+  ['/panel.mjs', ['panel.mjs', 'text/javascript; charset=utf-8']],
+])
+const baseHeaders = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' dsh-app://app http://127.0.0.1:* http://localhost:*",
+}
+
+function response(status: number, body: BodyInit | null = null, type = 'text/plain; charset=utf-8') {
+  return new Response(body, { status, headers: { ...baseHeaders, 'Content-Type': type } })
+}
+
+function json(value: unknown, status=200) {
+  return response(status, JSON.stringify(value), 'application/json')
+}
+
+function initialView(): ViewState {
+  return { muted: false, watching: false, layout: 'embodied', previewVisible: true, subtitle: '',
+    expressionImage: null, cardImage: null, previewId: null, ble: 'disconnected', sta: 'disconnected',
+    rtmp: 'stopped', dsh: 'disconnected', model: 'unknown', activeInputs: [], inputMode: 'camera_mic', profile: '480p' }
+}
+
+/** One display for one mounted conversation. Creating it opens no listener or device. */
+export function createPocketPanel(options: PanelOptions = {}) {
+  const diagnostics = options.diagnostics ?? createDiagnosticLog()
+  let view = initialView()
+  let epoch = 0, revision = 0, artVersion = 0, previewVersion = 0
+  let closed = false, halted = false
+  let preview: Uint8Array | undefined
+  let lastPreviewAt = -Infinity
+  const input = new Set<(action: UiAction) => void>()
+  const viewers = new Set<{ push(): void; end(): void }>()
+  const assets = new Map<string, string>()
+  const encoder = new TextEncoder()
+  let connection:PanelConnectionController|undefined
+  let generation=0, scanGeneration=0, stage:PanelProgress='idle', connecting=false
+  let connectionError:StartupError|undefined
+  type ConnectionListener=(stage:PanelProgress,error?:PublicDiagnostic)=>void
+  const connectionListeners=new Set<ConnectionListener>()
+  let stopping:Promise<void>|undefined
+  let pendingPublisher:{address:string; settle:(confirmed:boolean)=>void}|undefined
+  const candidates=new Set<string>()
+  let liveCandidates:{id:string;name:string;rssi:number|null}[]=[]
+  let dbfs:number|null=null, attitude:PanelAttitude|null=null, device:PanelDeviceTelemetry|null=null
+  let deviceControl:PanelDeviceControlHandler|undefined
+  let localStream:LocalStreamStatus|undefined
+  let debugAccess:DebugAccessStatus|undefined
+  let savedWifi:SavedWifiMeta|null|undefined
+  let telemetryTimer:ReturnType<typeof setTimeout>|undefined
+  let diagTimer:ReturnType<typeof setTimeout>|undefined
+  const offDiagnostics = diagnostics.onRecord(() => {
+    if (closed || diagTimer) return
+    diagTimer = setTimeout(() => { diagTimer = undefined; if (!closed) changed() }, 120)
+  })
+
+  function resetTelemetry() {
+    clearTimeout(telemetryTimer)
+    telemetryTimer=undefined
+    dbfs=null; attitude=null; device=null
+  }
+  function progress(next:PanelProgress) {
+    if (closed || stage===next) return
+    stage=next
+    if (next==='idle' || next==='stopping' || next==='error') {
+      pendingPublisher?.settle(false)
+      resetTelemetry()
+    }
+    connectionChanged()
+  }
+  function connectionChanged() {
+    for (const listener of connectionListeners) {
+      try { listener(stage,connectionError && publicDiagnostic(connectionError,'START_FAILED')) }
+      catch { /* Diagnostic observers cannot interrupt the operation. */ }
+    }
+    changed()
+  }
+  function invalidate() {
+    generation++
+    connectionError=undefined
+    connecting=false
+    pendingPublisher?.settle(false)
+  }
+  function clearScan() {
+    scanGeneration=generation
+    candidates.clear()
+    liveCandidates=[]
+  }
+  function stopController():Promise<void> {
+    if (stopping) return stopping
+    const owner=connection
+    if (!owner) return Promise.resolve()
+    invalidate()
+    const current=generation
+    progress('stopping')
+    const work=(async()=>{await owner.stop()})().then(()=>{
+      if (generation===current) progress('idle')
+    },error=>{
+      const failure=startupFailure(error,'STREAM_STOP')
+      if (generation===current) showConnectionFailure(failure)
+      throw failure
+    })
+    stopping=work.finally(()=>{stopping=undefined})
+    return stopping
+  }
+
+  function snapshot(): ViewState {
+    return { ...view, activeInputs: [...view.activeInputs] }
+  }
+
+  function clientState(local:boolean) {
+    // Platform resource IDs and host-only extension properties never enter the browser.
+    const stream = local ? (localStream ?? connection?.getLocalStream?.()) : undefined
+    const debug = local ? (debugAccess ?? connection?.getDebugAccess?.()) : undefined
+    const savedWifiSupported = local && (savedWifi !== undefined || !!connection?.getSavedWifi)
+    const saved = savedWifiSupported ? (savedWifi !== undefined ? savedWifi : connection?.getSavedWifi?.() ?? null) : undefined
+    return { epoch, revision, artVersion, previewVersion, hasPreview: !!preview, interactive: input.size > 0 && !halted,
+      ...(local ? { diagnostics: diagnostics.meta() } : {}),
+      ...(stream ? { localStream: stream } : {}),
+      ...(debug ? { debugAccess: debug } : {}),
+      ...(savedWifiSupported ? { savedWifi: saved } : {}),
+      connection:{available:local && !!connection,stage,generation,scanGeneration,
+        ...(local && stage === 'scanning' && liveCandidates.length ? {candidates: liveCandidates} : {}),
+        ...(local && connectionError ? {error:publicDiagnostic(connectionError,'START_FAILED')} : {}),
+        ...(local && pendingPublisher ? {pendingPublisher:pendingPublisher.address} : {})},
+      telemetry:{dbfs,attitude,...(device ? {device} : {})},
+      view: { layout: view.layout, muted: view.muted, watching: view.watching, previewVisible: view.previewVisible,
+        subtitle: view.subtitle, gimbalNotice:view.gimbalNotice,
+        hasExpression: !!view.expressionImage, hasCard: !!view.cardImage,
+        ble: view.ble, sta: view.sta ?? 'disconnected', rtmp: view.rtmp, dsh: view.dsh, model: view.model,
+        activeInputs: [...view.activeInputs], inputMode: view.inputMode ??
+          (view.activeInputs.length === 2 ? 'both' : view.activeInputs[0] ?? 'camera_mic'), profile: view.profile ?? '480p' } }
+  }
+
+  function changed() {
+    revision++
+    for (const viewer of viewers) viewer.push()
+  }
+  function resetPreview() {
+    preview = undefined
+    previewVersion++
+    lastPreviewAt = -Infinity
+  }
+  const display: HardwareBridge['display'] = {
+    update(next) {
+      if (closed) return
+      if (next.previewId !== view.previewId || next.rtmp === 'stopped' && view.rtmp !== 'stopped') {
+        resetPreview()
+        epoch++
+      }
+      if (next.expressionImage !== view.expressionImage || next.cardImage !== view.cardImage) artVersion++
+      view = { ...next, activeInputs: [...next.activeInputs] }
+      changed()
+    },
+    onAction(fn) {
+      if (closed) throw new Error('Panel closed.')
+      if (!input.size) { epoch++; halted = false }
+      input.add(fn)
+      changed()
+      return () => { if (input.delete(fn)) { if (!input.size) epoch++; changed() } }
+    },
+  }
+
+  function dispatch(action: UiAction, expectedEpoch = epoch) {
+    if (closed || !actions.has(action)) throw new Error('Unknown or closed panel action.')
+    const presentation = action === 'toggleLayout' || action === 'togglePreview'
+    if (presentation && (!input.size || halted)) {
+      if (action === 'toggleLayout') view.layout = view.layout === 'embodied' ? 'viewfinder' : 'embodied'
+      else view.previewVisible = !view.previewVisible
+      changed()
+      return
+    }
+    if (action === 'emergencyStop') {
+      // Synchronous delivery bypasses in-flight ordinary requests. Invalidate their generation first.
+      halted = true
+      epoch++
+      changed()
+    } else if (halted || !input.size || expectedEpoch !== epoch) {
+      throw new Error('Inactive or superseded control session.')
+    }
+    for (const fn of [...input]) fn(action)
+  }
+
+  function events(signal: AbortSignal, local:boolean) {
+    if (viewers.size >= 16) return response(429)
+    let cleanup = () => {}
+    let flush = () => {}
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let pending = true, ended = false
+        flush = () => {
+          if (!ended && pending && (controller.desiredSize ?? 0) > 0) {
+            pending = false
+            controller.enqueue(encoder.encode('event: view\ndata: ' + JSON.stringify(clientState(local)) + '\n\n'))
+          }
+        }
+        const viewer = {
+          push() { pending = true; flush() },
+          end() { if (!ended) { cleanup(); controller.close() } },
+        }
+        cleanup = () => { ended = true; viewers.delete(viewer); signal.removeEventListener('abort', viewer.end) }
+        viewers.add(viewer)
+        if (signal.aborted) viewer.end()
+        else { signal.addEventListener('abort', viewer.end, { once: true }); flush() }
+      },
+      pull() { flush() },
+      cancel() { cleanup() },
+    })
+    return response(200, stream, 'text/event-stream; charset=utf-8')
+  }
+
+  async function routeConnection(path:string, req:Request) {
+    if (path==='/api/diagnostics') {
+      if (req.method!=='GET') return response(405)
+      return json(diagnostics.snapshot())
+    }
+    if (path==='/api/diagnostics/clear') {
+      const data=await readPost(req,64)
+      if (data instanceof Response) return data
+      if (Object.keys(data).length) return response(400)
+      diagnostics.clear()
+      return response(204)
+    }
+    if (path==='/api/device-control') {
+      const data=await readPost(req,512)
+      if (data instanceof Response) return data
+      const handler = deviceControl
+      if (halted || !handler || !Number.isSafeInteger(data.epoch) || data.epoch !== epoch) {
+        return json({ message: '控制会话未就绪或已切换。' }, 409)
+      }
+      const parsed = parseDeviceControlPayload(data)
+      if (!parsed) return json({ message: '设备控制参数无效。' }, 400)
+      try {
+        const result = await handler(parsed, req.signal)
+        return json({ ok: true, applied: result.applied, status: result.status })
+      } catch (error) {
+        return json({ message: error instanceof Error ? error.message : '设备控制未获相机确认。' }, 503)
+      }
+    }
+    const owner=connection, before=generation
+    if (!owner) return response(503)
+    if (path==='/api/local-stream') {
+      if (req.method==='GET') {
+        const current = localStream ?? owner.getLocalStream?.()
+        return current ? json(current) : response(404)
+      }
+      const data=await readPost(req,512)
+      if (data instanceof Response) return data
+      if (!owner.setLocalStream) return response(404)
+      if (Object.keys(data).some(k => k !== 'enabled' && k !== 'port') || typeof data.enabled !== 'boolean') {
+        return json({ message: '本机流参数无效。' }, 400)
+      }
+      let port: number | undefined
+      if (data.port !== undefined) {
+        if (typeof data.port !== 'number' || !Number.isInteger(data.port) || (data.port !== 0 && (data.port < 1024 || data.port > 65535))) {
+          return json({ message: '端口需为 1024–65535 的整数。' }, 400)
+        }
+        port = data.port
+      }
+      try {
+        const updated = await owner.setLocalStream({ enabled: data.enabled, ...(port !== undefined ? { port } : {}) })
+        localStream = updated
+        changed()
+        return json(updated)
+      } catch (error) {
+        return json({ message: error instanceof Error ? error.message : '本机音视频流切换失败。' }, 400)
+      }
+    }
+    if (path==='/api/debug-access') {
+      if (req.method==='GET') {
+        const current = debugAccess ?? owner.getDebugAccess?.()
+        return current ? json(current) : response(404)
+      }
+      const data=await readPost(req,256)
+      if (data instanceof Response) return data
+      if (!owner.setDebugAccess) return response(404)
+      if (Object.keys(data).some(k => k !== 'enabled' && k !== 'ttlMinutes') || typeof data.enabled !== 'boolean') {
+        return json({ message: '本机调试参数无效。' }, 400)
+      }
+      let ttlMinutes: number | undefined
+      if (data.ttlMinutes !== undefined) {
+        if (typeof data.ttlMinutes !== 'number' || !Number.isInteger(data.ttlMinutes) || data.ttlMinutes < 1 || data.ttlMinutes > 120) {
+          return json({ message: '调试有效时长需为 1–120 分钟的整数。' }, 400)
+        }
+        ttlMinutes = data.ttlMinutes
+      }
+      try {
+        const updated = await owner.setDebugAccess({ enabled: data.enabled, ...(ttlMinutes !== undefined ? { ttlMinutes } : {}) })
+        debugAccess = updated
+        changed()
+        return json(updated)
+      } catch (error) {
+        return json({ message: error instanceof Error ? error.message : '本机调试开关切换失败。' }, 400)
+      }
+    }
+    if (path==='/api/saved-wifi') {
+      if (req.method==='GET') {
+        if (savedWifi === undefined && !owner.getSavedWifi) return response(404)
+        const current = savedWifi !== undefined ? savedWifi : owner.getSavedWifi?.() ?? null
+        return json({ savedWifi: current })
+      }
+      const data=await readPost(req,64)
+      if (data instanceof Response) return data
+      if (!owner.clearSavedWifi) return response(404)
+      if (Object.keys(data).length !== 1 || data.action !== 'clear') return json({ message: '已保存 Wi-Fi 操作参数无效。' }, 400)
+      try {
+        await owner.clearSavedWifi()
+        savedWifi = null
+        changed()
+        return json({ savedWifi: null })
+      } catch {
+        return json({ message: '清除已保存 Wi-Fi 失败。' }, 500)
+      }
+    }
+    if (path==='/api/wifi-networks') {
+      if (req.method!=='GET') return response(405)
+      try {
+        const result=await owner.wifiNetworks?.() ?? []
+        if (closed || owner!==connection) return response(409)
+        const picker='networks' in result ? result : {networks:result,security:'unknown',currentHidden:false}
+        const rows=pickerNetworks(picker.networks)
+        const res=json(rows)
+        res.headers.set('X-OpenPocket-Wifi-Security',picker.security==='wpa2' || picker.security==='wpa3' ? picker.security : 'unknown')
+        res.headers.set('X-OpenPocket-Wifi-Current-Hidden',picker.currentHidden===true ? '1' : '0')
+        return res
+      } catch { return response(503) }
+    }
+    if (path==='/api/interfaces') {
+      if (req.method!=='GET') return response(405)
+      try {
+        const rows=await owner.interfaces()
+        return json(rows.filter(row=>privateAddress(row.address)).slice(0,128)
+          .map(row=>({name:String(row.name).slice(0,100),address:row.address})))
+      } catch { return response(503) }
+    }
+    const data=await readPost(req,path==='/api/connect' ? 2048 : 256)
+    if (data instanceof Response) return data
+    if (closed || owner!==connection) return response(409)
+    if (path==='/api/confirm-publisher') {
+      if (Object.keys(data).length!==2 || before!==generation || data.generation!==generation ||
+          !pendingPublisher || data.address!==pendingPublisher.address) return response(409)
+      pendingPublisher.settle(true)
+      return response(204)
+    }
+    if (path==='/api/stop') {
+      if (Object.keys(data).length) return response(400)
+      try { await stopController(); return response(204) }
+      catch (error) { return json(publicDiagnostic(error,'STREAM_STOP'),503) }
+    }
+    const canConnectWhileScanning = path === '/api/connect' && stage === 'scanning' && candidates.size > 0
+    if (stopping || connecting || before!==generation || data.generation!==generation ||
+        (!['idle','error'].includes(stage) && !canConnectWhileScanning)) return response(409)
+    if (path==='/api/scan') {
+      if (Object.keys(data).length!==1) return response(400)
+      invalidate()
+      clearScan()
+      const current=generation
+      progress('scanning')
+      try {
+        const rows=await owner.scan()
+        if (generation!==current || closed) return response(409)
+        const found=rows.filter(r=>cameraId.test(r.id) && typeof r.name==='string').slice(0,128)
+          .map(({id,name,rssi})=>({id,name:name.slice(0,128),rssi:typeof rssi==='number' && Number.isFinite(rssi) ? rssi : null}))
+        for (const row of found) candidates.add(row.id)
+        progress('idle')
+        return json({generation,scanGeneration,candidates:found})
+      } catch (error) {
+        if (generation!==current || closed) return response(409)
+        return connectFailure(error,'BLE_UNAVAILABLE',503)
+      }
+    }
+    if(data.scanGeneration!==undefined && data.scanGeneration!==scanGeneration) return response(409)
+    const input=validConnection(data,candidates)
+    // Only the controller input needs these fields while activation is pending.
+    data.ssid='';data.password=''
+    if (!input) return connectFailure(null,'FORM_INVALID',400)
+    invalidate()
+    const current=generation
+    connecting=true
+    progress('connecting')
+    try {
+      await owner.connect(input)
+      if (current!==generation || closed) return response(409)
+      progress('connected')
+      return response(204)
+    } catch (error) {
+      if (current!==generation || closed) return response(409)
+      return connectFailure(error,'START_FAILED',503)
+    } finally {
+      input.ssid='';input.password=''
+      if (current===generation) connecting=false
+    }
+  }
+
+  function showConnectionFailure(failure:StartupError) {
+    connectionError=failure
+    if (stage==='error') connectionChanged()
+    else progress('error')
+  }
+  function connectFailure(error:unknown, fallback:DiagnosticCode, status:number) {
+    const failure=startupFailure(error,fallback)
+    showConnectionFailure(failure)
+    return json(publicDiagnostic(failure,fallback),status)
+  }
+
+  async function route(req: Request, local:boolean): Promise<Response> {
+    if (closed) return response(410)
+    const url = new URL(req.url), path = url.pathname
+    if (connectionPaths.has(path)) {
+      if (!local || url.search || url.hostname!=='127.0.0.1' || url.protocol!=='http:' ||
+          (req.method==='POST' || !!req.headers.get('Origin')) && req.headers.get('Origin')!==url.origin) return response(403)
+      return routeConnection(path,req)
+    }
+    if (path === '/api/action') {
+      const event = await readPost(req,256)
+      if (event instanceof Response) return event
+      if (!actions.has(event.action as UiAction) || !Number.isSafeInteger(event.epoch)
+          || Object.keys(event).some(key => key !== 'action' && key !== 'epoch')) return response(400)
+      try {
+        dispatch(event.action as UiAction,event.epoch as number)
+        if (local && event.action==='emergencyStop' && connection && stage!=='idle') await stopController()
+      } catch { return response(409, 'Control session unavailable.') }
+      return response(204)
+    }
+    if (req.method !== 'GET') return response(405)
+    if (path === '/api/state') return json(clientState(local))
+    if (path === '/api/events') return events(req.signal,local)
+    if (path === '/api/preview') {
+      return preview ? response(200, new Uint8Array(preview), 'image/jpeg') : response(404)
+    }
+    if (path === '/api/card' || path === '/api/expression') {
+      const slot = path === '/api/card' ? 'cardImage' : 'expressionImage'
+      const ref = view[slot]
+      if (!ref || !options.readImage) return response(404)
+      try {
+        const image = await options.readImage(ref, req.signal)
+        if (closed || req.signal.aborted || view[slot] !== ref || !image || image.bytes.byteLength > 8 * 1024 * 1024
+          || !['image/jpeg', 'image/png', 'image/webp'].includes(image.type)) return response(404)
+        return response(200, new Uint8Array(image.bytes), image.type)
+      } catch { return response(503) }
+    }
+    const file = assetFiles.get(path)
+    if (!file) return response(404)
+    const [name, type] = file
+    if (!assets.has(name)) {
+      const builtin: string = 'node:fs/promises'
+      const fs: {readFile(url: URL, encoding: 'utf8'): Promise<string>} = await import(builtin)
+      assets.set(name, await fs.readFile(new URL('../web/' + name, import.meta.url), 'utf8'))
+    }
+    let content = assets.get(name)!
+    // Pre-reveal local loopback controls in initial HTML so the page renders in its final layout
+    // on first paint without flashing hidden sections after the SSE handshake completes.
+    if (path === '/' && local && connection) {
+      const wizardOpen = stage !== 'connected'
+      content = content
+        .replace('<details id="wizard" class="wizard" open hidden>',
+          wizardOpen ? '<details id="wizard" class="wizard" open>' : '<details id="wizard" class="wizard">')
+        .replace('<button id="stream-stop" hidden disabled', '<button id="stream-stop" disabled')
+        .replace('<details id="diagnostics" class="diagnostics" hidden>', '<details id="diagnostics" class="diagnostics">')
+      if (localStream ?? connection.getLocalStream?.()) {
+        content = content.replace('<section id="local-stream-card" class="local-stream" aria-label="本机音视频流输出" hidden>',
+          '<section id="local-stream-card" class="local-stream" aria-label="本机音视频流输出">')
+      }
+      if (debugAccess ?? connection.getDebugAccess?.()) {
+        content = content.replace('<div id="debug-access-row" class="debug-access-bar" hidden>',
+          '<div id="debug-access-row" class="debug-access-bar">')
+      }
+    }
+    return response(200, content, type)
+  }
+  return {
+    display, diagnostics, snapshot, dispatch,
+    handle: (request:Request)=>route(request,false),
+    // Only the adapter holding the random prefix and enforcing Host/Origin may use this entry.
+    handleLoopback: (request:Request)=>route(request,true),
+    onConnectionEvent(fn:ConnectionListener) {
+      if (!closed) connectionListeners.add(fn)
+      return ()=>{connectionListeners.delete(fn)}
+    },
+    bindConnection(controller:PanelConnectionController) {
+      if (closed || connection) throw Error('Connection controller already bound or closed')
+      connection=controller
+      changed()
+      return () => {
+        if (connection!==controller) return
+        connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry();stage='idle';changed()
+      }
+    },
+    setLocalStream(next:LocalStreamStatus|undefined) {
+      if (closed) return
+      localStream = next
+      changed()
+    },
+    setDebugAccess(next:DebugAccessStatus|undefined) {
+      if (closed) return
+      debugAccess = next
+      changed()
+    },
+    setSavedWifi(next:SavedWifiMeta|null|undefined) {
+      if (closed) return
+      savedWifi = next
+      changed()
+    },
+    confirmPublisher(address:string,signal:AbortSignal):Promise<void> {
+      if (closed || !connection || (!connecting && stage!=='connected') || stopping || stage==='stopping' ||
+          stage==='error' || !privateAddress(address) || signal.aborted || pendingPublisher)
+        return Promise.reject(Error('Publisher confirmation unavailable'))
+      return new Promise((resolve,reject)=>{
+        const cancel=()=>ticket.settle(false)
+        const ticket={address, settle(confirmed:boolean) {
+          if (pendingPublisher!==ticket) return
+          pendingPublisher=undefined
+          signal.removeEventListener('abort',cancel)
+          changed()
+          if (confirmed) resolve()
+          else reject(Error('Publisher confirmation cancelled'))
+        }}
+        pendingPublisher=ticket
+        signal.addEventListener('abort',cancel,{once:true})
+        changed()
+      })
+    },
+    reportScanCandidate(row: { id: string; name: string; rssi: number | null }) {
+      if (closed || stage !== 'scanning' || !cameraId.test(row.id) || typeof row.name !== 'string') return
+      const clean = {
+        id: row.id,
+        name: row.name.slice(0, 128),
+        rssi: typeof row.rssi === 'number' && Number.isFinite(row.rssi) ? row.rssi : null,
+      }
+      candidates.add(clean.id)
+      const idx = liveCandidates.findIndex(item => item.id === clean.id)
+      if (idx >= 0) liveCandidates[idx] = clean
+      else if (liveCandidates.length < 128) liveCandidates = [...liveCandidates, clean]
+      changed()
+    },
+    setProgress(next:PanelProgress) {
+      // During startup the controller rejects with its precise diagnostic after cleanup.
+      if (next==='error' && connecting) return
+      if (startingStages.includes(next) || next==='connected') {
+        if (!connecting) return
+      } else if (next==='idle' || next==='error') {
+        if (!connecting && stage!=='stopping') invalidate()
+      } else if (next!=='stopping' && next!=='scanning') return
+      progress(next)
+    },
+    bindDeviceControl(handler: PanelDeviceControlHandler) {
+      if (closed) return () => {}
+      deviceControl = handler
+      return () => { if (deviceControl === handler) deviceControl = undefined }
+    },
+    telemetry(update:PanelTelemetry) {
+      if (closed || stage==='stopping' || stage==='error') return
+      if (update.dbfs!==undefined) dbfs=typeof update.dbfs==='number' && Number.isFinite(update.dbfs)
+        ? Math.min(0,Math.max(-96,update.dbfs)) : null
+      if (update.attitude!==undefined) {
+        const pose=update.attitude
+        attitude=pose && [pose.yawDeg,pose.pitchDeg,pose.rollDeg].every(Number.isFinite) &&
+          typeof pose.blocked==='boolean' && typeof pose.limit==='boolean' ?
+          {yawDeg:pose.yawDeg,pitchDeg:pose.pitchDeg,rollDeg:pose.rollDeg,blocked:pose.blocked,limit:pose.limit} : null
+      }
+      if (update.device!==undefined) {
+        const d = update.device
+        device = d ? {
+          batteryPercent: typeof d.batteryPercent === 'number' && Number.isFinite(d.batteryPercent) ? d.batteryPercent : null,
+          temperatureC: typeof d.temperatureC === 'number' && Number.isFinite(d.temperatureC) ? d.temperatureC : null,
+          overheat: typeof d.overheat === 'boolean' ? d.overheat : null,
+          voltageMv: typeof d.voltageMv === 'number' && Number.isFinite(d.voltageMv) ? d.voltageMv : null,
+          currentMa: typeof d.currentMa === 'number' && Number.isFinite(d.currentMa) ? d.currentMa : null,
+          gimbalMode: d.gimbalMode === 'lock' || d.gimbalMode === 'fpv' || d.gimbalMode === 'follow' ? d.gimbalMode : null,
+          yawRelativeDeg: typeof d.yawRelativeDeg === 'number' && Number.isFinite(d.yawRelativeDeg) ? d.yawRelativeDeg : null,
+          recording: typeof d.recording === 'boolean' ? d.recording : null,
+          playback: typeof d.playback === 'boolean' ? d.playback : null,
+          captureMode: typeof d.captureMode === 'string' ? d.captureMode.slice(0, 32) : null,
+          sdPresent: typeof d.sdPresent === 'boolean' ? d.sdPresent : null,
+          ...(typeof d.sdFreeMb === 'number' && Number.isFinite(d.sdFreeMb) ? { sdFreeMb: d.sdFreeMb } : {}),
+          ...(typeof d.sdTotalMb === 'number' && Number.isFinite(d.sdTotalMb) ? { sdTotalMb: d.sdTotalMb } : {}),
+          presets: Array.isArray(d.presets) ? d.presets.filter((s): s is PresetSlot => s === 'A' || s === 'B' || s === 'C') : [],
+          ...(d.tracking && typeof d.tracking.active === 'boolean' &&
+              [d.tracking.centerX, d.tracking.centerY, d.tracking.width, d.tracking.height].every(v => typeof v === 'number' && Number.isFinite(v))
+            ? { tracking: {
+                active: d.tracking.active,
+                centerX: Math.min(1, Math.max(0, d.tracking.centerX)),
+                centerY: Math.min(1, Math.max(0, d.tracking.centerY)),
+                width: Math.min(1, Math.max(0, d.tracking.width)),
+                height: Math.min(1, Math.max(0, d.tracking.height)),
+              } }
+            : {}),
+          ...(typeof d.rotationSpeedDegPerSec === 'number' && Number.isFinite(d.rotationSpeedDegPerSec)
+            ? { rotationSpeedDegPerSec: Math.min(motionLimits.maxDegreesPerSecond, Math.max(motionLimits.minDegreesPerSecond, d.rotationSpeedDegPerSec)) }
+            : {}),
+        } : null
+      }
+      if (!telemetryTimer) telemetryTimer=setTimeout(()=>{telemetryTimer=undefined;changed()},100)
+    },
+    setPreview(id: string, jpeg: Uint8Array) {
+      if (closed || view.previewId !== id || view.rtmp !== 'streaming' || !jpeg.length || jpeg.length > 8 * 1024 * 1024) return
+      const now = performance.now()
+      if (now - lastPreviewAt < 100) return
+      lastPreviewAt = now
+      preview = new Uint8Array(jpeg)
+      previewVersion++
+      changed()
+    },
+    clearPreview() { resetPreview(); changed() },
+    close() {
+      if (closed) return
+      closed = true
+      clearTimeout(diagTimer); diagTimer = undefined; offDiagnostics()
+      connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry()
+      connectionListeners.clear()
+      for (const viewer of viewers) viewer.end()
+      resetPreview()
+      view = initialView()
+      assets.clear()
+      input.clear()
+    },
+  }
+}
+export type PocketPanel = ReturnType<typeof createPocketPanel>
+
+/** Explicit optional Node transport. The host passes the returned private URL to its local WebView. */
+export async function listenPocketPanel(panel: PocketPanel, options: { enable: true; port?: number }):
+Promise<{ url: string; close(): Promise<void> }> {
+  if (options?.enable !== true) throw new Error('Loopback panel requires explicit enable.')
+  const port = options.port ?? 0
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid loopback port.')
+  // Javascript transport is kept out of the pure in-memory controller and loaded only on request.
+  const adapter = '../web/loopback.mjs'
+  const transport: { listen(handler: PocketPanel['handle'], port: number): Promise<{url: string; close(): Promise<void>}> } =
+    await import(adapter)
+  return transport.listen(panel.handleLoopback, port)
+}

@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>OpenPocket</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.mjs"></script>
+</head>
+<body>
+<main id="panel" data-collapsed="false">
+  <header>
+    <div class="brand">
+      <span class="lens" aria-hidden="true"></span>
+      <strong>OpenPocket</strong>
+      <span class="brand-sub">Pocket 3 控制与音视频输入</span>
+    </div>
+  </header>
+
+  <details id="wizard" class="wizard" open hidden>
+    <summary><span>连接向导</span><span id="connection-progress" role="status">准备连接</span></summary>
+    <form id="connection-form" method="post" autocomplete="off">
+      <fieldset class="device-picker"><legend>1. 选择 Pocket 3</legend>
+        <button id="scan" type="button" class="scan">扫描附近 Pocket 3</button>
+        <div id="candidates" role="radiogroup" aria-label="附近的 Pocket 3"></div>
+        <p id="scan-result" class="hint" role="status">点击扫描以查找附近的相机。</p>
+      </fieldset>
+      <fieldset class="network-fields"><legend>2. 网络模式与热点</legend>
+        <label>网络模式<select id="network-mode"><option value="sta">热点 / 路由器（STA · 画面 + 机身麦）</option><option value="ap">相机直连（AP · 免个人热点）</option></select></label>
+        <div id="ap-mode-fields" class="sta-wifi-fields" hidden>
+          <label class="toggle"><input type="checkbox" id="auto-switch-wifi" checked>自动将 Mac Wi-Fi 切换至 Pocket 3 热点（停播后自动恢复）</label>
+          <p id="ap-mode-hint" class="hint">直连相机原生 UDP:9004 图传与云台控制（不走 RTMP、纯视频无相机麦）。开启自动切换后将经蓝牙读取相机热点并切至 192.168.2.x（期间暂断公网，停播后自动恢复）。</p>
+          <label>停播后切回的 Wi-Fi（可选）<select id="restore-wifi-select"><option value="">自动重连常用 Wi-Fi（推荐）</option></select></label>
+        </div>
+        <div id="sta-wifi-fields" class="sta-wifi-fields">
+          <div class="publisher-check" id="wifi-security-warning" role="alert" hidden>
+            <p><strong>当前 Wi-Fi 使用 WPA3</strong>。Pocket 3 可能在入网阶段超时。使用 iPhone 热点时，请在「设置 → 个人热点」开启「最大兼容性」，切换至 WPA2 后重试。</p>
+          </div>
+          <label>Mac 上的 Wi-Fi<select id="wifi-select" aria-describedby="wifi-hint"><option value="">选择网络或手动输入</option></select></label>
+          <label>SSID<input id="ssid" required maxlength="32" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+          <label>Wi-Fi 密码<input id="wifi-password" type="password" maxlength="255" autocomplete="off"></label>
+          <label class="toggle"><input type="checkbox" id="use-keychain-password">起播时从 macOS 钥匙串申请密码</label>
+          <div id="saved-wifi-row" class="saved-wifi-row">
+            <label class="toggle"><input type="checkbox" id="remember-wifi">记住此次 Wi-Fi（加密存至本机登录钥匙串）</label>
+            <button type="button" id="clear-saved-wifi" class="clear-saved-btn" hidden>清除已保存</button>
+          </div>
+          <p id="wifi-hint" class="hint">密码可手动输入；勾选钥匙串后仅在点击「配对并起播」时申请，勾选「记住此次 Wi-Fi」则加密存入本机登录钥匙串，明文密码不会写入磁盘或传回网页。</p>
+          <p id="iphone-hotspot-hint" class="hint"><span id="iphone-hotspot-action">使用 iPhone 热点时，请保持 iPhone 解锁并停留在「设置 → 个人热点」，再点击「配对并起播」。</span>离开该页面约 90 秒后，即使 Mac 仍连着热点，Pocket 3 也可能搜不到它。</p>
+        </div>
+        <label>本机接收 IPv4<input id="local-address" required list="private-interfaces" inputmode="decimal" spellcheck="false" placeholder="选择或输入私有 IPv4"></label>
+        <datalist id="private-interfaces"></datalist>
+      </fieldset>
+      <details id="advanced-connect" class="advanced-connect">
+        <summary>高级连接选项（画质 / 控制通道 / 延迟 / 强制配对）</summary>
+        <div class="advanced-grid">
+          <label>画质<select id="resolution"><option value="480p">480p · 1500 kbps</option><option value="720p">720p · 2000 kbps</option></select></label>
+          <label>控制通道<select id="control-route"><option value="sta" selected>STA UDP:9004（支持云台控制 · 推荐）</option><option value="ble">BLE（仅姿态遥测，不支持转云台）</option></select></label>
+          <label>相机 STA IPv4（可选）<input id="publisher" inputmode="decimal" spellcheck="false" placeholder="相机的局域网地址"></label>
+          <label>延迟上界（可选，ms）<input id="maximum-delay" type="number" min="1" max="60000" step="any" placeholder="留空自动使用 2500 ms"></label>
+          <label class="toggle advanced-span"><input type="checkbox" id="require-new-pairing">强制首次配对（重新在机身屏幕确认）</label>
+        </div>
+      </details>
+      <div class="connect-row">
+        <span class="hint">默认走 STA UDP:9004 自动校验相机身份并控制云台，延迟上界默认 2500 ms，失败不清空已填 Wi-Fi。</span>
+        <button type="submit" id="pair" class="primary" aria-describedby="iphone-hotspot-hint" disabled>配对并起播</button>
+      </div>
+      <p id="wizard-notice" role="status"></p>
+    </form>
+  </details>
+
+  <section class="stage" aria-label="Pocket 3 实时取景窗">
+    <div class="stage-bar">
+      <div id="links" aria-label="链路状态">
+        <span>BLE <b id="ble">离线</b></span>
+        <span>RTMP <b id="rtmp">未起播</b></span>
+        <span>STA <b id="sta">离线</b></span>
+        <span>DSH <b id="dsh">离线</b></span>
+        <span>模型 <b id="model">未知</b></span>
+      </div>
+      <div class="stage-actions">
+        <button type="button" id="track-toggle" class="collapse-btn" aria-pressed="false" disabled title="在画面上拖拽框选或点击目标，触发 Pocket 3 原生智能跟随 (02/A6)">框选跟随</button>
+        <button type="button" id="track-stop" class="collapse-btn" hidden disabled title="停止 Pocket 3 智能跟随">取消跟随</button>
+        <button data-action="togglePreview" id="collapse" class="collapse-btn" aria-expanded="true">收起取景</button>
+      </div>
+    </div>
+    <div class="frame" id="preview-frame">
+      <span id="preview-message">等待取景</span>
+      <img id="preview" hidden alt="Pocket 3 实时取景" draggable="false">
+      <div id="track-overlay" class="track-overlay" hidden>
+        <div id="track-box-live" class="track-box live" hidden><span>跟随中</span></div>
+        <div id="track-box-draft" class="track-box draft" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="device-console" aria-label="机身麦与云台控制">
+    <div class="telemetry-panel">
+      <div class="meter">
+        <label for="camera-level">机身麦 RMS</label>
+        <meter id="camera-level" min="-96" max="0" value="-96"></meter>
+        <output id="level-value">— dBFS</output>
+      </div>
+      <dl class="attitude" aria-label="云台姿态">
+        <div><dt>Yaw</dt><dd id="yaw">—</dd></div>
+        <div><dt>Pitch</dt><dd id="pitch">—</dd></div>
+        <div><dt>Roll</dt><dd id="roll">—</dd></div>
+        <div><dt>堵转</dt><dd id="blocked">未知</dd></div>
+        <div><dt>限位</dt><dd id="limit">未知</dd></div>
+      </dl>
+      <dl class="attitude device-meta" aria-label="机身遥测">
+        <div><dt>电量</dt><dd id="battery">—</dd></div>
+        <div><dt>温度</dt><dd id="temperature">—</dd></div>
+        <div><dt>云台模式</dt><dd id="gimbal-mode">—</dd></div>
+        <div><dt>相机状态</dt><dd id="camera-state">—</dd></div>
+      </dl>
+    </div>
+    <div class="gimbal" aria-label="云台控制（点按微调 5°，长按连续转向）">
+      <button data-action="nudgeUp" data-steer="steerUp" title="点按向上微调 5°，长按连续向上" aria-label="云台向上微调或长按连续向上">↑</button>
+      <button data-action="nudgeLeft" data-steer="steerLeft" title="点按向左微调 5°，长按连续向左" aria-label="云台向左微调或长按连续向左">←</button>
+      <button data-action="center" title="云台回中（前朝）">回中</button>
+      <button data-action="nudgeRight" data-steer="steerRight" title="点按向右微调 5°，长按连续向右" aria-label="云台向右微调或长按连续向右">→</button>
+      <button data-action="nudgeDown" data-steer="steerDown" title="点按向下微调 5°，长按连续向下" aria-label="云台向下微调或长按连续向下">↓</button>
+      <button data-action="selfie" title="180° 翻转（前朝与自拍双向切换）">自拍翻转</button>
+    </div>
+    <div class="gimbal-speed-bar" id="gimbal-speed-bar" aria-label="云台转速控制（安全限速 5–90°/s）">
+      <div class="gimbal-speed-head">
+        <label for="gimbal-rate-slider">云台转速</label>
+        <output id="gimbal-rate-value" for="gimbal-rate-slider">30°/s</output>
+        <span class="gimbal-speed-bounds">限速 5–90°/s</span>
+      </div>
+      <div class="gimbal-speed-controls">
+        <input id="gimbal-rate-slider" type="range" min="5" max="90" step="1" value="30" aria-label="云台旋转速度（度每秒）">
+        <div class="gimbal-speed-presets" role="group" aria-label="转速档位">
+          <button type="button" data-rate-preset="10" aria-pressed="false" title="慢速 10°/s">慢 10°</button>
+          <button type="button" data-rate-preset="30" aria-pressed="true" title="标准 30°/s">中 30°</button>
+          <button type="button" data-rate-preset="60" aria-pressed="false" title="快速 60°/s">快 60°</button>
+          <button type="button" data-rate-preset="90" aria-pressed="false" title="极速 90°/s（安全上限）">极速 90°</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <details id="camera-controls" class="camera-controls">
+    <summary><span>云台模式、机位预设与相机参数（DUML）</span><span id="device-ctrl-status" class="runtime-badge">待连接</span></summary>
+    <div class="camera-controls-body">
+      <div class="ctrl-row">
+        <span class="ctrl-label">云台模式</span>
+        <div class="ctrl-group">
+          <button type="button" data-dev-scope="gimbal" data-dev-key="mode" data-dev-val="follow">跟随</button>
+          <button type="button" data-dev-scope="gimbal" data-dev-key="mode" data-dev-val="tilt_locked">俯仰锁</button>
+          <button type="button" data-dev-scope="gimbal" data-dev-key="mode" data-dev-val="fpv">FPV</button>
+          <button type="button" data-dev-scope="gimbal" data-dev-key="mode" data-dev-val="lock">方向锁</button>
+        </div>
+        <span class="ctrl-label">跟随速度</span>
+        <div class="ctrl-group">
+          <button type="button" data-dev-scope="gimbal" data-dev-key="speed" data-dev-val="slow">慢</button>
+          <button type="button" data-dev-scope="gimbal" data-dev-key="speed" data-dev-val="default">中</button>
+          <button type="button" data-dev-scope="gimbal" data-dev-key="speed" data-dev-val="fast">快</button>
+        </div>
+      </div>
+
+      <div class="ctrl-row">
+        <span class="ctrl-label">机位预设</span>
+        <div class="ctrl-group">
+          <button type="button" data-preset-action="save" data-preset-slot="A">存 A</button>
+          <button type="button" id="preset-goto-A" data-preset-action="goto" data-preset-slot="A">回 A</button>
+          <button type="button" data-preset-action="save" data-preset-slot="B">存 B</button>
+          <button type="button" id="preset-goto-B" data-preset-action="goto" data-preset-slot="B">回 B</button>
+          <button type="button" data-preset-action="save" data-preset-slot="C">存 C</button>
+          <button type="button" id="preset-goto-C" data-preset-action="goto" data-preset-slot="C">回 C</button>
+        </div>
+      </div>
+
+      <div class="ctrl-row">
+        <span class="ctrl-label">数码变焦</span>
+        <div class="ctrl-group">
+          <button type="button" data-dev-scope="camera" data-dev-key="zoom" data-dev-val="1">1×</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="zoom" data-dev-val="1.5">1.5×</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="zoom" data-dev-val="2">2×</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="zoom" data-dev-val="3">3×</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="zoom" data-dev-val="4">4×</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="medTele" data-dev-val="true">Med-Tele 开</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="medTele" data-dev-val="false">关</button>
+        </div>
+      </div>
+
+      <div class="ctrl-row ctrl-selects">
+        <label>曝光<select id="ctrl-exposure-mode"><option value="auto">自动 (AE)</option><option value="manual">手动 (M)</option></select></label>
+        <label>EV 补偿<select id="ctrl-ev">
+          <option value="-3">-3.0</option><option value="-2.3">-2.3</option><option value="-2">-2.0</option>
+          <option value="-1.3">-1.3</option><option value="-1">-1.0</option><option value="-0.7">-0.7</option>
+          <option value="-0.3">-0.3</option><option value="0" selected>0.0</option><option value="0.3">+0.3</option>
+          <option value="0.7">+0.7</option><option value="1">+1.0</option><option value="1.3">+1.3</option>
+          <option value="2">+2.0</option><option value="2.3">+2.3</option><option value="3">+3.0</option>
+        </select></label>
+        <label>ISO<select id="ctrl-iso">
+          <option value="auto" selected>自动</option><option value="50">50</option><option value="100">100</option>
+          <option value="200">200</option><option value="400">400</option><option value="800">800</option>
+          <option value="1600">1600</option><option value="3200">3200</option><option value="6400">6400</option>
+        </select></label>
+        <label>白平衡<select id="ctrl-wb">
+          <option value="auto" selected>自动</option><option value="3200">3200K</option><option value="4500">4500K</option>
+          <option value="5600">5600K</option><option value="6500">6500K</option><option value="7500">7500K</option>
+        </select></label>
+        <label>色彩<select id="ctrl-color">
+          <option value="normal" selected>普通</option><option value="hlg">HLG</option><option value="dlog_m">D-Log M</option>
+        </select></label>
+      </div>
+
+      <div class="ctrl-row">
+        <span class="ctrl-label">机内拍摄</span>
+        <div class="ctrl-group">
+          <button type="button" data-dev-scope="camera" data-dev-key="action" data-dev-val="photo">拍照</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="action" data-dev-val="record_start">开始录卡</button>
+          <button type="button" data-dev-scope="camera" data-dev-key="action" data-dev-val="record_stop">停止录卡</button>
+        </div>
+        <span class="hint">注：RTMP 直播态下部分拍摄/色彩命令可能受相机固件状态限制，结果会直接显示在状态栏与诊断日志中。</span>
+      </div>
+    </div>
+  </details>
+
+  <section id="local-stream-card" class="local-stream" aria-label="本机音视频流输出" hidden>
+    <div class="local-stream-head">
+      <div class="local-stream-title">
+        <strong>本机音视频流输出</strong>
+        <span id="local-stream-badge" class="runtime-badge">已关闭</span>
+      </div>
+      <div class="local-stream-controls">
+        <label class="port-field">端口<input id="local-stream-port" type="number" min="1024" max="65535" step="1" value="14444"></label>
+        <button type="button" id="local-stream-toggle" aria-pressed="false">开启 127.0.0.1 流</button>
+      </div>
+    </div>
+    <div id="local-stream-urls" class="local-stream-urls" hidden>
+      <div class="stream-url-row">
+        <span class="stream-tag">MJPEG 视频</span>
+        <code id="url-mjpeg"></code>
+        <button type="button" class="copy-btn" data-copy="url-mjpeg">复制</button>
+      </div>
+      <div class="stream-url-row">
+        <span class="stream-tag">单帧快照</span>
+        <code id="url-snapshot"></code>
+        <button type="button" class="copy-btn" data-copy="url-snapshot">复制</button>
+      </div>
+      <div class="stream-url-row">
+        <span class="stream-tag">WAV 机身麦</span>
+        <code id="url-wav"></code>
+        <button type="button" class="copy-btn" data-copy="url-wav">复制</button>
+      </div>
+      <div class="stream-url-row">
+        <span class="stream-tag">PCM 机身麦</span>
+        <code id="url-pcm"></code>
+        <button type="button" class="copy-btn" data-copy="url-pcm">复制</button>
+      </div>
+    </div>
+    <p id="local-stream-status" class="hint" role="status">仅绑定 127.0.0.1 只读输出（供 see-on-phone、语音插件或本地脚本消费）；停播或关闭立即断流。</p>
+  </section>
+
+  <footer aria-label="安全控制">
+    <button data-action="emergencyStop" class="stop" title="立即中断云台运动并停止相机直播"><i aria-hidden="true"></i> 急停</button>
+    <button id="stream-stop" hidden disabled title="正常停止相机推流并断开连接">断开停播</button>
+  </footer>
+  <div id="notice" role="status"></div>
+
+  <details id="diagnostics" class="diagnostics" hidden>
+    <summary><span>脱敏诊断日志</span><span id="debug-access-badge" class="debug-badge" hidden>本机调试已开</span><span id="runtime-badge" class="runtime-badge"></span><span id="diagnostics-count" class="diag-count">0 条</span></summary>
+    <div class="diagnostics-body">
+      <div id="debug-access-row" class="debug-access-bar" hidden>
+        <label class="debug-toggle"><input id="debug-access-toggle" type="checkbox"><span>允许本机调试接入（30 分钟自动关闭）</span></label>
+        <span id="debug-access-status" class="hint" role="status">仅本机 0600 临时租约，关闭开关或面板立即撤销。</span>
+      </div>
+      <div class="diagnostics-bar">
+        <button type="button" id="copy-diagnostics">复制脱敏日志</button>
+        <button type="button" id="clear-diagnostics">清空</button>
+        <span id="diagnostics-status" class="hint" role="status"></span>
+      </div>
+      <pre id="diagnostics-log" class="diagnostics-log">展开后加载脱敏诊断日志。</pre>
+    </div>
+  </details>
+</main>
+</body>
+</html>
