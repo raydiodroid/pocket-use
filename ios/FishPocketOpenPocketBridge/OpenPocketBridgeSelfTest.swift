@@ -108,7 +108,9 @@ import ImageIO
         precondition(!allowed(ctrlFrame(1,2,0x2e,[0x20]), receiverAddress: address))
         precondition(allowed(ctrlFrame(1,2,0x42,[0x3d]), receiverAddress: address))
         precondition(allowed(ctrlFrame(1,2,0xb8,[0x0a,0x4e,0xc8,0x00]), receiverAddress: address))
-        precondition(!allowed(ctrlFrame(1,2,0xb8,[0x0a,0x4e,0xf4,0x01]), receiverAddress: address))
+        precondition(allowed(ctrlFrame(1,2,0xb8,[0x0a,0x4e,0x20,0x03]), receiverAddress: address)) // 800 = 4.0x
+        precondition(!allowed(ctrlFrame(1,2,0xb8,[0x0a,0x4e,0x64,0x00]), receiverAddress: address)) // 100 < 200 rejected
+        precondition(!allowed(ctrlFrame(1,2,0xb8,[0x0a,0x4e,0xe8,0x03]), receiverAddress: address)) // 1000 > 800 rejected
         precondition(allowed(ctrlFrame(1,2,0xff,[0,0x15,0,0x0d,0,0,0]), receiverAddress: address))
         // Verify Pocket 3 ActiveTrack 02/A5 poll and 02/A6 start/stop tracking box bounds.
         precondition(allowed(ctrlFrame(1,2,0xa5,[0]), receiverAddress: address))
@@ -157,11 +159,27 @@ import ImageIO
             ctrlFrame(4,4,0x50,[0,5,1,0]),
             ctrlFrame(1,2,0xb8,[0x0a,0x4e,0xc8,0x00]),
             ctrlFrame(1,2,0xff,[0,0x15,0,0x0d,0,0,0]),
+            ctrlFrame(1,2,0x24,[0x02]),
+            ctrlFrame(1,2,0x28,[0x01,0x32,0x80,0,0,0,0x40]),
+            ctrlFrame(1,2,0x29,[]),
+            ctrlFrame(1,2,0x2b,[]),
+            ctrlFrame(1,2,0x46,[0x02]),
+            ctrlFrame(1,2,0x4a,[0,1,3,0,0,0]),
+            ctrlFrame(1,2,0x68,[0x01]),
+            ctrlFrame(1,2,0x69,[]),
+            ctrlFrame(1,2,0x8e,[1,1,0x0f,0,1,4]),
+            ctrlFrame(1,2,0x8e,[1,1,0x3b,0,2,1,1]),
+            ctrlFrame(1,2,0x8e,[0,1,0x0f,0]),
+            ctrlFrame(1,2,0xa0,[]),
+            ctrlFrame(1,2,0xe1,[0x01]),
             ctrlFrame(8,8,0x79,[0]),
             Frame(idReply)!,
         ] {
             precondition(FishPocketBridge.validDatagram(staWrap(staFrame), address))
         }
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x28,[0x01,0x01,0x80,0,0,0,0x40])), address))
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x8e,[1,1,0x39,0,1,1])), address))
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x4a,[0,1,9,0,0,0])), address))
         precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0xa6,badTrack)), address))
         precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0xa5,[1])), address))
         precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x72,[0])), address))

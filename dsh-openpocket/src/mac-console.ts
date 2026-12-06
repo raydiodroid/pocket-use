@@ -26,6 +26,7 @@ interface LocalAvBridge {
   status(): LocalStreamStatus
   enable(port?: number): Promise<LocalStreamStatus>
   disable(): Promise<LocalStreamStatus>
+  setPaused?(paused: boolean): LocalStreamStatus
   pushFrame(jpeg: Uint8Array): void
   pushAudio(chunk: PcmChunk & { source: 'camera_mic' }): void
   stopStream(): Promise<void>
@@ -196,7 +197,10 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
       ssidBytes, pwdBytes, pwdSource, rememberWifi, hasPublisher:!!input.publisher, hasMaxDelay:input.maximumDelayMs !== undefined,
     })
     const device={sessionId:options.sessionId,deviceId:input.deviceId,receiver:receiverAddress,networkMode,
-      ssid:input.ssid,password:input.password,resolution:input.resolution,requireNewPair:input.requireNewPairing,
+      ssid:input.ssid,password:input.password,resolution:input.resolution,
+      ...(input.bitrateKbps!==undefined ? {bitrateKbps:input.bitrateKbps} : {}),
+      ...(input.fps!==undefined ? {fps:input.fps} : {}),
+      requireNewPair:input.requireNewPairing,
       execute:true,confirmRisk:true,signal}
     input.ssid='';input.password=''
     try {
@@ -314,6 +318,7 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
         frameDelayMs:effectiveMaxDelayMs,
         onVideoFrame(jpeg) { avBridge?.pushFrame(jpeg) },
         onCameraAudio(chunk) { avBridge?.pushAudio(chunk) },
+        onPrivacyPauseChanged(paused) { avBridge?.setPaused?.(paused) },
         progress(stage:PanelProgress){
           if(!signal.aborted && current===owner) {
             diagnostics.record('info', 'session', 'stage', {stage, elapsedMs:Math.round(performance.now()-connectStart)})

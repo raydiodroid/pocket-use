@@ -101,8 +101,9 @@ let appIdentityReply: [UInt8] = [0] + Array("APP".utf8) + [UInt8](repeating: 0, 
 
 func validProfile(_ p: [UInt8]) -> Bool {
     guard p.count >= 15, p[0] == 0, u16(p, at: 1) == p.count - 3,
-          [0x47, 0x04].contains(p[3]), (1000...2000).contains(u16(p, at: 4)),
-          Array(p[6...11]) == [2,0,2,0,0,0], u16(p, at: 12) == p.count - 14,
+          [0x47, 0x04, 0x0a].contains(p[3]), (1000...6000).contains(u16(p, at: 4)),
+          p[6] == 2, p[7] == 0, (2...3).contains(p[8]), p[9] == 0, p[10] == 0, p[11] == 0,
+          u16(p, at: 12) == p.count - 14,
           let url = String(bytes: p[14...], encoding: .ascii),
           url.hasPrefix("rtmp://"), url.hasSuffix(":1935/live/pocket") else { return false }
     let address = url.dropFirst(7).dropLast(":1935/live/pocket".count)
@@ -138,6 +139,13 @@ func allowed(_ f: Frame, receiverAddress: String) -> Bool {
         case (1, 0x0201): return p == [1]
         case (1, 0x0202): return p == [0] || p == [1]
         case (1, 0x021e): return p == [1,0] || p == [4,0]
+        case (1, 0x0224): return p.count == 1 && (p[0] == 1 || p[0] == 2)
+        case (1, 0x0228):
+            guard p.count == 7, p[0] == 1, p[3] == 0, p[4] == 0, p[5] == 0, p[6] == 0x40 else { return false }
+            let code = u16(p, at: 1)
+            let denom = code & 0x7fff
+            return (code & 0x8000) != 0 ? (30...8000).contains(denom) : [1, 2, 4, 8].contains(code)
+        case (1, 0x0229), (1, 0x022b), (1, 0x0269), (1, 0x02a0): return p.isEmpty
         case (1, 0x022a): return p.count == 1 && (p[0] == 0 || (2...9).contains(p[0]))
         case (1, 0x022c):
             if p == [0,0,0,0,0] { return true }
@@ -145,6 +153,14 @@ func allowed(_ f: Frame, receiverAddress: String) -> Bool {
             return (20...100).contains(u16(p, at: 1))
         case (1, 0x022e): return p.count == 1 && (7...25).contains(p[0])
         case (1, 0x0242): return p.count == 1 && [0x00, 0x3c, 0x3d].contains(p[0])
+        case (1, 0x0246): return p.count == 1 && (0...2).contains(p[0])
+        case (1, 0x024a): return p.count == 6 && p[0] == 0 && p[1] == 1 && [0, 3, 5, 7].contains(p[2]) && p[3] == 0 && p[4] == 0 && p[5] == 0
+        case (1, 0x0268): return p.count == 1 && (p[0] == 0 || p[0] == 1)
+        case (1, 0x028e):
+            if p == [0, 1, 0x0f, 0] || p == [0, 1, 0x3b, 0] { return true }
+            if p.count == 6 && p[0] == 1 && p[1] == 1 && p[2] == 0x0f && p[3] == 0 && p[4] == 1 && (1...7).contains(p[5]) { return true }
+            if p.count == 7 && p[0] == 1 && p[1] == 1 && p[2] == 0x3b && p[3] == 0 && p[4] == 2 && p[5] == 1 && (p[6] == 0 || p[6] == 1) { return true }
+            return false
         case (1, 0x02a5): return p == [0]
         case (1, 0x02a6):
             guard p.count == 21, p[1] == 0, p[2] == 0 else { return false }
@@ -160,7 +176,8 @@ func allowed(_ f: Frame, receiverAddress: String) -> Bool {
         case (1, 0x02b8):
             if p == [0xff,0,0,0] { return true }
             guard p.count == 4, p[0] == 0x0a, p[1] == 0x4e else { return false }
-            return (100...400).contains(u16(p, at: 2))
+            return (200...800).contains(u16(p, at: 2))
+        case (1, 0x02e1): return p.count == 1 && [0x00, 0x01, 0x02, 0x05, 0x0a, 0x0c, 0x18, 0x1a, 0x28].contains(p[0])
         case (1, 0x02ff): return p == [0,0x15,0,0x0d,0,0,0] || p == [0,0x15,0,0x01,0,0,0]
         case (4, 0x044c): return (p.count == 2 && p[0] == 0xfe && [1,2,8,9].contains(p[1]))
             || (p.count == 2 && [0,1,2].contains(p[0]) && p[1] == 8)

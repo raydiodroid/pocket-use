@@ -10,6 +10,8 @@ export const motionLimits = Object.freeze({
 })
 
 export type GimbalRotationPreset = 'slow' | 'normal' | 'fast' | 'turbo'
+export type GimbalSteerCurve = 'linear' | 'progressive'
+export const defaultSteerCurve: GimbalSteerCurve = 'progressive'
 export const gimbalRotationPresets: Readonly<Record<GimbalRotationPreset, number>> = Object.freeze({
   slow: 10, normal: 30, fast: 60, turbo: 90,
 })
@@ -47,9 +49,44 @@ export type GimbalSpeed = 'slow' | 'default' | 'fast'
 export type CameraColorProfile = 'normal' | 'hlg' | 'dlog_m'
 export type CameraExposureMode = 'auto' | 'manual'
 export type CameraIso = 'auto' | 50 | 100 | 200 | 400 | 800 | 1600 | 3200 | 6400
+export type CameraIsoMax = 100 | 200 | 400 | 800 | 1600 | 3200 | 6400
+export type CameraFocusMode = 'single' | 'continuous'
+export type CameraAntiFlicker = 'auto' | '50hz' | '60hz'
+export type CameraPhotoCountdown = 0 | 3 | 5 | 7
+export type CameraCaptureMode =
+  | 'slow_motion' | 'video' | 'timelapse' | 'photo'
+  | 'hyperlapse' | 'panorama' | 'motionlapse' | 'livestream' | 'low_light'
+export type CameraShutterSpeed =
+  | '1/8000' | '1/6400' | '1/5000' | '1/4000' | '1/3200' | '1/2500' | '1/2000' | '1/1600'
+  | '1/1250' | '1/1000' | '1/800' | '1/640' | '1/500' | '1/400' | '1/320' | '1/240'
+  | '1/200' | '1/160' | '1/120' | '1/100' | '1/80' | '1/60' | '1/50' | '1/30'
+  | '1s' | '2s' | '4s' | '8s'
 
 export const isoCodeMap: Readonly<Record<CameraIso, number>> = Object.freeze({
   auto: 0x00, 50: 0x02, 100: 0x03, 200: 0x04, 400: 0x05, 800: 0x06, 1600: 0x07, 3200: 0x08, 6400: 0x09,
+})
+export const isoMaxCodeMap: Readonly<Record<CameraIsoMax, number>> = Object.freeze({
+  100: 0x01, 200: 0x02, 400: 0x03, 800: 0x04, 1600: 0x05, 3200: 0x06, 6400: 0x07,
+})
+export const focusModeCodeMap: Readonly<Record<CameraFocusMode, number>> = Object.freeze({
+  single: 0x01, continuous: 0x02,
+})
+export const antiFlickerCodeMap: Readonly<Record<CameraAntiFlicker, number>> = Object.freeze({
+  auto: 0x00, '60hz': 0x01, '50hz': 0x02,
+})
+export const photoCountdownValues: readonly CameraPhotoCountdown[] = Object.freeze([0, 3, 5, 7])
+export const shutterSpeedValueMap: Readonly<Record<CameraShutterSpeed, number>> = Object.freeze({
+  '1/8000': 0x8000 | 8000, '1/6400': 0x8000 | 6400, '1/5000': 0x8000 | 5000, '1/4000': 0x8000 | 4000,
+  '1/3200': 0x8000 | 3200, '1/2500': 0x8000 | 2500, '1/2000': 0x8000 | 2000, '1/1600': 0x8000 | 1600,
+  '1/1250': 0x8000 | 1250, '1/1000': 0x8000 | 1000, '1/800': 0x8000 | 800, '1/640': 0x8000 | 640,
+  '1/500': 0x8000 | 500, '1/400': 0x8000 | 400, '1/320': 0x8000 | 320, '1/240': 0x8000 | 240,
+  '1/200': 0x8000 | 200, '1/160': 0x8000 | 160, '1/120': 0x8000 | 120, '1/100': 0x8000 | 100,
+  '1/80': 0x8000 | 80, '1/60': 0x8000 | 60, '1/50': 0x8000 | 50, '1/30': 0x8000 | 30,
+  '1s': 1, '2s': 2, '4s': 4, '8s': 8,
+})
+export const captureModeCodeMap: Readonly<Record<CameraCaptureMode, number>> = Object.freeze({
+  slow_motion: 0x00, video: 0x01, timelapse: 0x02, photo: 0x05,
+  hyperlapse: 0x0a, panorama: 0x0c, motionlapse: 0x18, livestream: 0x1a, low_light: 0x28,
 })
 export const colorCodeMap: Readonly<Record<CameraColorProfile, number>> = Object.freeze({
   normal: 0x00, hlg: 0x3c, dlog_m: 0x3d,
@@ -57,7 +94,7 @@ export const colorCodeMap: Readonly<Record<CameraColorProfile, number>> = Object
 export const gimbalSpeedCodeMap: Readonly<Record<GimbalSpeed, number>> = Object.freeze({
   fast: 0x00, default: 0x01, slow: 0x02,
 })
-const captureModeNames: Readonly<Record<number, string>> = Object.freeze({
+const captureModeNames: Readonly<Record<number, CameraCaptureMode>> = Object.freeze({
   0x00: 'slow_motion', 0x01: 'video', 0x02: 'timelapse', 0x05: 'photo',
   0x0a: 'hyperlapse', 0x0c: 'panorama', 0x18: 'motionlapse', 0x1a: 'livestream', 0x28: 'low_light',
 })
@@ -70,7 +107,20 @@ export type CameraControlCommand =
   | { kind: 'takePhoto' }
   | { kind: 'recordVideo'; start: boolean }
   | { kind: 'exposureMode'; mode: CameraExposureMode }
+  | { kind: 'shutterSpeed'; shutter: CameraShutterSpeed }
+  | { kind: 'readShutterSpeed' }
   | { kind: 'iso'; iso: CameraIso }
+  | { kind: 'readIso' }
+  | { kind: 'isoMax'; isoMax: CameraIsoMax }
+  | { kind: 'focusMode'; mode: CameraFocusMode }
+  | { kind: 'productShowcase'; enabled: boolean }
+  | { kind: 'aeLock'; locked: boolean }
+  | { kind: 'readAeLock' }
+  | { kind: 'antiFlicker'; mode: CameraAntiFlicker }
+  | { kind: 'photoCountdown'; seconds: CameraPhotoCountdown }
+  | { kind: 'readCameraParam'; pid: 0x000f | 0x003b }
+  | { kind: 'readAudioParam' }
+  | { kind: 'captureMode'; mode: CameraCaptureMode }
   | { kind: 'whiteBalance'; mode: 'auto' }
   | { kind: 'whiteBalance'; mode: 'custom'; kelvin: number }
   | { kind: 'ev'; ev: number }
@@ -104,11 +154,24 @@ export const commandRegistry = Object.freeze({
   takePhoto: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x01, access: 'control' }),
   recordVideo: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x02, access: 'control' }),
   exposureMode: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x1e, access: 'control' }),
+  focusMode: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x24, access: 'control' }),
+  shutterSpeed: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x28, access: 'control' }),
+  readShutterSpeed: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x29, access: 'read' }),
   iso: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x2a, access: 'control' }),
+  readIso: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x2b, access: 'read' }),
   whiteBalance: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x2c, access: 'control' }),
   ev: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x2e, access: 'control' }),
   colorProfile: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x42, access: 'control' }),
+  antiFlicker: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x46, access: 'control' }),
+  photoCountdown: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x4a, access: 'control' }),
+  aeLock: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x68, access: 'control' }),
+  readAeLock: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x69, access: 'read' }),
+  isoMax: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x8e, access: 'control' }),
+  productShowcase: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x8e, access: 'control' }),
+  readCameraParam: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x8e, access: 'read' }),
+  readAudioParam: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0xa0, access: 'read' }),
   digitalZoom: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0xb8, access: 'control' }),
+  captureMode: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0xe1, access: 'control' }),
   medTele: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0xff, access: 'control' }),
   trackBox: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0xa6, access: 'control' }),
   stopTracking: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0xa6, access: 'control' }),
@@ -131,17 +194,64 @@ export function boundedAngle(yawDeg: number, pitchDeg: number, maxRateDps = moti
   return { yawDeg: yaw / 10, pitchDeg: pitch / 10, durationTicks, rateDps: rate }
 }
 
-export function steerMotionPlan(yawSign: number, pitchSign: number, speedDegPerSec: number) {
-  const ys = Math.sign(yawSign), ps = Math.sign(pitchSign)
+export interface SteerPlanOptions {
+  curve?: GimbalSteerCurve
+  holdMs?: number
+  magnitude?: number
+}
+
+export function steerMotionPlan(
+  yawAxis: number,
+  pitchAxis: number,
+  speedDegPerSec: number,
+  options: SteerPlanOptions = {},
+) {
+  if (!Number.isFinite(yawAxis) || !Number.isFinite(pitchAxis)) throw new Error('No steering direction')
+  const rawMag = Math.hypot(yawAxis, pitchAxis)
+  if (!(rawMag > 0.001)) throw new Error('No steering direction')
+  const ux = yawAxis / rawMag
+  const uy = pitchAxis / rawMag
+  const ys = Math.abs(ux) >= 0.08 ? Math.sign(ux) : 0
+  const ps = Math.abs(uy) >= 0.08 ? Math.sign(uy) : 0
   if (ys === 0 && ps === 0) throw new Error('No steering direction')
-  const rate = Math.min(motionLimits.maxDegreesPerSecond, Math.max(motionLimits.minDegreesPerSecond,
+
+  const curve: GimbalSteerCurve = options.curve === 'progressive' ? 'progressive' : 'linear'
+  const maxRate = Math.min(motionLimits.maxDegreesPerSecond, Math.max(motionLimits.minDegreesPerSecond,
     Number.isFinite(speedDegPerSec) ? speedDegPerSec : motionLimits.defaultRotationSpeedDegPerSec))
+  const explicitMag = options.magnitude !== undefined && Number.isFinite(options.magnitude)
+    ? options.magnitude
+    : (Math.abs(yawAxis) <= 1 && Math.abs(pitchAxis) <= 1 && rawMag < 1 ? rawMag : 1)
+  const effectiveMag = Math.min(1, Math.max(0.1, explicitMag))
+
+  let scale = effectiveMag
+  if (curve === 'progressive') {
+    // Smooth fine-control response near stick center plus quadratic ramp over hold duration (0 -> 900 ms).
+    const radialGain = 0.25 * effectiveMag + 0.75 * effectiveMag * effectiveMag
+    let timeGain = 1
+    if (options.holdMs !== undefined && Number.isFinite(options.holdMs)) {
+      const t = Math.min(1, Math.max(0, options.holdMs / 900))
+      timeGain = 0.3 + 0.7 * (1 - (1 - t) * (1 - t))
+    }
+    scale = radialGain * timeGain
+  }
+  const rate = Math.min(
+    motionLimits.maxDegreesPerSecond,
+    Math.max(motionLimits.minDegreesPerSecond, Math.round(maxRate * scale * 10) / 10),
+  )
   const targetSec = rate >= 45 ? 0.25 : rate >= 20 ? 0.4 : 0.6
-  const stepYaw = ys ? ys * Math.min(motionLimits.yawStepDeg, Math.max(2.5, Math.round(rate * targetSec * 10) / 10)) : 0
-  const stepPitch = ps ? ps * Math.min(motionLimits.pitchStepDeg, Math.max(2.0, Math.round(rate * targetSec * 10) / 10)) : 0
+  const totalStep = Math.max(2.0, rate * targetSec)
+  const rawYaw = ys ? ux * totalStep : 0
+  const rawPitch = ps ? uy * totalStep : 0
+  const clampAxis = (v: number, minMag: number, maxMag: number) => {
+    if (v === 0) return 0
+    const s = Math.sign(v)
+    return s * Math.min(maxMag, Math.max(minMag, Math.round(Math.abs(v) * 10) / 10))
+  }
+  const stepYaw = clampAxis(rawYaw, ys && !ps ? 2.5 : 0.5, motionLimits.yawStepDeg)
+  const stepPitch = clampAxis(rawPitch, ps && !ys ? 2.0 : 0.5, motionLimits.pitchStepDeg)
   const target = boundedAngle(stepYaw, stepPitch, rate)
-  const intervalMs = Math.max(140, Math.min(450, Math.round(target.durationTicks * 100 * 0.65)))
-  return { ...target, yawSign: ys, pitchSign: ps, intervalMs }
+  const intervalMs = Math.max(110, Math.min(320, Math.round(target.durationTicks * 100 * 0.55)))
+  return { ...target, yawSign: ys, pitchSign: ps, curve, intervalMs }
 }
 
 export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array {
@@ -195,9 +305,59 @@ export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array 
       if (command.mode !== 'auto' && command.mode !== 'manual') throw new Error('Unknown exposure mode')
       payload = Uint8Array.of(command.mode === 'manual' ? 0x04 : 0x01, 0x00)
       break
+    case 'focusMode': {
+      if (!Object.hasOwn(focusModeCodeMap, command.mode)) throw new Error('Unknown focus mode')
+      payload = Uint8Array.of(focusModeCodeMap[command.mode])
+      break
+    }
+    case 'shutterSpeed': {
+      if (!Object.hasOwn(shutterSpeedValueMap, command.shutter)) throw new Error('Unsupported shutter speed')
+      const code = shutterSpeedValueMap[command.shutter]
+      // Pocket 3 02/28 capture-confirmed 7-byte payload: 01 [u16le(0x8000|denom or sec)] 00 00 00 40.
+      payload = Uint8Array.of(0x01, code & 0xff, (code >> 8) & 0xff, 0x00, 0x00, 0x00, 0x40)
+      break
+    }
+    case 'readShutterSpeed':
+    case 'readIso':
+    case 'readAeLock':
+    case 'readAudioParam':
+      payload = new Uint8Array(0)
+      break
     case 'iso': {
       if (!Object.hasOwn(isoCodeMap, command.iso)) throw new Error('Unsupported ISO value')
       payload = Uint8Array.of(isoCodeMap[command.iso])
+      break
+    }
+    case 'isoMax': {
+      if (!Object.hasOwn(isoMaxCodeMap, command.isoMax)) throw new Error('Unsupported ISO MAX value')
+      // Pocket 3 02/8E keyed parameter store SET: 01 01 [pid u16le = 0x000f] [len=01] [code]
+      payload = Uint8Array.of(0x01, 0x01, 0x0f, 0x00, 0x01, isoMaxCodeMap[command.isoMax])
+      break
+    }
+    case 'productShowcase':
+      // Pocket 3 02/8E keyed parameter store SET: 01 01 [pid u16le = 0x003b] [len=02] 01 [0|1]
+      payload = Uint8Array.of(0x01, 0x01, 0x3b, 0x00, 0x02, 0x01, command.enabled ? 0x01 : 0x00)
+      break
+    case 'readCameraParam':
+      if (command.pid !== 0x000f && command.pid !== 0x003b) throw new Error('Unsupported camera parameter PID')
+      payload = Uint8Array.of(0x00, 0x01, command.pid & 0xff, (command.pid >> 8) & 0xff)
+      break
+    case 'antiFlicker': {
+      if (!Object.hasOwn(antiFlickerCodeMap, command.mode)) throw new Error('Unknown anti-flicker mode')
+      payload = Uint8Array.of(antiFlickerCodeMap[command.mode])
+      break
+    }
+    case 'photoCountdown': {
+      if (!photoCountdownValues.includes(command.seconds)) throw new Error('Expected photo countdown 0, 3, 5, or 7 seconds')
+      payload = Uint8Array.of(0x00, 0x01, command.seconds, 0x00, 0x00, 0x00)
+      break
+    }
+    case 'aeLock':
+      payload = Uint8Array.of(command.locked ? 0x01 : 0x00)
+      break
+    case 'captureMode': {
+      if (!Object.hasOwn(captureModeCodeMap, command.mode)) throw new Error('Unknown capture mode')
+      payload = Uint8Array.of(captureModeCodeMap[command.mode])
       break
     }
     case 'whiteBalance': {
@@ -225,7 +385,8 @@ export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array 
     }
     case 'digitalZoom': {
       if (!Number.isFinite(command.zoom) || command.zoom < 1 || command.zoom > 4) throw new Error('Expected zoom in [1.0, 4.0]')
-      const pos = Math.round(command.zoom * 100)
+      // Pocket 3 02/B8 (0A 4E + u16le) encodes 35mm-eq focal length in 0.1 mm units (20.0 mm = 200 = 1.0x .. 80.0 mm = 800 = 4.0x).
+      const pos = Math.round(command.zoom * 200)
       payload = Uint8Array.of(0x0a, 0x4e, pos & 0xff, (pos >> 8) & 0xff)
       break
     }
@@ -475,4 +636,64 @@ export function readTrackingTelemetry(f: DumlFrame): TrackingTelemetry | null {
 export function parseTrackingPollReply(payload: Uint8Array): boolean | null {
   if (payload.length < 2 || payload[0] !== 0) return null
   return payload[1] !== 0
+}
+
+/** Parse 02/29 shutter speed GET reply: [status=00, ..., u16le(0x8000|denom or sec)]. */
+export function parseShutterReply(payload: Uint8Array): CameraShutterSpeed | null {
+  if (payload.length < 3 || payload[0] !== 0) return null
+  // Common layouts: [00, lo, hi, ...] or [00, 01, lo, hi, ...]
+  const candidates = payload.length >= 4
+    ? [payload[1] | (payload[2] << 8), payload[2] | (payload[3] << 8)]
+    : [payload[1] | (payload[2] << 8)]
+  for (const val of candidates) {
+    for (const [label, code] of Object.entries(shutterSpeedValueMap) as [CameraShutterSpeed, number][]) {
+      if (code === val) return label
+    }
+  }
+  return null
+}
+
+/** Parse 02/2B ISO GET reply: [status=00, isoCode]. */
+export function parseIsoReply(payload: Uint8Array): CameraIso | null {
+  if (payload.length < 2 || payload[0] !== 0) return null
+  const code = payload[1]
+  for (const [label, val] of Object.entries(isoCodeMap)) {
+    if (val === code) return label === 'auto' ? 'auto' : (Number(label) as CameraIso)
+  }
+  return null
+}
+
+/** Parse 02/69 AE lock GET reply: [status=00, locked]. */
+export function parseAeLockReply(payload: Uint8Array): boolean | null {
+  if (payload.length < 2 || payload[0] !== 0) return null
+  return payload[1] !== 0
+}
+
+/** Parse 02/8E keyed parameter GET reply: [status=00, op, count, pidLo, pidHi, len, value...]. */
+export function parseCameraParamReply(payload: Uint8Array, expectedPid: 0x000f | 0x003b): Uint8Array | null {
+  if (payload.length < 6 || payload[0] !== 0) return null
+  for (let i = 1; i <= payload.length - 4; i++) {
+    const pid = payload[i] | (payload[i + 1] << 8)
+    if (pid !== expectedPid) continue
+    const len = payload[i + 2]
+    if (len >= 1 && i + 3 + len <= payload.length) {
+      return payload.subarray(i + 3, i + 3 + len)
+    }
+  }
+  return null
+}
+
+export function parseIsoMaxReply(payload: Uint8Array): CameraIsoMax | null {
+  const val = parseCameraParamReply(payload, 0x000f)
+  if (!val || val.length < 1) return null
+  for (const [label, code] of Object.entries(isoMaxCodeMap)) {
+    if (code === val[0]) return Number(label) as CameraIsoMax
+  }
+  return null
+}
+
+export function parseProductShowcaseReply(payload: Uint8Array): boolean | null {
+  const val = parseCameraParamReply(payload, 0x003b)
+  if (!val || val.length < 1) return null
+  return val[val.length - 1] !== 0
 }

@@ -77,12 +77,14 @@ export interface ViewState {
   activeInputs: readonly Source[]
   sta?: 'connected' | 'disconnected'
   inputMode?: InputMode
-  /** Selected low-power profile for the next start. */
-  profile?: '480p' | '720p'
+  /** Selected stream profile for the next start. */
+  profile?: '480p' | '720p' | '1080p'
+  /** Soft privacy pause: suspends A/V ingestion and output while keeping links alive. */
+  privacyPaused?: boolean
 }
 
 export type UiAction = 'emergencyStop' | 'mute' | 'stopWatch' | 'startWatch' | 'center' | 'interrupt'
-  | 'toggleLayout' | 'togglePreview' | 'nudgeLeft' | 'nudgeRight' | 'nudgeUp' | 'nudgeDown'
+  | 'toggleLayout' | 'togglePreview' | 'togglePrivacy' | 'nudgeLeft' | 'nudgeRight' | 'nudgeUp' | 'nudgeDown'
   | 'steerLeft' | 'steerRight' | 'steerUp' | 'steerDown' | 'steerStop'
   | 'selfie' | 'inputCamera' | 'inputUser' | 'inputBoth' | 'profile480' | 'profile720'
 

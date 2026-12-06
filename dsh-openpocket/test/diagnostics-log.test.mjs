@@ -10,7 +10,7 @@ import { createPocketHost } from '../lib/host.js'
 import { mockBridge } from '../lib/mock.js'
 import { socketPeer } from './fixtures/sta-peer.mjs'
 import { createMacConsole } from '../lib/mac-console.js'
-import { createDebugLeaseStore, createDiagnosticFileSink, createSavedWifiStore, wifiPassword } from '../native/mac-console.mjs'
+import { createDebugLeaseStore, createDiagnosticFileSink, createSavedWifiStore, defaultSavedWifiDir, wifiPassword } from '../native/mac-console.mjs'
 
 const origin = 'http://127.0.0.1:41234'
 const deviceId = '00000000-0000-4000-8000-000000000042'
@@ -500,37 +500,14 @@ test('opt-in local debug access is off by default, writes 0600 lease without lea
   await assert.rejects(stat(leaseStore.filePath), { code: 'ENOENT' })
 })
 
-test('opt-in saved Wi-Fi stores only metadata on disk (0600), round-trips UTF-8/quoted password via Keychain stdin, reconnects without re-entry, and clears cleanly', async t => {
+test('opt-in cross-platform saved Wi-Fi seals password in plugin data dir (0600), round-trips UTF-8/quotes, reconnects without re-entry, and clears cleanly', async t => {
+  assert.ok(defaultSavedWifiDir('win32', { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local' }, 'C:\\Users\\demo').endsWith('openpocket'))
+  assert.ok(defaultSavedWifiDir('linux', { XDG_DATA_HOME: '/tmp/xdg' }, '/home/demo').endsWith('/tmp/xdg/openpocket'))
   const dir = await mkdtemp(join(tmpdir(), 'openpocket-saved-wifi-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const keychain = new Map()
-  const deletedAccounts = []
-  const store = createSavedWifiStore(dir, {
-    platform: 'darwin',
-    async runInteractive(script) {
-      const m = /^add-generic-password -U -s ([^\s]+) -a ([^\s]+) -T \/usr\/bin\/security -X ([0-9a-f]+)\n$/.exec(script)
-      assert.ok(m, 'must send strictly ASCII hex command over stdin')
-      keychain.set(`${m[1]}:${m[2]}`, Buffer.from(m[3], 'hex'))
-    },
-    async run(exec, args) {
-      assert.equal(exec, '/usr/bin/security')
-      const sIdx = args.indexOf('-s'), aIdx = args.indexOf('-a')
-      const key = `${args[sIdx + 1]}:${args[aIdx + 1]}`
-      if (args[0] === 'find-generic-password') {
-        const val = keychain.get(key)
-        if (!val) throw Object.assign(new Error('not found'), { code: 44 })
-        return { stdout: Buffer.concat([val, Buffer.from('\n')]), stderr: Buffer.alloc(0) }
-      }
-      if (args[0] === 'delete-generic-password') {
-        deletedAccounts.push(args[aIdx + 1])
-        keychain.delete(key)
-        return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
-      }
-      throw new Error('unexpected security op: ' + args[0])
-    },
-  })
+  const store = createSavedWifiStore(dir)
 
-  // Round-trip a tricky SSID + UTF-8/quoted password directly in store.
+  // Round-trip a tricky SSID + UTF-8/quoted password directly in cross-platform store.
   const trickySsid = '客厅 Wi-Fi "5G"'
   const trickyPass = '密码 "P@ss" 987!'
   const saved = await store.save(trickySsid, trickyPass)
@@ -538,11 +515,14 @@ test('opt-in saved Wi-Fi stores only metadata on disk (0600), round-trips UTF-8/
   assert.equal(saved.hasPassword, true)
   const fileStat = await stat(store.filePath)
   assert.equal(fileStat.mode & 0o777, 0o600)
+  const keyStat = await stat(store.keyPath)
+  assert.equal(keyStat.mode & 0o777, 0o600)
   const rawFile = await readFile(store.filePath, 'utf8')
-  assert.equal(rawFile.includes(trickyPass), false, 'plaintext password must NEVER touch disk')
+  assert.equal(rawFile.includes(trickyPass), false, 'plaintext password must not be stored directly in JSON')
   assert.equal(await store.readPassword(trickySsid), trickyPass)
   await store.clear()
-  assert.equal(keychain.size, 0)
+  await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
+  await assert.rejects(stat(store.keyPath), { code: 'ENOENT' })
   assert.equal(await store.loadMeta(), null)
 
   // Full console + panel lifecycle: save on rememberWifi, reuse via useSavedWifi, guard conflicts, clear via /api/saved-wifi.
@@ -616,10 +596,10 @@ test('opt-in saved Wi-Fi stores only metadata on disk (0600), round-trips UTF-8/
     { ssid: secretSsid, password: secretPass },
   ])
 
-  // Clear saved Wi-Fi via API removes metadata and Keychain item.
+  // Clear saved Wi-Fi via API removes saved-wifi.json and key file cleanly.
   const cleared = await post('saved-wifi', { action: 'clear' })
   assert.equal(cleared.status, 200)
   assert.equal((await cleared.json()).savedWifi, null)
-  assert.equal(keychain.size, 0)
   await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
+  await assert.rejects(stat(store.keyPath), { code: 'ENOENT' })
 })

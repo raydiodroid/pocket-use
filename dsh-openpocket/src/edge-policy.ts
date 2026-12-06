@@ -27,6 +27,14 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
     if(f.cmdId===0x01)return same(p,[1])
     if(f.cmdId===0x02)return same(p,[0])||same(p,[1])
     if(f.cmdId===0x1e)return same(p,[1,0])||same(p,[4,0])
+    if(f.cmdId===0x24)return p.length===1 && (p[0]===1 || p[0]===2)
+    if(f.cmdId===0x28){
+      if(p.length!==7 || p[0]!==1 || p[3]!==0 || p[4]!==0 || p[5]!==0 || p[6]!==0x40)return false
+      const code=p[1]|(p[2]<<8)
+      const denom=code&0x7fff
+      return (code&0x8000)!==0 ? (denom>=30 && denom<=8000) : [1,2,4,8].includes(code)
+    }
+    if(f.cmdId===0x29 || f.cmdId===0x2b || f.cmdId===0x69 || f.cmdId===0xa0)return p.length===0
     if(f.cmdId===0x2a)return p.length===1 && (p[0]===0 || (p[0]>=2 && p[0]<=9))
     if(f.cmdId===0x2c){
       if(same(p,[0,0,0,0,0]))return true
@@ -38,6 +46,15 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
     }
     if(f.cmdId===0x2e)return p.length===1 && p[0]>=7 && p[0]<=25
     if(f.cmdId===0x42)return p.length===1 && [0x00,0x3c,0x3d].includes(p[0])
+    if(f.cmdId===0x46)return p.length===1 && [0,1,2].includes(p[0])
+    if(f.cmdId===0x4a)return p.length===6 && p[0]===0 && p[1]===1 && [0,3,5,7].includes(p[2]) && p[3]===0 && p[4]===0 && p[5]===0
+    if(f.cmdId===0x68)return p.length===1 && (p[0]===0 || p[0]===1)
+    if(f.cmdId===0x8e){
+      if(same(p,[0,1,0x0f,0]) || same(p,[0,1,0x3b,0]))return true
+      if(p.length===6 && p[0]===1 && p[1]===1 && p[2]===0x0f && p[3]===0 && p[4]===1 && p[5]>=1 && p[5]<=7)return true
+      if(p.length===7 && p[0]===1 && p[1]===1 && p[2]===0x3b && p[3]===0 && p[4]===2 && p[5]===1 && (p[6]===0 || p[6]===1))return true
+      return false
+    }
     if(f.cmdId===0xa5)return same(p,[0])
     if(f.cmdId===0xa6){
       if(p.length!==21 || p[1]!==0 || p[2]!==0)return false
@@ -53,10 +70,11 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
       if(same(p,[0xff,0,0,0]))return true
       if(p.length===4 && p[0]===0x0a && p[1]===0x4e){
         const pos=p[2]|(p[3]<<8)
-        return pos>=100 && pos<=400
+        return pos>=200 && pos<=800
       }
       return false
     }
+    if(f.cmdId===0xe1)return p.length===1 && [0x00,0x01,0x02,0x05,0x0a,0x0c,0x18,0x1a,0x28].includes(p[0])
     if(f.cmdId===0xff)return same(p,[0,0x15,0,0x0d,0,0,0])||same(p,[0,0x15,0,0x01,0,0,0])
   }
   if(f.flags===0x40 && f.receiver===8 && f.cmdSet===8 && f.cmdId===0x79)return same(p,[0])
@@ -79,8 +97,8 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
   if(f.cmdSet===2 && f.cmdId===0x8e)return [0,1].some(n=>same(p,[1,1,26,0,1,n]))
   if(f.cmdSet===8 && f.cmdId===0x78 && p.length>=15){
     const url=text.encode('rtmp://'+receiver+':1935/live/pocket'),rate=p[4]+p[5]*256
-    return [4,0x47].includes(p[3]) && rate>=1000 && rate<=2000 &&
-      same(p,[0,url.length+11,0,p[3],p[4],p[5],2,0,2,0,0,0,url.length,0,...url])
+    return [0x04,0x0a,0x47].includes(p[3]) && rate>=1000 && rate<=6000 && [2,3].includes(p[8]) &&
+      same(p,[0,url.length+11,0,p[3],p[4],p[5],2,0,p[8],0,0,0,url.length,0,...url])
   }
   return false
 }

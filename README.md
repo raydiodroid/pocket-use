@@ -15,12 +15,31 @@ OpenPocket 是一个面向 **DJI Osmo Pocket 3（HG212）** 的跨平台具身�
 
 ## 核心能力
 
-- **无线连接与起停播**：支持 BLE 配对 + STA Wi-Fi RTMP 推流（480p / 720p，实时视频 + 48 kHz 机身麦），以及相机自带热点 AP 直连模式（UDP:9004 原生 H.264 实时画面）。
-- **安全云台控制（STA UDP:9004）**：相对转角（5–90°/s 连续调速与 4 档预设、0.2 s 最小保护步长）、长按连续转向、一键回中/180° 自拍翻转、Follow/FPV/Lock 模式切换与 A/B/C 预设机位；实时监测 `04/05` 堵转与限位。
-- **机身原生智能跟随（ActiveTrack 6.0）**：支持在取景窗拖拽框选或通过 `pocket_track_subject` 下发 `02/A6` 目标框、`02/A5` 状态轮询与 `02/89` 实时追踪框回传（已在 Pocket 3 `01.07.05.01` 直播态实测验证）。
-- **相机参数与画面工具**：数码变焦（1.0–4.0x）、2x 中焦、曝光/EV/ISO、白平衡、色彩配置、拍照/录卡、以及 8 个语义化 DSH AI 工具（`pocket_status`、`pocket_look`、`pocket_zoom`、`pocket_move_gimbal`、`pocket_recenter`、`pocket_gimbal_settings`、`pocket_camera_control`、`pocket_track_subject`）。
+- **无线连接与起停播**：支持 BLE 配对 + STA Wi-Fi RTMP 推流（`480p / 720p / 1080p`、`25 / 30 fps`、`1000–6000 kbps`，默认 `720p · 30 fps · 3000 kbps`，实时视频 + 48 kHz 机身麦），以及相机自带热点 AP 直连模式（UDP:9004 原生 H.264 实时画面）。
+- **三栏对称云台操控（STA UDP:9004）**：中心 360° 摇杆 + 外圈点按微调（5°）/长按连转 + 自适应动态步频（渐进/线性曲线，消除低速起手加速卡顿），左侧快捷动作（回中 / 180° 翻转 / 刹停），右侧 4 模式（跟随 / 俯仰锁 / FPV / 锁定，自动补偿 `follow` 与 `follow/tilt_locked → lock` 的固件 Yaw 符号继承怪癖），独立区分「远程转速 5–90°/s」与「手柄跟随速度」，支持 A/B/C 预设机位与多点航迹巡航（`pocket_gimbal_path`）；实时监测 `04/05` 堵转与限位。
+- **机身原生智能跟随（ActiveTrack 6.0）**：支持底部快捷栏一键「框选跟随」（在取景窗点击或拖拽框选）或通过 `pocket_track_subject` 下发 `02/A6` 目标框、`02/A5` 状态轮询与 `02/89` 实时追踪框回传（已在 Pocket 3 `01.07.05.01` 直播态实测验证）。
+- **相机参数、低 Token 巡检与隐私暂停**：数码变焦（`02/B8` 按 20 mm 等效焦距 `0.1 mm` 单位编码 `200..800` 对应 `1.0×–4.0×`）、默认折叠的高级画质与曝光参数区（对焦 AF-C/AF-S、产品展示、AE 锁、曝光 AE/M、EV、白平衡、ISO、ISO 上限、手动快门、抗频闪、展开自动只读回读机身参数），以及 12 个语义化 DSH AI 工具。
 - **本机只读音视频流与外部音频接口**：可选在 `127.0.0.1` 暴露只读 `/video/mjpeg`、`/snapshot.jpg`、`/audio/wav`、`/audio/pcm`，并通过 `SpeechProvider` 与 `openpocket/audio-input` 事件留出音频处理接口（不内置语音识别逻辑）。
-- **安全边界**：所有写入经 TS 与原生桥接双层白名单校验；Wi-Fi 凭据可选择加密存入本机 macOS 登录钥匙串（明文不落盘、不回传网页、不写入诊断日志）；本机调试接入默认关闭且带 30 分钟自动撤销租约。
+- **安全边界**：所有写入经 TS 与原生桥接双层白名单校验；Wi-Fi 凭据可按需保存至本机跨端插件数据目录（`0600` AES-256-GCM 封装，不回传网页、不写入诊断日志）；本机调试接入默认关闭且带 30 分钟自动撤销租约。
+
+---
+
+## 12 个 DSH AI 工具速查
+
+| 工具 | 作用与调用建议 |
+|---|---|
+| `pocket_status` | 读取链路状态（BLE/RTMP/STA）、电量、温度、SD 剩余容量、云台姿态/模式、已存机位、跟随与隐私暂停状态（建议先调用）。 |
+| `pocket_look` | 获取最新清晰帧（`stable`）或近期变化序列（`recent`）。长时守望建议先用 `pocket_compare_frames` 省图片 Token。 |
+| `pocket_zoom` | 对最新画面的归一化 ROI `[0..1]` 局部放大裁剪，用于读清远处的文字、标签或细节。 |
+| `pocket_compare_frames` | 零均值曝光补偿 `16×9` 亮度网格变化检测，**仅返回纯 JSON 变化指标与热点区域**、不吐原图，大幅节省 VLM Token。 |
+| `pocket_privacy_pause` | 软暂停/恢复音视频采集与本机流，不断开 BLE/RTMP/STA，恢复时零重连延迟。 |
+| `pocket_move_gimbal` | 相对转向（`+yaw` 右转、`+pitch` 上抬，4 种云台模式自动统一方向），支持 5–90°/s 调速，转稳后返回最新实拍图。 |
+| `pocket_stop_gimbal` | 立即刹停当前云台转动（可选同时取消 ActiveTrack），**不断直播流**。 |
+| `pocket_gimbal_path` | 按已存 A/B/C 机位或自定义航点执行多点平滑巡航，可随时通过 `pocket_stop_gimbal` 中断。 |
+| `pocket_recenter` | `center` 云台回中，或 `selfie` 180° 双向翻转（前朝/自拍切换）。 |
+| `pocket_gimbal_settings` | 切换 4 种云台模式（`follow`/`tilt_locked`/`fpv`/`lock`）、手柄跟随速度（`speed`）、远程转速（5–90°/s）、渐进/线性曲线及 A/B/C 机位读写。 |
+| `pocket_camera_control` | 调节/只读回读相机参数。**直播态实测生效**：变焦 `1.0–4.0×`、对焦、产品展示、曝光/快门/EV/ISO/ISO 上限/AE 锁、白平衡、抗频闪、`sync_params=true`、拍照/录卡。（`med_tele`、`hlg/dlog_m`、`photo_countdown` 仅非直播态支持。） |
+| `pocket_track_subject` | 机身原生 ActiveTrack 6.0 智能跟随（`start` 归一化框选锁定、`stop` 取消、`status` 查询）。 |
 
 ---
 

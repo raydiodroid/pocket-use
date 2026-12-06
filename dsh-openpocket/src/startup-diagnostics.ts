@@ -2,7 +2,7 @@
 const codes = {
   FORM_INVALID:['form','请核对设备、私网 IPv4、画质及热点名称的 UTF-8 字节长度。'],
   WIFI_KEYCHAIN_UNAVAILABLE:['wifi-keychain','未能从 macOS 钥匙串读取该网络密码（可能未保存密码、通过 iPhone 自动热点连接，或取消了系统授权），请取消勾选后手动输入密码。'],
-  WIFI_SAVED_UNAVAILABLE:['wifi-saved','未能从本机钥匙串读取已保存的 Wi-Fi 密码，请重新输入密码或点击「清除已保存」后重试。'],
+  WIFI_SAVED_UNAVAILABLE:['wifi-saved','未能读取已保存的 Wi-Fi 凭据，请重新输入密码或点击「清除已保存」后重试。'],
   START_FAILED:['startup','设备启动未完成，请重新扫描后重试。'],
   HELPER_START:['helper','无法启动或认证本机助手，请重新编译并检查 helper 路径和执行权限。'],
   BLE_SCAN_TIMEOUT:['scan','蓝牙扫描未在期限内完成，请检查系统蓝牙权限并重试。'],

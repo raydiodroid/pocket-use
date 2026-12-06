@@ -18,25 +18,32 @@ const frame = {
   attachment: { attachmentId: 'fixture', mediaType: 'image/jpeg', width: 16, height: 16, bytes: 12 },
 }
 
-test('Cordis activation registers eight semantic tools with no bridge', async () => {
+test('Cordis activation registers twelve semantic tools with no bridge', async () => {
   assert.deepEqual(inject, ['tools'])
   const tools = load()
   assert.deepEqual([...tools.keys()].sort(), [
-    'pocket_camera_control', 'pocket_gimbal_settings', 'pocket_look', 'pocket_move_gimbal',
-    'pocket_recenter', 'pocket_status', 'pocket_track_subject', 'pocket_zoom',
+    'pocket_camera_control', 'pocket_compare_frames', 'pocket_gimbal_path', 'pocket_gimbal_settings', 'pocket_look',
+    'pocket_move_gimbal', 'pocket_privacy_pause', 'pocket_recenter', 'pocket_status',
+    'pocket_stop_gimbal', 'pocket_track_subject', 'pocket_zoom',
   ])
   const status = await tools.get('pocket_status').execute({}, { signal })
   assert.equal(status.attitude, null)
   assert.deepEqual(status.activeInputs, [])
   assert.equal(status.rtmp, 'stopped')
+  assert.equal(status.steerCurve, 'progressive')
+  assert.equal(status.privacyPaused, false)
   for (const [name, args] of [
     ['pocket_look', {}],
     ['pocket_zoom', { x: 0.1, y: 0.1, width: 0.5, height: 0.5 }],
     ['pocket_move_gimbal', delta],
     ['pocket_recenter', { mode: 'center' }],
     ['pocket_gimbal_settings', { mode: 'fpv' }],
+    ['pocket_gimbal_path', { presets: ['A', 'B'] }],
     ['pocket_camera_control', { zoom: 2 }],
     ['pocket_track_subject', { action: 'stop' }],
+    ['pocket_compare_frames', { action: 'snapshot' }],
+    ['pocket_privacy_pause', { paused: true }],
+    ['pocket_stop_gimbal', {}],
   ]) {
     await assert.rejects(tools.get(name).execute(args, { signal }), /session unavailable/)
   }

@@ -41,6 +41,7 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
   let server = null
   let activePort = defaultPort
   let enabled = false
+  let paused = false
   let latestJpeg = null
   let audioRateHz = 48000
   let audioChannels = 2
@@ -63,7 +64,8 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
       pcmUrl: base ? `${base}/audio/pcm` : null,
       videoClients: videoClients.size,
       audioClients: audioClients.size,
-      hasVideo: !!latestJpeg,
+      hasVideo: !paused && !!latestJpeg,
+      paused,
       audioRateHz: audioFormatKnown ? audioRateHz : null,
       audioChannels: audioFormatKnown ? audioChannels : null,
     }
@@ -116,7 +118,7 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     }
 
     if (path === '/snapshot.jpg') {
-      if (!latestJpeg) return stop(503)
+      if (paused || !latestJpeg) return stop(503)
       res.writeHead(200, safeHeaders({
         'Content-Type': 'image/jpeg',
         'Content-Length': String(latestJpeg.byteLength),
@@ -139,7 +141,7 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
       req.once('close', cleanup)
       res.once('close', cleanup)
       res.once('error', cleanup)
-      if (latestJpeg) writeMjpegPart(res, latestJpeg)
+      if (!paused && latestJpeg) writeMjpegPart(res, latestJpeg)
       notify()
       return
     }
@@ -220,6 +222,7 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
   }
 
   function pushFrame(jpeg) {
+    if (paused) return
     if (!jpeg || !jpeg.byteLength || jpeg.byteLength > 4 * 1024 * 1024) return
     const copy = Buffer.from(jpeg)
     latestJpeg = copy
@@ -233,6 +236,7 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
   }
 
   function pushAudio(chunk) {
+    if (paused) return
     if (!chunk?.pcm?.byteLength || ![16000, 48000].includes(chunk.sampleRateHz) || ![1, 2].includes(chunk.channels)) return
     audioRateHz = chunk.sampleRateHz
     audioChannels = chunk.channels
@@ -255,7 +259,17 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     }
   }
 
+  function setPaused(nextPaused) {
+    const flag = nextPaused === true
+    if (paused === flag) return status()
+    paused = flag
+    if (paused) latestJpeg = null
+    notify()
+    return status()
+  }
+
   async function stopStream() {
+    paused = false
     latestJpeg = null
     audioFormatKnown = false
     await disable()
@@ -265,6 +279,7 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     status,
     enable,
     disable,
+    setPaused,
     pushFrame,
     pushAudio,
     stopStream,

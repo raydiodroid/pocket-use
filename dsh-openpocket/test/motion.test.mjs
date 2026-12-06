@@ -435,6 +435,7 @@ test('manualSteer streams bounded 04/14 steps, tolerates BUSY, auto-stops on wat
   const a = setup()
   let ended = null
   a.push(1000, 0)
+  await a.session.gimbalSettings({ steerCurve: 'linear' }, forever())
   a.session.manualSteer(-10, 0, summary => { ended = summary })
   await drain()
   assert.equal(a.writes.length, 1)
@@ -515,8 +516,8 @@ test('adjustable rotation speed enforces 5..90 deg/s bounds, updates MotionWitne
   assert.equal((await slowMove).settled.atMs, 6220)
   assert.equal(a.frames.length, framesBeforeSlow + 1)
 
-  // manualSteer scales displacement and cadence for turbo (90 deg/s: 15 deg / 2 ticks / 140 ms).
-  await a.session.gimbalSettings({ rotationSpeedDegPerSec: 90 }, forever())
+  // manualSteer scales displacement and cadence for turbo (90 deg/s: 15 deg / 2 ticks / 140 ms) under linear curve.
+  await a.session.gimbalSettings({ rotationSpeedDegPerSec: 90, steerCurve: 'linear' }, forever())
   a.push(8000, 0)
   const beforeWrites = a.writes.length
   a.session.manualSteer(1, 0)
@@ -615,7 +616,7 @@ test('gimbalSettings and cameraControl encode exact Pocket 3 DUML payloads, corr
   }, forever())
   assert.equal(c.applied.length, 7)
   assert.deepEqual(a.writes.map(f => [f.receiver, f.cmdSet, f.cmdId, hex(f.payload)]), [
-    [1, 2, 0xb8, '0a4ec800'],       // 2.0x = 200 (0x00c8)
+    [1, 2, 0xb8, '0a4e9001'],       // 2.0x = 40.0mm = 400 (0x0190)
     [1, 2, 0xff, '0015000d000000'], // Med-Tele enable
     [1, 2, 0x1e, '0400'],           // manual exposure
     [1, 2, 0x2e, '0d'],             // -1.0 EV = 16 - 3 = 13 (0x0d)
@@ -652,11 +653,44 @@ test('follow mode compensates inverted 04/14 wire yaw while preserving dYawRel M
   await followMove
 
   // manualSteer also negates yaw in follow mode while leaving pitch untouched.
+  await a.session.gimbalSettings({ steerCurve: 'linear' }, forever())
   a.push(5000, 20, { ctrl: 0x80 })
   a.session.manualSteer(1, 0)
   await drain()
   const sv = new DataView(a.writes.at(-1).payload.buffer, a.writes.at(-1).payload.byteOffset)
   assert.equal(sv.getInt16(0, true), -120)
+  a.session.stopSteer()
+
+  // Lock mode inherits the preceding non-lock mode's yaw sign (Pocket 3 01.07.05.01 firmware quirk):
+  // follow -> lock keeps inverted wire yaw; fpv -> lock keeps direct wire yaw.
+  a.push(6500, 20, { ctrl: 0x00 }) // lock after follow
+  const lockAfterFollow = a.session.move(10, 0, forever(), 60)
+  const lafView = new DataView(a.writes.at(-1).payload.buffer, a.writes.at(-1).payload.byteOffset)
+  assert.equal(lafView.getInt16(0, true), -100)
+  a.accept()
+  a.push(6800, 30, { ctrl: 0x00 }); a.push(6920, 30, { ctrl: 0x00 }); a.push(7040, 30, { ctrl: 0x00 })
+  await lockAfterFollow
+
+  a.push(8500, 30, { ctrl: 0x40 }) // switch to fpv
+  a.push(8600, 30, { ctrl: 0x00 }) // lock after fpv
+  const lockAfterFpv = a.session.move(10, 0, forever(), 60)
+  const lafpvView = new DataView(a.writes.at(-1).payload.buffer, a.writes.at(-1).payload.byteOffset)
+  assert.equal(lafpvView.getInt16(0, true), 100)
+  a.accept()
+  a.push(8900, 40, { ctrl: 0x00 }); a.push(9020, 40, { ctrl: 0x00 }); a.push(9140, 40, { ctrl: 0x00 })
+  await lockAfterFpv
+
+  // Dynamic cadence: ramping joystick from slow (0.15) to full speed (1.0 at 90 dps) tightens timer immediately (no 320ms stutter gap).
+  await a.session.gimbalSettings({ rotationSpeedDegPerSec: 90, steerCurve: 'linear' }, forever())
+  a.writes.length = 0
+  a.push(10500, 40, { ctrl: 0x80 })
+  a.session.manualSteer(0.15, 0)
+  await drain()
+  assert.equal(a.writes.length, 1)
+  a.session.manualSteer(1, 0) // ramp immediately to 90 deg/s (110ms cadence)
+  t.mock.timers.tick(120)
+  await drain()
+  assert.ok(a.writes.length >= 2, 'Expected dynamic timer tightening within 120ms after ramping joystick to full speed')
   a.session.stopSteer()
   a.session.dispose()
 })

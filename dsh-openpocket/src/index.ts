@@ -1,8 +1,13 @@
-import { gimbalRotationPresets, motionLimits, resolveRotationSpeedInput } from './commands.js'
-import type {
-  CameraColorProfile, CameraExposureMode, CameraIso, GimbalMode, GimbalRotationPreset,
-  GimbalSpeed, GimbalWorkModeRequest,
+import {
+  antiFlickerCodeMap, captureModeCodeMap, defaultSteerCurve, focusModeCodeMap, gimbalRotationPresets,
+  isoMaxCodeMap, motionLimits, photoCountdownValues, resolveRotationSpeedInput, shutterSpeedValueMap,
 } from './commands.js'
+import type {
+  CameraAntiFlicker, CameraCaptureMode, CameraColorProfile, CameraExposureMode, CameraFocusMode,
+  CameraIso, CameraIsoMax, CameraPhotoCountdown, CameraShutterSpeed, GimbalMode, GimbalRotationPreset,
+  GimbalSpeed, GimbalSteerCurve, GimbalWorkModeRequest,
+} from './commands.js'
+import type { FrameDiffHotspot } from './observation.js'
 import { createPocketHost } from './host.js'
 import type { HostContext, PluginConfig } from './host.js'
 import { formatEntryLine } from './diagnostic-log.js'
@@ -19,18 +24,103 @@ export interface GimbalSettingsInput {
   mode?: GimbalWorkModeRequest
   speed?: GimbalSpeed
   rotationSpeedDegPerSec?: number
+  steerCurve?: GimbalSteerCurve
   preset?: { action: 'save' | 'goto' | 'clear'; slot: PresetSlot }
+}
+
+export interface FrameCompareInput {
+  action: 'snapshot' | 'compare'
+  threshold?: number
+  updateBaseline?: boolean
+}
+
+export interface FrameCompareResult {
+  action: 'snapshot' | 'compare'
+  baselineInitialized: boolean
+  baselineAtMs: number
+  currentAtMs: number
+  elapsedMs: number
+  changed: boolean
+  threshold: number
+  globalLumaShift: number
+  localMotionScore: number
+  maxCellDelta: number
+  changedCellRatio: number
+  hotspot: FrameDiffHotspot | null
+  gridCols: number
+  gridRows: number
+  recommendation: 'baseline_captured' | 'scene_changed_call_look' | 'scene_stable'
+}
+
+export interface PrivacyPauseResult {
+  paused: boolean
+  status: Status
+}
+
+export interface StopGimbalInput {
+  stopTracking?: boolean
+}
+
+export interface StopGimbalResult {
+  applied: readonly string[]
+  stoppedSteer: boolean
+  stoppedMotion: boolean
+  stoppedTracking: boolean
+  status: Status
+}
+
+export interface CameraParamsSnapshot {
+  focusMode?: CameraFocusMode | null
+  productShowcase?: boolean | null
+  shutterSpeed?: CameraShutterSpeed | null
+  iso?: CameraIso | null
+  isoMax?: CameraIsoMax | null
+  aeLock?: boolean | null
+  antiFlicker?: CameraAntiFlicker | null
+  photoCountdown?: CameraPhotoCountdown | null
+  audioParamHex?: string | null
 }
 
 export interface CameraControlInput {
   zoom?: number
   medTele?: boolean
   exposureMode?: CameraExposureMode
+  shutterSpeed?: CameraShutterSpeed
   ev?: number
   iso?: CameraIso
+  isoMax?: CameraIsoMax
+  focusMode?: CameraFocusMode
+  productShowcase?: boolean
+  aeLock?: boolean
+  antiFlicker?: CameraAntiFlicker
+  photoCountdown?: CameraPhotoCountdown
   whiteBalance?: 'auto' | number
   color?: CameraColorProfile
+  captureMode?: CameraCaptureMode
+  allowStreamInterrupt?: boolean
+  syncParams?: boolean
   action?: 'photo' | 'record_start' | 'record_stop'
+}
+
+export interface GimbalWaypoint {
+  yawRelativeDeg: number
+  pitchDeg: number
+  dwellMs?: number
+}
+
+export interface GimbalPathInput {
+  presets?: readonly PresetSlot[]
+  waypoints?: readonly GimbalWaypoint[]
+  speedDegPerSec?: number
+  dwellMs?: number
+  loops?: number
+}
+
+export interface GimbalPathResult {
+  applied: readonly string[]
+  visited: number
+  loopsCompleted: number
+  status: Status
 }
 
 export interface TrackingState {
@@ -66,12 +156,15 @@ export interface Status {
   gimbalMode?: GimbalMode | null
   yawRelativeDeg?: number | null
   camera?: { recording: boolean; playback: boolean; captureMode: string | null } | null
+  cameraParams?: CameraParamsSnapshot | null
   sdPresent?: boolean | null
   sdFreeMb?: number | null
   sdTotalMb?: number | null
   presets?: readonly PresetSlot[]
   tracking?: TrackingState | null
   rotationSpeedDegPerSec?: number
+  steerCurve?: GimbalSteerCurve
+  privacyPaused?: boolean
   rotationSpeedBounds?: {
     readonly minDegPerSec: number
     readonly maxDegPerSec: number
@@ -111,9 +204,13 @@ export interface PocketSession {
   gimbalSettings?(input: GimbalSettingsInput, signal: AbortSignal): Promise<ControlCommandResult>
   cameraControl?(input: CameraControlInput, signal: AbortSignal): Promise<ControlCommandResult>
   trackSubject?(input: TrackSubjectInput, signal: AbortSignal): Promise<ControlCommandResult>
+  compareFrames?(input: FrameCompareInput, signal: AbortSignal): Promise<FrameCompareResult>
+  setPrivacyPause?(paused: boolean, signal: AbortSignal): Promise<PrivacyPauseResult>
+  stopGimbal?(input: StopGimbalInput, signal: AbortSignal): Promise<StopGimbalResult>
+  runGimbalPath?(input: GimbalPathInput, signal: AbortSignal): Promise<GimbalPathResult>
 }
 
-type Result = Status | Observation | ControlCommandResult
+type Result = Status | Observation | ControlCommandResult | FrameCompareResult | PrivacyPauseResult | StopGimbalResult | GimbalPathResult
 type Args = Record<string, unknown>
 interface Tool {
   name: string
@@ -155,6 +252,8 @@ function idleStatus(): Status {
     dsh: 'registered', modelLink: 'unknown', model: 'unknown', attitude: null,
     batteryPercent: null, temperatureC: null, overheat: null,
     rotationSpeedDegPerSec: motionLimits.defaultRotationSpeedDegPerSec,
+    steerCurve: defaultSteerCurve,
+    privacyPaused: false,
     rotationSpeedBounds,
   }
 }
@@ -193,13 +292,13 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
   }
 
   ctx.tools.register({
-    name: 'pocket_status', description: 'Read Pocket 3 link state, active audio inputs, gimbal attitude, battery and temperature.',
+    name: 'pocket_status', description: 'Read Pocket 3 link state (ble/rtmp/sta), active audio inputs, gimbal attitude & mode, battery, temperature, microSD free space, saved A/B/C presets, ActiveTrack state, privacy pause state, rotation speed, and steer curve. Call this first to inspect device readiness.',
     parameters: noArgs, output,
     async execute(_args, exec) { return resolve(exec?.agent?.id)?.status() ?? idleStatus() },
   })
   ctx.tools.register({
-    name: 'pocket_look', description: 'Return the latest clear Pocket 3 frame ("stable") or a timestamped storyboard of recent changes ("recent"). Follow up with pocket_zoom to inspect fine details or text.',
-    parameters: parameters({ view: { type: 'string', enum: ['stable', 'recent'] } }), output,
+    name: 'pocket_look', description: 'Return the latest clear Pocket 3 JPEG frame ("stable") or a timestamped storyboard of recent changes ("recent"). For periodic watch/monitoring, call pocket_compare_frames first to avoid spending image tokens on unchanged scenes; follow up with pocket_zoom to read small text or details.',
+    parameters: parameters({ view: { type: 'string', enum: ['stable', 'recent'], description: '"stable": newest clear frame; "recent": sequence of recent frames with PTS timestamps.' } }), output,
     async execute({ view = 'stable' }, { signal, agent }) {
       if (view !== 'stable' && view !== 'recent') throw new Error('Expected stable or recent.')
       const current = active(signal, agent?.id)
@@ -233,10 +332,10 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
   })
   ctx.tools.register({
     name: 'pocket_move_gimbal',
-    description: 'Turn the gimbal by relative yaw and pitch degrees at an optional bounded speed (5–90 deg/s or slow/normal/fast/turbo preset), then return the newly captured stable image.',
+    description: 'Turn the gimbal by relative yaw and pitch degrees at an optional bounded speed (5–90 deg/s or slow/normal/fast/turbo preset), wait for physical settling via 04/05 telemetry, then return the newly captured post-settle JPEG image. Signs are normalized automatically across all 4 gimbal modes (follow, tilt_locked, fpv, lock).',
     parameters: parameters({
-      yaw_delta_deg: { type: 'number', description: 'Horizontal turn in degrees: positive turns right, negative turns left (clamped to ±15° per step).' },
-      pitch_delta_deg: { type: 'number', description: 'Vertical tilt in degrees: positive tilts up, negative tilts down (clamped to ±10° per step).' },
+      yaw_delta_deg: { type: 'number', description: 'Horizontal pan in degrees from camera perspective: positive turns RIGHT, negative turns LEFT (clamped to ±15° per step; call repeatedly for larger turns).' },
+      pitch_delta_deg: { type: 'number', description: 'Vertical tilt in degrees from camera perspective: positive tilts UP, negative tilts DOWN (clamped to ±10° per step).' },
       speed_deg_per_sec: {
         type: 'number',
         minimum: motionLimits.minDegreesPerSecond,
@@ -279,10 +378,13 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
   })
   ctx.tools.register({
     name: 'pocket_gimbal_settings',
-    description: 'Configure Pocket 3 gimbal mode (follow, tilt_locked, fpv, lock), follow speed (slow, default, fast), active rotation speed (5–90 deg/s or slow/normal/fast/turbo preset), or save/recall/clear A/B/C angle presets.',
+    description: 'Configure Pocket 3 gimbal work mode, handheld handle follow speed, remote command rotation speed (5–90 deg/s), joystick steering curve, or save/recall/clear A/B/C angle presets.',
     parameters: parameters({
-      mode: { type: 'string', enum: ['follow', 'tilt_locked', 'fpv', 'lock'], description: 'Gimbal follow work mode.' },
-      speed: { type: 'string', enum: ['slow', 'default', 'fast'], description: 'Gimbal follow responsiveness (hardware 04/50 setting).' },
+      mode: {
+        type: 'string', enum: ['follow', 'tilt_locked', 'fpv', 'lock'],
+        description: 'Gimbal work mode when moving the handle: follow (pan+tilt follow, roll level), tilt_locked (pan follows, tilt+roll locked), fpv (all 3 axes follow), lock (lens stays fixed in world direction regardless of handle rotation).',
+      },
+      speed: { type: 'string', enum: ['slow', 'default', 'fast'], description: 'Handheld handle follow responsiveness (hardware 04/50 setting; independent of remote rotation_speed_deg_per_sec).' },
       rotation_speed_deg_per_sec: {
         type: 'number',
         minimum: motionLimits.minDegreesPerSecond,
@@ -293,6 +395,11 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
         type: 'string',
         enum: ['slow', 'normal', 'fast', 'turbo'],
         description: 'Set default gimbal rotation speed preset: slow (10°/s), normal (30°/s), fast (60°/s), turbo (90°/s). Mutually exclusive with rotation_speed_deg_per_sec.',
+      },
+      steer_curve: {
+        type: 'string',
+        enum: ['linear', 'progressive'],
+        description: 'Joystick / long-press steering response curve: progressive (gentle fine-control ramp) or linear (constant rate).',
       },
       preset: {
         type: 'object',
@@ -321,6 +428,12 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
         'rotation_speed_deg_per_sec', 'rotation_speed_preset',
       )
       if (rotSpeed !== undefined) input.rotationSpeedDegPerSec = rotSpeed
+      if (args.steer_curve !== undefined) {
+        if (args.steer_curve !== 'linear' && args.steer_curve !== 'progressive') {
+          throw new Error('Expected steer_curve linear or progressive.')
+        }
+        input.steerCurve = args.steer_curve
+      }
       if (args.preset !== undefined) {
         const p = args.preset as Record<string, unknown>
         if (!p || typeof p !== 'object' || !['save', 'goto', 'clear'].includes(String(p.action)) ||
@@ -329,8 +442,8 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
         }
         input.preset = { action: p.action as 'save' | 'goto' | 'clear', slot: p.slot as PresetSlot }
       }
-      if (!input.mode && !input.speed && input.rotationSpeedDegPerSec === undefined && !input.preset) {
-        throw new Error('Specify at least one of mode, speed, rotation_speed_deg_per_sec, rotation_speed_preset, or preset.')
+      if (!input.mode && !input.speed && input.rotationSpeedDegPerSec === undefined && !input.steerCurve && !input.preset) {
+        throw new Error('Specify at least one of mode, speed, rotation_speed_deg_per_sec, rotation_speed_preset, steer_curve, or preset.')
       }
       const current = active(signal, agent?.id)
       if (!current.gimbalSettings) throw new Error('Gimbal settings unavailable on this session.')
@@ -339,16 +452,26 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
   })
   ctx.tools.register({
     name: 'pocket_camera_control',
-    description: 'Adjust Pocket 3 camera parameters over DUML: digital zoom (1.0–4.0x), Med-Tele 2x, exposure mode, EV (-3.0..+3.0), ISO, white balance (auto or 2000–10000K), color profile (normal/hlg/dlog_m), or trigger photo/record.',
+    description: 'Adjust or read back Pocket 3 camera parameters over DUML. Live-verified in RTMP livestream mode: zoom (1.0–4.0x, 20–80mm eq.), focus_mode (AF-C/AF-S), product_showcase, exposure_mode (auto/manual), shutter_speed, ev (-3..+3), iso, iso_max, ae_lock, anti_flicker (auto/50hz/60hz), white_balance, sync_params=true, and action (photo/record). Note: med_tele, color (hlg/dlog_m), and photo_countdown are rejected by Pocket 3 firmware while in livestream mode and only apply in non-livestream modes.',
     parameters: parameters({
-      zoom: { type: 'number', description: 'Camera digital zoom factor from 1.0 to 4.0.' },
-      med_tele: { type: 'boolean', description: 'Enable or disable Pocket 3 2x Med-Tele crop mode.' },
-      exposure_mode: { type: 'string', enum: ['auto', 'manual'] },
-      ev: { type: 'number', description: 'Exposure compensation in EV from -3.0 to +3.0 (1/3 EV steps).' },
-      iso: { description: 'ISO setting: "auto" or 50, 100, 200, 400, 800, 1600, 3200, 6400.' },
-      white_balance: { description: '"auto" or custom Kelvin integer from 2000 to 10000.' },
-      color: { type: 'string', enum: ['normal', 'hlg', 'dlog_m'], description: 'Color profile: normal, hlg, or dlog_m.' },
-      action: { type: 'string', enum: ['photo', 'record_start', 'record_stop'], description: 'Trigger photo capture or microSD recording.' },
+      zoom: { type: 'number', description: 'Hardware digital zoom factor from 1.0 to 4.0 (20–80 mm equivalent focal length on Pocket 3; works in livestream).' },
+      med_tele: { type: 'boolean', description: 'Enable/disable 2x Med-Tele crop mode (non-livestream modes only; firmware rejects with 0xe3 during RTMP livestream).' },
+      focus_mode: { type: 'string', enum: ['single', 'continuous'], description: 'Focus mode: continuous (AF-C, tracks moving subjects) or single (AF-S, locks focus until re-triggered).' },
+      product_showcase: { type: 'boolean', description: 'Product Showcase mode (02/8E PID 003B): prioritizes close-up objects held in front of the lens.' },
+      exposure_mode: { type: 'string', enum: ['auto', 'manual'], description: 'auto (AE, camera controls brightness; use ev/iso_max) or manual (M, use explicit shutter_speed and iso).' },
+      shutter_speed: { type: 'string', enum: Object.keys(shutterSpeedValueMap), description: 'Manual shutter speed (e.g. "1/60", "1/100", "1/1000", "1s"; takes effect in manual exposure_mode).' },
+      ev: { type: 'number', description: 'Exposure compensation in EV from -3.0 to +3.0 (1/3 EV steps; brightens/darkens auto exposure).' },
+      iso: { description: 'ISO sensitivity: "auto" or 50, 100, 200, 400, 800, 1600, 3200, 6400.' },
+      iso_max: { type: 'number', enum: [100, 200, 400, 800, 1600, 3200, 6400], description: 'Auto-exposure ISO ceiling (02/8E PID 000F); lowering reduces low-light noise.' },
+      ae_lock: { type: 'boolean', description: 'Lock/unlock auto exposure (02/68) to prevent brightness pumping.' },
+      anti_flicker: { type: 'string', enum: ['auto', '50hz', '60hz'], description: 'Indoor lighting anti-flicker (02/46): 50hz for China/Europe, 60hz for North America.' },
+      photo_countdown: { type: 'number', enum: [0, 3, 5, 7], description: 'Photo self-timer countdown in seconds (02/4A; photo mode only, rejected with 0xdf during livestream).' },
+      white_balance: { description: '"auto" or custom Kelvin integer from 2000 (cool) to 10000 (warm).' },
+      color: { type: 'string', enum: ['normal', 'hlg', 'dlog_m'], description: 'Color profile: normal (works everywhere); hlg and dlog_m only work outside RTMP livestream.' },
+      capture_mode: { type: 'string', enum: Object.keys(captureModeCodeMap), description: 'Switch camera shooting mode (02/E1). Leaving livestream interrupts RTMP and requires allow_stream_interrupt=true.' },
+      allow_stream_interrupt: { type: 'boolean', description: 'Explicit confirmation required to switch capture_mode away from livestream while RTMP is active.' },
+      sync_params: { type: 'boolean', description: 'When true, issue read-only DUML queries (02/2B, 02/69, 02/8E GET, 02/A0) to read back live hardware parameters into status().cameraParams.' },
+      action: { type: 'string', enum: ['photo', 'record_start', 'record_stop'], description: 'Trigger microSD photo capture or video recording.' },
     }),
     output,
     async execute(args, { signal, agent }) {
@@ -363,9 +486,23 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
         if (typeof args.med_tele !== 'boolean') throw new Error('Expected boolean med_tele.')
         input.medTele = args.med_tele
       }
+      if (args.focus_mode !== undefined) {
+        if (!Object.hasOwn(focusModeCodeMap, String(args.focus_mode))) throw new Error('Expected focus_mode single or continuous.')
+        input.focusMode = args.focus_mode as CameraFocusMode
+      }
+      if (args.product_showcase !== undefined) {
+        if (typeof args.product_showcase !== 'boolean') throw new Error('Expected boolean product_showcase.')
+        input.productShowcase = args.product_showcase
+      }
       if (args.exposure_mode !== undefined) {
         if (args.exposure_mode !== 'auto' && args.exposure_mode !== 'manual') throw new Error('Expected exposure_mode auto or manual.')
         input.exposureMode = args.exposure_mode
+      }
+      if (args.shutter_speed !== undefined) {
+        if (typeof args.shutter_speed !== 'string' || !Object.hasOwn(shutterSpeedValueMap, args.shutter_speed)) {
+          throw new Error('Unsupported shutter_speed value.')
+        }
+        input.shutterSpeed = args.shutter_speed as CameraShutterSpeed
       }
       if (args.ev !== undefined) {
         if (typeof args.ev !== 'number' || !Number.isFinite(args.ev) || args.ev < -3 || args.ev > 3) {
@@ -377,6 +514,28 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
         const allowedIso = ['auto', 50, 100, 200, 400, 800, 1600, 3200, 6400]
         if (!allowedIso.includes(args.iso as CameraIso)) throw new Error('Expected iso auto or 50..6400.')
         input.iso = args.iso as CameraIso
+      }
+      if (args.iso_max !== undefined) {
+        if (typeof args.iso_max !== 'number' || !Object.hasOwn(isoMaxCodeMap, args.iso_max)) {
+          throw new Error('Expected iso_max in 100..6400.')
+        }
+        input.isoMax = args.iso_max as CameraIsoMax
+      }
+      if (args.ae_lock !== undefined) {
+        if (typeof args.ae_lock !== 'boolean') throw new Error('Expected boolean ae_lock.')
+        input.aeLock = args.ae_lock
+      }
+      if (args.anti_flicker !== undefined) {
+        if (!Object.hasOwn(antiFlickerCodeMap, String(args.anti_flicker))) {
+          throw new Error('Expected anti_flicker auto, 50hz, or 60hz.')
+        }
+        input.antiFlicker = args.anti_flicker as CameraAntiFlicker
+      }
+      if (args.photo_countdown !== undefined) {
+        if (typeof args.photo_countdown !== 'number' || !photoCountdownValues.includes(args.photo_countdown as CameraPhotoCountdown)) {
+          throw new Error('Expected photo_countdown 0, 3, 5, or 7.')
+        }
+        input.photoCountdown = args.photo_countdown as CameraPhotoCountdown
       }
       if (args.white_balance !== undefined) {
         if (args.white_balance === 'auto') {
@@ -392,11 +551,26 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
         if (!['normal', 'hlg', 'dlog_m'].includes(String(args.color))) throw new Error('Expected color normal, hlg, or dlog_m.')
         input.color = args.color as CameraColorProfile
       }
+      if (args.capture_mode !== undefined) {
+        if (typeof args.capture_mode !== 'string' || !Object.hasOwn(captureModeCodeMap, args.capture_mode)) {
+          throw new Error('Unsupported capture_mode.')
+        }
+        input.captureMode = args.capture_mode as CameraCaptureMode
+      }
+      if (args.allow_stream_interrupt !== undefined) {
+        if (typeof args.allow_stream_interrupt !== 'boolean') throw new Error('Expected boolean allow_stream_interrupt.')
+        input.allowStreamInterrupt = args.allow_stream_interrupt
+      }
+      if (args.sync_params !== undefined) {
+        if (typeof args.sync_params !== 'boolean') throw new Error('Expected boolean sync_params.')
+        input.syncParams = args.sync_params
+      }
       if (args.action !== undefined) {
         if (!['photo', 'record_start', 'record_stop'].includes(String(args.action))) throw new Error('Invalid camera action.')
         input.action = args.action as 'photo' | 'record_start' | 'record_stop'
       }
-      if (Object.keys(input).length === 0) throw new Error('Specify at least one camera control parameter.')
+      const actionKeys = Object.keys(input).filter(k => k !== 'allowStreamInterrupt')
+      if (actionKeys.length === 0) throw new Error('Specify at least one camera control parameter or sync_params=true.')
       const current = active(signal, agent?.id)
       if (!current.cameraControl) throw new Error('Camera controls unavailable on this session.')
       return current.cameraControl(input, signal)
@@ -436,6 +610,156 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
       const current = active(signal, agent?.id)
       if (!current.trackSubject) throw new Error('Native ActiveTrack control unavailable on this session.')
       return current.trackSubject(input, signal)
+    },
+  })
+  ctx.tools.register({
+    name: 'pocket_compare_frames',
+    description: 'Low-token visual watch check: compares the current Pocket 3 frame against a stored session baseline using exposure-compensated 16×9 luma-grid deltas and returns pure JSON motion metrics + hotspot ROI without emitting JPEG image tokens. Call pocket_look or pocket_zoom only when changed=true.',
+    parameters: parameters({
+      action: { type: 'string', enum: ['snapshot', 'compare'], description: 'snapshot: capture current frame as reference baseline; compare: diff current frame against baseline (auto-initializes baseline if none exists).' },
+      threshold: { type: 'number', minimum: 0.01, maximum: 1, description: 'Optional local motion sensitivity threshold in (0, 1] (default 0.08; lower = more sensitive).' },
+      update_baseline: { type: 'boolean', description: 'Optional for action="compare": when true, advance the stored baseline to the current frame after comparing.' },
+    }, ['action']),
+    output,
+    async execute(args, { signal, agent }) {
+      const action = args.action
+      if (action !== 'snapshot' && action !== 'compare') throw new Error('Expected action snapshot or compare.')
+      const input: FrameCompareInput = { action }
+      if (args.threshold !== undefined) {
+        if (typeof args.threshold !== 'number' || !Number.isFinite(args.threshold) || args.threshold <= 0 || args.threshold > 1) {
+          throw new Error('Expected threshold in (0, 1].')
+        }
+        input.threshold = args.threshold
+      }
+      if (args.update_baseline !== undefined) {
+        if (typeof args.update_baseline !== 'boolean') throw new Error('Expected boolean update_baseline.')
+        input.updateBaseline = args.update_baseline
+      }
+      const current = active(signal, agent?.id)
+      if (!current.compareFrames) throw new Error('Frame comparison unavailable on this session.')
+      return current.compareFrames(input, signal)
+    },
+  })
+  ctx.tools.register({
+    name: 'pocket_privacy_pause',
+    description: 'Soft-pause or resume Pocket 3 video/audio capture for privacy without disconnecting BLE/RTMP/STA. While paused, preview, local streams, and pocket_look/pocket_zoom are blocked; resuming restores frames immediately with zero reconnect delay.',
+    parameters: parameters({
+      paused: { type: 'boolean', description: 'true to enter privacy pause (drop frames & camera audio); false to resume live A/V capture.' },
+    }, ['paused']),
+    output,
+    async execute(args, { signal, agent }) {
+      if (typeof args.paused !== 'boolean') throw new Error('Expected boolean paused.')
+      const current = active(signal, agent?.id)
+      if (!current.setPrivacyPause) throw new Error('Privacy pause unavailable on this session.')
+      return current.setPrivacyPause(args.paused, signal)
+    },
+  })
+  ctx.tools.register({
+    name: 'pocket_stop_gimbal',
+    description: 'Immediately brake active gimbal steering or in-flight gimbal motion (and optionally stop ActiveTrack) without dropping the live RTMP/STA video stream.',
+    parameters: parameters({
+      stop_tracking: { type: 'boolean', description: 'Optional: when true, also send 02/A6 clear to cancel native ActiveTrack subject tracking.' },
+    }),
+    output,
+    async execute(args, { signal, agent }) {
+      if (args.stop_tracking !== undefined && typeof args.stop_tracking !== 'boolean') {
+        throw new Error('Expected boolean stop_tracking.')
+      }
+      const current = active(signal, agent?.id)
+      if (!current.stopGimbal) throw new Error('Explicit gimbal stop unavailable on this session.')
+      return current.stopGimbal({ ...(args.stop_tracking !== undefined ? { stopTracking: args.stop_tracking } : {}) }, signal)
+    },
+  })
+  ctx.tools.register({
+    name: 'pocket_gimbal_path',
+    description: 'Execute a smooth multi-waypoint gimbal patrol across saved A/B/C presets or explicit yaw/pitch waypoints using bounded safety-monitored 04/14 steps. Can be cancelled anytime via pocket_stop_gimbal.',
+    parameters: parameters({
+      presets: {
+        type: 'array',
+        items: { type: 'string', enum: ['A', 'B', 'C'] },
+        minItems: 2,
+        maxItems: 6,
+        description: 'Ordered list of saved preset slots to visit (e.g. ["A", "B", "C"]). Mutually exclusive with waypoints.',
+      },
+      waypoints: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 8,
+        description: 'Explicit yaw/pitch waypoint sequence. Mutually exclusive with presets.',
+        items: {
+          type: 'object',
+          properties: {
+            yaw_relative_deg: { type: 'number', minimum: -180, maximum: 180 },
+            pitch_deg: { type: 'number', minimum: -60, maximum: 60 },
+            dwell_ms: { type: 'number', minimum: 0, maximum: 10000 },
+          },
+          required: ['yaw_relative_deg', 'pitch_deg'],
+          additionalProperties: false,
+        },
+      },
+      speed_deg_per_sec: { type: 'number', minimum: motionLimits.minDegreesPerSecond, maximum: motionLimits.maxDegreesPerSecond },
+      speed_preset: { type: 'string', enum: ['slow', 'normal', 'fast', 'turbo'] },
+      dwell_ms: { type: 'number', minimum: 0, maximum: 10000, description: 'Default pause duration at each waypoint in ms (default 600).' },
+      loops: { type: 'integer', minimum: 1, maximum: 5, description: 'Number of patrol passes (1–5, default 1).' },
+    }),
+    output,
+    async execute(args, { signal, agent }) {
+      if ((args.presets !== undefined) === (args.waypoints !== undefined)) {
+        throw new Error('Specify either presets or waypoints, not both.')
+      }
+      const speedDegPerSec = resolveRotationSpeedInput(args.speed_deg_per_sec, args.speed_preset)
+      let dwellMs: number | undefined
+      if (args.dwell_ms !== undefined) {
+        if (typeof args.dwell_ms !== 'number' || !Number.isFinite(args.dwell_ms) || args.dwell_ms < 0 || args.dwell_ms > 10000) {
+          throw new Error('Expected dwell_ms in [0, 10000].')
+        }
+        dwellMs = Math.round(args.dwell_ms)
+      }
+      let loops: number | undefined
+      if (args.loops !== undefined) {
+        if (typeof args.loops !== 'number' || !Number.isInteger(args.loops) || args.loops < 1 || args.loops > 5) {
+          throw new Error('Expected integer loops in [1, 5].')
+        }
+        loops = args.loops
+      }
+      const input: GimbalPathInput = {
+        ...(speedDegPerSec !== undefined ? { speedDegPerSec } : {}),
+        ...(dwellMs !== undefined ? { dwellMs } : {}),
+        ...(loops !== undefined ? { loops } : {}),
+      }
+      if (args.presets !== undefined) {
+        if (!Array.isArray(args.presets) || args.presets.length < 2 || args.presets.length > 6 ||
+            args.presets.some(s => !['A', 'B', 'C'].includes(String(s)))) {
+          throw new Error('Expected presets array of 2–6 slots (A|B|C).')
+        }
+        input.presets = args.presets as PresetSlot[]
+      } else {
+        if (!Array.isArray(args.waypoints) || args.waypoints.length < 1 || args.waypoints.length > 8) {
+          throw new Error('Expected 1–8 waypoints.')
+        }
+        const parsed: GimbalWaypoint[] = []
+        for (const wp of args.waypoints as Record<string, unknown>[]) {
+          if (!wp || typeof wp !== 'object' ||
+              typeof wp.yaw_relative_deg !== 'number' || !Number.isFinite(wp.yaw_relative_deg) ||
+              wp.yaw_relative_deg < -180 || wp.yaw_relative_deg > 180 ||
+              typeof wp.pitch_deg !== 'number' || !Number.isFinite(wp.pitch_deg) ||
+              wp.pitch_deg < -60 || wp.pitch_deg > 60) {
+            throw new Error('Invalid waypoint coordinates (yaw in [-180,180], pitch in [-60,60]).')
+          }
+          let wpDwell: number | undefined
+          if (wp.dwell_ms !== undefined) {
+            if (typeof wp.dwell_ms !== 'number' || !Number.isFinite(wp.dwell_ms) || wp.dwell_ms < 0 || wp.dwell_ms > 10000) {
+              throw new Error('Expected waypoint dwell_ms in [0, 10000].')
+            }
+            wpDwell = Math.round(wp.dwell_ms)
+          }
+          parsed.push({ yawRelativeDeg: wp.yaw_relative_deg, pitchDeg: wp.pitch_deg, ...(wpDwell !== undefined ? { dwellMs: wpDwell } : {}) })
+        }
+        input.waypoints = parsed
+      }
+      const current = active(signal, agent?.id)
+      if (!current.runGimbalPath) throw new Error('Gimbal waypoint path unavailable on this session.')
+      return current.runGimbalPath(input, signal)
     },
   })
 }
@@ -490,7 +814,8 @@ export type { PluginConfig, HostPlatform, StartOptions } from './host.js'
 export type { ProviderTransport, OpenAICompatibleSpeechConfig } from './providers/openai-compat.js'
 export type { StreamConfig } from './livestream.js'
 
-export { ObservationGate } from './observation.js'
+export { ObservationGate, compareLumaGrids } from './observation.js'
+export type { FrameDiffHotspot, FrameDiffMetrics } from './observation.js'
 export { EchoGuard, VoicePipeline, configuredSpeech, cordisSpeechHooks } from './speech.js'
 export { mockBridge } from './mock.js'
 

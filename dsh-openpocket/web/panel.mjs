@@ -14,10 +14,25 @@ let localStreamBusy = false, deviceCtrlBusy = false, debugAccessBusy = false, sa
 let savedWifiMeta = null, savedWifiHydrated = false, userEditedSsid = false
 const RATE_MIN = 5, RATE_MAX = 90, RATE_DEFAULT = 30
 let desiredRateDps = RATE_DEFAULT, rateDragging = false, lastSyncedRateEpoch = null
+let desiredCurve = 'progressive', lastSyncedCurveEpoch = null
+let lastSyncedParamsEpoch = null, lastGimbalNotice = ''
 let trackArmed = false, trackDrag = null
 const gimbalRateSlider = byId('gimbal-rate-slider'), gimbalRateValue = byId('gimbal-rate-value')
 const previewFrame = byId('preview-frame'), trackToggle = byId('track-toggle'), trackStop = byId('track-stop')
 const trackOverlay = byId('track-overlay'), trackBoxLive = byId('track-box-live'), trackBoxDraft = byId('track-box-draft')
+const privacyToggle = byId('privacy-toggle')
+const privacyVeil = byId('privacy-veil'), privacyResumeBtn = byId('privacy-resume-btn')
+const gimbalBrake = byId('gimbal-brake'), cameraAdvanced = byId('camera-advanced')
+const presetPatrol = byId('preset-patrol'), cameraSyncBtn = byId('camera-sync-params')
+const btnAeLock = byId('btn-ae-lock'), btnShowcase = byId('btn-showcase')
+const joystickPad = byId('gimbal-joystick'), joystickThumb = byId('joystick-thumb'), joystickReadout = byId('joystick-readout')
+function setCtrlStatus(text, pin = true) {
+  const el = byId('device-ctrl-status')
+  if (!el) return
+  el.textContent = text
+  el.title = text
+  if (el.dataset) el.dataset.pinned = pin ? '1' : '0'
+}
 const clampRate = value => {
   const n = Number(value)
   if (!Number.isFinite(n)) return RATE_DEFAULT
@@ -30,6 +45,12 @@ function renderRateControls(dps, forceSlider = false) {
   for (const btn of document.querySelectorAll('button[data-rate-preset]')) {
     const presetVal = Number(btn.dataset?.ratePreset)
     btn.setAttribute('aria-pressed', String(Math.abs(presetVal - clamped) < 0.05))
+  }
+}
+function renderCurveControls(curve) {
+  const next = curve === 'linear' ? 'linear' : 'progressive'
+  for (const btn of document.querySelectorAll('button[data-steer-curve]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset?.steerCurve === next))
   }
 }
 const wizard = byId('wizard'), wizardNotice = byId('wizard-notice')
@@ -86,6 +107,7 @@ function permissions() {
       : !connected || !localView && !latest.interactive)
   }
   if (steering && (!connected || !latest?.interactive)) endSteering(false)
+  if (joystick && (!connected || !latest?.interactive)) endJoystick(false)
   const connection = latest?.connection
   const scanPending = !!scanRequest?.waiting || connection?.stage === 'scanning'
   const canConnectDuringScan = connection?.stage === 'scanning' && !!selected && scannedGeneration === connection?.scanGeneration
@@ -135,27 +157,44 @@ function permissions() {
   if (streamToggle) streamToggle.disabled = !connected || !connection?.available || localStreamBusy
   if (streamPort) streamPort.disabled = !connected || !connection?.available || localStreamBusy || latest?.localStream?.enabled === true
   if (debugAccessToggle) debugAccessToggle.disabled = !connected || !connection?.available || debugAccessBusy
-  const devCtrlBox = byId('camera-controls')
-  if (devCtrlBox) {
-    const canDevCtrl = connected && !!latest?.interactive && !deviceCtrlBusy
-    const savedPresets = new Set(latest?.telemetry?.device?.presets || [])
-    for (const el of devCtrlBox.querySelectorAll?.('button,select') || []) {
-      if (el.dataset?.presetAction === 'goto') {
-        const has = savedPresets.has(el.dataset.presetSlot)
-        el.disabled = !canDevCtrl || !has
-        el.classList?.toggle('saved', has)
-      } else {
-        el.disabled = !canDevCtrl
-      }
+  const canDevCtrl = connected && !!latest?.interactive && !deviceCtrlBusy
+  const savedPresets = new Set(latest?.telemetry?.device?.presets || [])
+  for (const el of document.querySelectorAll('button[data-dev-scope], button[data-preset-action], #camera-controls button, #camera-controls select, #ctrl-follow-speed') || []) {
+    if (el.dataset?.presetAction === 'goto') {
+      const has = savedPresets.has(el.dataset.presetSlot)
+      el.disabled = !canDevCtrl || !has
+      el.classList?.toggle('saved', has)
+    } else {
+      el.disabled = !canDevCtrl
     }
   }
+  const devCtrlBox = byId('camera-controls')
+  if (devCtrlBox) {
+    for (const el of devCtrlBox.querySelectorAll?.('button,select') || []) {
+      el.disabled = !canDevCtrl
+    }
+  }
+  if (gimbalBrake) gimbalBrake.disabled = !canDevCtrl
+  if (presetPatrol) presetPatrol.disabled = !canDevCtrl || savedPresets.size < 2
+  if (cameraSyncBtn) cameraSyncBtn.disabled = !canDevCtrl
+  if (btnShowcase) btnShowcase.disabled = !canDevCtrl
+  if (btnAeLock) btnAeLock.disabled = !canDevCtrl
+  if (byId('ctrl-follow-speed')) byId('ctrl-follow-speed').disabled = !canDevCtrl
+  if (joystickPad?.dataset) joystickPad.dataset.disabled = String(!connected || !latest?.interactive)
+  const paused = latest?.view?.privacyPaused === true || latest?.telemetry?.device?.privacyPaused === true
+  if (privacyToggle) {
+    privacyToggle.disabled = !canDevCtrl
+    privacyToggle.setAttribute('aria-pressed', String(paused))
+    privacyToggle.textContent = paused ? '恢复画面' : '隐私暂停'
+  }
+  if (privacyResumeBtn) privacyResumeBtn.disabled = !canDevCtrl
   const rateBar = byId('gimbal-speed-bar')
   if (rateBar) {
     const lockRate = connected && !!latest?.interactive && deviceCtrlBusy
     if (gimbalRateSlider) gimbalRateSlider.disabled = lockRate
-    for (const btn of rateBar.querySelectorAll?.('button[data-rate-preset]') || []) btn.disabled = lockRate
+    for (const btn of rateBar.querySelectorAll?.('button[data-rate-preset], button[data-steer-curve]') || []) btn.disabled = lockRate
   }
-  const canTrack = connected && !!latest?.interactive && !!latest?.hasPreview && latest?.view?.previewVisible !== false && !deviceCtrlBusy
+  const canTrack = connected && !!latest?.interactive && !paused && !!latest?.hasPreview && latest?.view?.previewVisible !== false && !deviceCtrlBusy
   if (!canTrack && trackArmed) {
     trackArmed = false
     trackDrag = null
@@ -178,12 +217,14 @@ function permissions() {
 const preview = byId('preview')
 let loading = false, requested = -1, previewEpoch = -1
 function refreshPreview() {
-  const available = latest.hasPreview && latest.view.previewVisible
+  const paused = latest.view?.privacyPaused === true
+  if (privacyVeil) privacyVeil.hidden = !paused || !latest.view.previewVisible
+  const available = !paused && latest.hasPreview && latest.view.previewVisible
   if (!available || previewEpoch !== latest.epoch) {
     preview.onload = preview.onerror = null
     preview.removeAttribute('src')
     preview.hidden = true
-    byId('preview-message').hidden = false
+    byId('preview-message').hidden = paused
     previewEpoch = latest.epoch
     requested = -1
     loading = false
@@ -237,16 +278,29 @@ function renderLocalStream(ls, available) {
 
 function render(state) {
   if (latest && state.revision < latest.revision) return
-  if (state.view.gimbalNotice) notice.textContent = state.view.gimbalNotice
-  else if (latest?.view.gimbalNotice && notice.textContent === latest.view.gimbalNotice) notice.textContent = ''
+  const nextGimbalNotice = state.view.gimbalNotice || ''
+  if (nextGimbalNotice && nextGimbalNotice !== lastGimbalNotice) {
+    setCtrlStatus(nextGimbalNotice, true)
+  }
+  lastGimbalNotice = nextGimbalNotice
   latest = state
   const view = state.view
+  const paused = view.privacyPaused === true
   main.dataset.collapsed = String(!view.previewVisible)
-  byId('collapse').textContent = view.previewVisible ? '收起取景' : '展开取景'
+  main.dataset.privacyPaused = String(paused)
+  byId('collapse').textContent = view.previewVisible ? '收起' : '展开'
   byId('collapse').setAttribute('aria-expanded', String(view.previewVisible))
   for (const id of ['ble', 'rtmp', 'sta', 'dsh', 'model']) {
     const el = byId(id)
     if (el) el.textContent = statusText[view[id]] || '未知'
+  }
+  for (const pill of document.querySelectorAll('[data-pill]') || []) {
+    const key = pill.dataset?.pill
+    const val = view[key]
+    if (!pill.dataset) continue
+    if (key === 'rtmp') pill.dataset.state = paused ? 'warn' : val === 'streaming' ? 'live' : val === 'listening' ? 'warn' : 'off'
+    else if (key === 'model') pill.dataset.state = val === 'available' || val === 'image' ? 'ok' : val === 'unavailable' ? 'warn' : 'off'
+    else pill.dataset.state = val === 'connected' ? 'ok' : 'off'
   }
   if (latest.interactive && view.profile !== previousProfile) byId('resolution').value = view.profile
   previousProfile = view.profile
@@ -324,11 +378,18 @@ function renderConnection(state) {
   byId('level-value').textContent = level === null ? '— dBFS' : level.toFixed(1) + ' dBFS'
   for (const axis of ['yaw', 'pitch', 'roll']) byId(axis).textContent = pose ? pose[axis + 'Deg'].toFixed(1) + '°' : '—'
   for (const key of ['blocked', 'limit']) {
-    byId(key).textContent = pose ? (pose[key] ? '触发' : '正常') : '未知'
-    byId(key).dataset.alarm = String(pose?.[key] === true)
+    const triggered = pose?.[key] === true
+    const pill = byId('alarm-' + key)
+    if (pill) pill.hidden = !triggered
+    const el = byId(key)
+    if (el) {
+      el.textContent = triggered ? '触发' : '正常'
+      el.dataset.alarm = String(triggered)
+    }
   }
   const dev = telemetry.device
   const batEl = byId('battery'), tempEl = byId('temperature'), modeEl = byId('gimbal-mode'), camEl = byId('camera-state')
+  const sdChip = byId('sd-chip'), sdFreeEl = byId('sd-free')
   if (batEl) {
     batEl.textContent = dev && typeof dev.batteryPercent === 'number' ? dev.batteryPercent + '%' : '—'
     batEl.dataset.alarm = String(typeof dev?.batteryPercent === 'number' && dev.batteryPercent <= 15)
@@ -338,17 +399,50 @@ function renderConnection(state) {
     tempEl.dataset.alarm = String(dev?.overheat === true)
   }
   if (modeEl) modeEl.textContent = dev?.gimbalMode ? (gimbalModeText[dev.gimbalMode] || dev.gimbalMode) : '—'
+  if (dev?.gimbalMode) {
+    for (const btn of document.querySelectorAll('button[data-dev-scope="gimbal"][data-dev-key="mode"]') || []) {
+      const val = btn.dataset?.devVal
+      const match = val === dev.gimbalMode || (dev.gimbalMode === 'follow' && val === 'tilt_locked' && btn.getAttribute('aria-pressed') === 'true')
+      if (val === dev.gimbalMode) btn.setAttribute('aria-pressed', 'true')
+      else if (!match) btn.setAttribute('aria-pressed', 'false')
+    }
+  }
   if (camEl) {
-    const sdTag = typeof dev?.sdFreeMb === 'number' ? ' · SD ' + (dev.sdFreeMb / 1024).toFixed(1) + 'G' : ''
-    if (dev?.recording) camEl.textContent = '录卡中' + sdTag
-    else if (dev?.playback) camEl.textContent = '回放中' + sdTag
-    else if (dev?.captureMode) camEl.textContent = (captureModeText[dev.captureMode] || dev.captureMode) + sdTag
-    else camEl.textContent = sdTag ? sdTag.slice(3) : '—'
+    if (dev?.recording) camEl.textContent = '录卡中'
+    else if (dev?.playback) camEl.textContent = '回放中'
+    else if (dev?.captureMode) camEl.textContent = captureModeText[dev.captureMode] || dev.captureMode
+    else camEl.textContent = '—'
     camEl.dataset.alarm = String(dev?.recording === true)
+  }
+  if (sdChip && sdFreeEl) {
+    const hasSd = typeof dev?.sdFreeMb === 'number'
+    sdChip.hidden = !hasSd
+    if (hasSd) sdFreeEl.textContent = (dev.sdFreeMb / 1024).toFixed(1) + 'G'
+  }
+  const camParams = dev?.cameraParams
+  if (camParams) {
+    if (camParams.shutterSpeed && byId('ctrl-shutter')) byId('ctrl-shutter').value = String(camParams.shutterSpeed)
+    if (camParams.iso !== undefined && camParams.iso !== null && byId('ctrl-iso')) byId('ctrl-iso').value = String(camParams.iso)
+    if (camParams.isoMax && byId('ctrl-iso-max')) byId('ctrl-iso-max').value = String(camParams.isoMax)
+    if (camParams.antiFlicker && byId('ctrl-anti-flicker')) byId('ctrl-anti-flicker').value = String(camParams.antiFlicker)
+    if (camParams.photoCountdown !== undefined && camParams.photoCountdown !== null && byId('ctrl-countdown')) {
+      byId('ctrl-countdown').value = String(camParams.photoCountdown)
+    }
+    if (btnAeLock && typeof camParams.aeLock === 'boolean') {
+      btnAeLock.classList?.toggle('saved', camParams.aeLock)
+      btnAeLock.setAttribute('aria-pressed', String(camParams.aeLock))
+    }
+    if (btnShowcase && typeof camParams.productShowcase === 'boolean') {
+      btnShowcase.classList?.toggle('saved', camParams.productShowcase)
+      btnShowcase.setAttribute('aria-pressed', String(camParams.productShowcase))
+    }
   }
   const ctrlStatus = byId('device-ctrl-status')
   if (ctrlStatus && !deviceCtrlBusy && ctrlStatus.dataset?.pinned !== '1') {
-    ctrlStatus.textContent = latest?.interactive ? '已就绪' : '待连接'
+    setCtrlStatus(latest?.interactive ? '已就绪' : '待连接', false)
+  }
+  if (!connected || !latest?.interactive) {
+    lastSyncedParamsEpoch = null
   }
   if (connected && latest?.interactive) {
     if (lastSyncedRateEpoch !== latest.epoch) {
@@ -363,8 +457,21 @@ function renderConnection(state) {
       desiredRateDps = clampRate(dev.rotationSpeedDegPerSec)
       renderRateControls(desiredRateDps)
     }
+    if (lastSyncedCurveEpoch !== latest.epoch) {
+      lastSyncedCurveEpoch = latest.epoch
+      if (desiredCurve !== 'progressive' && !deviceCtrlBusy) {
+        void sendDeviceControl({ scope: 'gimbal', steerCurve: desiredCurve }, '曲线 ' + desiredCurve)
+      } else if (dev?.steerCurve === 'linear' || dev?.steerCurve === 'progressive') {
+        desiredCurve = dev.steerCurve
+        renderCurveControls(desiredCurve)
+      }
+    } else if (!deviceCtrlBusy && (dev?.steerCurve === 'linear' || dev?.steerCurve === 'progressive')) {
+      desiredCurve = dev.steerCurve
+      renderCurveControls(desiredCurve)
+    }
   } else {
     lastSyncedRateEpoch = null
+    lastSyncedCurveEpoch = null
   }
   renderTrackingOverlay()
 }
@@ -738,6 +845,11 @@ byId('connection-form').addEventListener('submit', async event => {
   const requestGeneration = latest.connection.generation
   const useSaved = usingSavedWifi()
   const remember = !ap && !!rememberWifi?.checked
+  const resolutionVal = byId('resolution').value
+  const fpsRaw = byId('stream-fps')?.value
+  const bitrateRaw = byId('stream-bitrate')?.value
+  const fpsVal = fpsRaw === '25' || fpsRaw === '30' ? Number(fpsRaw) : undefined
+  const bitrateVal = bitrateRaw && Number.isInteger(Number(bitrateRaw)) ? Number(bitrateRaw) : undefined
   const fields = {
     generation: requestGeneration, scanGeneration: scannedGeneration, deviceId: selected,
     localAddress: apAuto ? '' : byId('local-address').value.trim(),
@@ -746,7 +858,10 @@ byId('connection-form').addEventListener('submit', async event => {
     ...(!ap && useKeychain.checked ? { useKeychainPassword: true } : {}),
     ...(!ap && useSaved ? { useSavedWifi: true } : {}),
     ...(!ap && remember ? { rememberWifi: true } : {}),
-    resolution: byId('resolution').value, controlRoute: byId('control-route').value,
+    resolution: resolutionVal,
+    ...(!ap && bitrateVal !== undefined ? { bitrateKbps: bitrateVal } : {}),
+    ...(!ap && fpsVal !== undefined ? { fps: fpsVal } : {}),
+    controlRoute: byId('control-route').value,
     requireNewPairing: byId('require-new-pairing').checked,
     ...(publisher ? { publisher } : {}), ...(delay ? { maximumDelayMs: Number(delay) } : {}),
   }
@@ -794,6 +909,102 @@ async function send(action) {
 }
 
 let steering = null, suppressClickUntil = 0
+let joystick = null
+function sendJoystickVector(x, y) {
+  if (!latest) return
+  void fetch('api/device-control', {
+    method: 'POST', cache: 'no-store', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
+    body: JSON.stringify({ epoch: latest.epoch, scope: 'gimbal', joystick: { x, y } }),
+  }).catch(() => {})
+}
+function updateJoystickThumb(dx, dy, mag) {
+  if (joystickThumb?.style) joystickThumb.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`
+  if (joystickReadout) {
+    joystickReadout.textContent = mag > 0.08
+      ? `转向 ${Math.round(mag * 100)}% (${desiredCurve === 'progressive' ? '渐进' : '线性'})`
+      : '中心拖拽转向 · 外圈点按微调 / 长按连转'
+  }
+}
+function endJoystick(notifyServer = true) {
+  if (!joystick) return
+  const current = joystick
+  joystick = null
+  clearInterval(current.keepalive)
+  if (joystickPad?.dataset) joystickPad.dataset.dragging = 'false'
+  updateJoystickThumb(0, 0, 0)
+  if (notifyServer && current.sentMotion) {
+    sendJoystickVector(0, 0)
+    void send('steerStop')
+  }
+}
+function computeJoystickFromEvent(event) {
+  const rect = joystickPad?.getBoundingClientRect?.()
+  if (!rect || rect.width <= 0 || rect.height <= 0) return { dx: 0, dy: 0, x: 0, y: 0, mag: 0 }
+  const cx = rect.left + rect.width / 2
+  const cy = rect.top + rect.height / 2
+  const maxR = Math.max(24, Math.min(rect.width, rect.height) / 2 - 20)
+  let dx = event.clientX - cx
+  let dy = event.clientY - cy
+  const dist = Math.hypot(dx, dy)
+  if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR }
+  const nx = Math.round((dx / maxR) * 100) / 100
+  const ny = Math.round((-dy / maxR) * 100) / 100 // up is +y
+  const mag = Math.min(1, Math.hypot(nx, ny))
+  return { dx, dy, x: nx, y: ny, mag }
+}
+joystickPad?.addEventListener('pointerdown', event => {
+  if ((event.button !== 0 && event.pointerType === 'mouse') || !connected || !latest?.interactive) return
+  event.preventDefault()
+  endSteering(true)
+  endJoystick(false)
+  try { joystickPad.setPointerCapture?.(event.pointerId) } catch {}
+  if (joystickPad.dataset) joystickPad.dataset.dragging = 'true'
+  const vec = computeJoystickFromEvent(event)
+  const session = {
+    pointerId: event.pointerId, x: vec.x, y: vec.y, mag: vec.mag,
+    lastSentAt: 0, sentMotion: false, keepalive: 0,
+  }
+  joystick = session
+  updateJoystickThumb(vec.dx, vec.dy, vec.mag)
+  if (vec.mag >= 0.1) {
+    session.sentMotion = true
+    session.lastSentAt = performance.now()
+    sendJoystickVector(vec.x, vec.y)
+  }
+  session.keepalive = setInterval(() => {
+    if (joystick !== session || !connected || !latest?.interactive) { endJoystick(true); return }
+    if (session.mag >= 0.1) {
+      session.sentMotion = true
+      sendJoystickVector(session.x, session.y)
+    }
+  }, 200)
+})
+joystickPad?.addEventListener('pointermove', event => {
+  if (!joystick || event.pointerId !== joystick.pointerId) return
+  event.preventDefault()
+  const vec = computeJoystickFromEvent(event)
+  joystick.x = vec.x; joystick.y = vec.y; joystick.mag = vec.mag
+  updateJoystickThumb(vec.dx, vec.dy, vec.mag)
+  const now = performance.now()
+  if (vec.mag < 0.1) {
+    if (joystick.sentMotion) {
+      joystick.sentMotion = false
+      joystick.lastSentAt = now
+      sendJoystickVector(0, 0)
+    }
+  } else if (now - joystick.lastSentAt >= 100) {
+    joystick.sentMotion = true
+    joystick.lastSentAt = now
+    sendJoystickVector(vec.x, vec.y)
+  }
+})
+for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  joystickPad?.addEventListener(ev, event => {
+    if (joystick && (event.pointerId === undefined || event.pointerId === joystick.pointerId)) endJoystick(true)
+  })
+}
+
 function endSteering(notifyServer = true) {
   if (!steering) return
   const current = steering
@@ -822,7 +1033,7 @@ main.addEventListener('pointerdown', event => {
     if (steering !== session || button.disabled) return
     session.active = true
     button.classList?.add('steering')
-    notice.textContent = '正在连续转向…（松开即停）'
+    setCtrlStatus('正在连续转向…（松开即停）', true)
     void send(steerAction)
     session.keepalive = setInterval(() => {
       if (steering !== session || button.disabled) { endSteering(true); return }
@@ -832,29 +1043,28 @@ main.addEventListener('pointerdown', event => {
 })
 
 for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-  main.addEventListener(ev, () => endSteering(true))
+  main.addEventListener(ev, () => { endSteering(true); endJoystick(true) })
 }
-if (typeof window !== 'undefined') window.addEventListener?.('blur', () => endSteering(true))
+if (typeof window !== 'undefined') window.addEventListener?.('blur', () => { endSteering(true); endJoystick(true) })
 document.addEventListener?.('visibilitychange', () => {
-  if (document.hidden) endSteering(true)
+  if (document.hidden) { endSteering(true); endJoystick(true) }
 })
 
 async function sendDeviceControl(payload, summaryLabel) {
   if (!latest || deviceCtrlBusy) return
-  const statusEl = byId('device-ctrl-status')
   deviceCtrlBusy = true
-  if (statusEl) { statusEl.dataset.pinned = '1'; statusEl.textContent = '发送中…' }
+  setCtrlStatus('发送中…', true)
   permissions()
   try {
     const reply = await localPost('device-control', { epoch: latest.epoch, ...payload })
     const body = await reply.json()
     const applied = Array.isArray(body?.applied) && body.applied.length ? body.applied.join(', ') : summaryLabel
-    if (statusEl) statusEl.textContent = '已应用：' + applied
-    notice.textContent = '已确认：' + applied
+    setCtrlStatus('已应用：' + applied, true)
+    if (notice.textContent && !trackArmed) notice.textContent = ''
   } catch (reply) {
     let msg = '设备控制未获相机确认。'
     try { const body = await reply.json(); if (typeof body?.message === 'string') msg = body.message } catch {}
-    if (statusEl) statusEl.textContent = '未确认'
+    setCtrlStatus('未确认', true)
     notice.textContent = msg
   } finally {
     deviceCtrlBusy = false
@@ -865,6 +1075,9 @@ async function sendDeviceControl(payload, summaryLabel) {
 byId('ctrl-exposure-mode')?.addEventListener('change', event => {
   void sendDeviceControl({ scope: 'camera', exposureMode: event.target.value }, '曝光模式')
 })
+byId('ctrl-shutter')?.addEventListener('change', event => {
+  void sendDeviceControl({ scope: 'camera', shutterSpeed: event.target.value }, '快门 ' + event.target.value)
+})
 byId('ctrl-ev')?.addEventListener('change', event => {
   void sendDeviceControl({ scope: 'camera', ev: Number(event.target.value) }, 'EV 补偿')
 })
@@ -872,12 +1085,63 @@ byId('ctrl-iso')?.addEventListener('change', event => {
   const raw = event.target.value
   void sendDeviceControl({ scope: 'camera', iso: raw === 'auto' ? 'auto' : Number(raw) }, 'ISO')
 })
+byId('ctrl-iso-max')?.addEventListener('change', event => {
+  void sendDeviceControl({ scope: 'camera', isoMax: Number(event.target.value) }, 'ISO 上限')
+})
 byId('ctrl-wb')?.addEventListener('change', event => {
   const raw = event.target.value
   void sendDeviceControl({ scope: 'camera', whiteBalance: raw === 'auto' ? 'auto' : Number(raw) }, '白平衡')
 })
+byId('ctrl-anti-flicker')?.addEventListener('change', event => {
+  void sendDeviceControl({ scope: 'camera', antiFlicker: event.target.value }, '抗频闪')
+})
 byId('ctrl-color')?.addEventListener('change', event => {
   void sendDeviceControl({ scope: 'camera', color: event.target.value }, '色彩配置')
+})
+byId('ctrl-countdown')?.addEventListener('change', event => {
+  void sendDeviceControl({ scope: 'camera', photoCountdown: Number(event.target.value) }, '拍照倒计时')
+})
+byId('resolution')?.addEventListener('change', event => {
+  const res = event.target?.value
+  const br = byId('stream-bitrate')
+  if (!br) return
+  if (res === '480p') br.value = '1500'
+  else if (res === '720p') br.value = '3000'
+  else if (res === '1080p') br.value = '4000'
+})
+byId('ctrl-follow-speed')?.addEventListener('change', event => {
+  void sendDeviceControl({ scope: 'gimbal', speed: event.target.value }, '跟随速度')
+})
+btnShowcase?.addEventListener('click', () => {
+  if (btnShowcase.disabled) return
+  const next = btnShowcase.getAttribute('aria-pressed') !== 'true'
+  btnShowcase.setAttribute('aria-pressed', String(next))
+  btnShowcase.classList?.toggle('saved', next)
+  void sendDeviceControl({ scope: 'camera', productShowcase: next }, next ? '产品展示 开' : '产品展示 关')
+})
+btnAeLock?.addEventListener('click', () => {
+  if (btnAeLock.disabled) return
+  const next = btnAeLock.getAttribute('aria-pressed') !== 'true'
+  btnAeLock.setAttribute('aria-pressed', String(next))
+  btnAeLock.classList?.toggle('saved', next)
+  void sendDeviceControl({ scope: 'camera', aeLock: next }, next ? 'AE 锁定' : 'AE 解锁')
+})
+cameraSyncBtn?.addEventListener('click', () => {
+  if (cameraSyncBtn.disabled) return
+  lastSyncedParamsEpoch = latest?.epoch ?? null
+  void sendDeviceControl({ scope: 'camera', syncParams: true }, '从机身读取')
+})
+cameraAdvanced?.addEventListener('toggle', () => {
+  if (cameraAdvanced.open && connected && latest?.interactive && !deviceCtrlBusy && lastSyncedParamsEpoch !== latest.epoch) {
+    lastSyncedParamsEpoch = latest.epoch
+    void sendDeviceControl({ scope: 'camera', syncParams: true }, '从机身读取')
+  }
+})
+presetPatrol?.addEventListener('click', () => {
+  if (presetPatrol.disabled) return
+  const slots = (latest?.telemetry?.device?.presets || []).filter(s => ['A', 'B', 'C'].includes(s))
+  if (slots.length < 2) return
+  void sendDeviceControl({ scope: 'gimbal', path: { presets: slots, dwellMs: 600, loops: 1 } }, '机位巡航 ' + slots.join('→'))
 })
 
 function applyRateSelection(rawValue) {
@@ -887,7 +1151,7 @@ function applyRateSelection(rawValue) {
     lastSyncedRateEpoch = latest.epoch
     void sendDeviceControl({ scope: 'gimbal', rotationSpeedDegPerSec: desiredRateDps }, `云台转速 ${desiredRateDps}°/s`)
   } else {
-    notice.textContent = `已预设云台转速为 ${desiredRateDps}°/s（连接后自动生效）`
+    setCtrlStatus(`已预设转速 ${desiredRateDps}°/s（连接后生效）`, true)
   }
 }
 gimbalRateSlider?.addEventListener('input', event => {
@@ -898,6 +1162,32 @@ gimbalRateSlider?.addEventListener('input', event => {
 gimbalRateSlider?.addEventListener('change', event => {
   rateDragging = false
   applyRateSelection(event.target?.value ?? gimbalRateSlider.value)
+})
+
+function applyCurveSelection(nextCurve) {
+  if (nextCurve !== 'linear' && nextCurve !== 'progressive') return
+  desiredCurve = nextCurve
+  renderCurveControls(desiredCurve)
+  const label = desiredCurve === 'progressive' ? '渐进曲线' : '线性曲线'
+  if (connected && latest?.interactive) {
+    lastSyncedCurveEpoch = latest.epoch
+    void sendDeviceControl({ scope: 'gimbal', steerCurve: desiredCurve }, label)
+  } else {
+    setCtrlStatus(`已预设${label}（连接后生效）`, true)
+  }
+}
+function togglePrivacy(forcePaused) {
+  if (!connected || !latest?.interactive || deviceCtrlBusy) return
+  const currentPaused = latest?.view?.privacyPaused === true || latest?.telemetry?.device?.privacyPaused === true
+  const nextPaused = typeof forcePaused === 'boolean' ? forcePaused : !currentPaused
+  void sendDeviceControl({ scope: 'privacy', paused: nextPaused }, nextPaused ? '隐私暂停' : '恢复画面')
+}
+privacyToggle?.addEventListener('click', () => togglePrivacy())
+privacyResumeBtn?.addEventListener('click', () => togglePrivacy(false))
+gimbalBrake?.addEventListener('click', () => {
+  endSteering(false)
+  endJoystick(false)
+  void sendDeviceControl({ scope: 'gimbal', action: 'stop_gimbal' }, '云台刹停')
 })
 
 trackToggle?.addEventListener('click', () => {
@@ -987,6 +1277,11 @@ previewFrame?.addEventListener('pointercancel', () => finishTrackDrag(false))
 if (typeof window !== 'undefined') window.addEventListener?.('resize', renderTrackingOverlay)
 
 main.addEventListener('click', async event => {
+  const curveBtn = event.target?.closest?.('button[data-steer-curve]')
+  if (curveBtn && !curveBtn.disabled) {
+    applyCurveSelection(curveBtn.dataset.steerCurve)
+    return
+  }
   const copyBtn = event.target?.closest?.('button[data-copy]')
   if (copyBtn) {
     const target = byId(copyBtn.dataset.copy)
@@ -1010,9 +1305,12 @@ main.addEventListener('click', async event => {
   const devBtn = event.target?.closest?.('button[data-dev-scope]')
   if (devBtn && !devBtn.disabled) {
     const scope = devBtn.dataset.devScope, key = devBtn.dataset.devKey, rawVal = devBtn.dataset.devVal
+    for (const sib of document.querySelectorAll(`button[data-dev-scope="${scope}"][data-dev-key="${key}"]`) || []) {
+      sib.setAttribute('aria-pressed', String(sib === devBtn))
+    }
     let value = rawVal
     if (key === 'zoom') value = Number(rawVal)
-    else if (key === 'medTele') value = rawVal === 'true'
+    else if (['medTele', 'productShowcase', 'aeLock'].includes(key)) value = rawVal === 'true'
     void sendDeviceControl({ scope, [key]: value }, `${key}=${rawVal}`)
     return
   }
@@ -1024,6 +1322,7 @@ main.addEventListener('click', async event => {
 })
 
 renderRateControls(desiredRateDps, true)
+renderCurveControls(desiredCurve)
 permissions()
 const stream = new EventSource('api/events')
 stream.addEventListener('view', event => {

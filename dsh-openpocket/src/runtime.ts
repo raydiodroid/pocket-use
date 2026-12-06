@@ -1,6 +1,6 @@
 import type { BleLink, CropRegion, HardwareBridge, InputMode, MediaListener, PcmChunk, Source, Stamp, VideoFrame, ViewState } from './bridge.js'
 import type { DiagnosticRecord } from './diagnostic-log.js'
-import type { CameraControlInput, GimbalSettingsInput, Observation, Status, TrackSubjectInput } from './index.js'
+import type { CameraControlInput, FrameCompareInput, GimbalPathInput, GimbalSettingsInput, Observation, Status, StopGimbalInput, TrackSubjectInput } from './index.js'
 import type { WatchOptions } from './observation.js'
 import { ObservationGate } from './observation.js'
 import { EchoGuard, VoicePipeline } from './speech.js'
@@ -17,6 +17,9 @@ export interface Services extends SpeechHooks {
   reclaim(count: number): void
   image(view: 'stable' | 'recent', afterMs: number | null, signal: AbortSignal): Promise<Observation>
   zoomImage?(region: CropRegion, afterMs: number | null, signal: AbortSignal): Promise<Observation>
+  latestLumaGrid?(): { grid: Uint8Array; atMs: number } | null
+  isPrivacyPaused?(): boolean
+  setPrivacyPaused?(paused: boolean): void
   status(): Status
   // Urgent, validated host stop if available; invalidate any unsent device write immediately.
   interruptMotion(): void
@@ -29,7 +32,7 @@ export interface Services extends SpeechHooks {
   attitudeChanged?(attitude: NonNullable<Status['attitude']>): void
   deviceTelemetryChanged?(telemetry: DeviceTelemetrySnapshot): void
   closed?(): void
-  profileChanged?(profile: '480p' | '720p'): void
+  profileChanged?(profile: '480p' | '720p' | '1080p'): void
   quiet(): boolean
 }
 
@@ -37,7 +40,7 @@ export interface Services extends SpeechHooks {
 export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: MediaListener,
   services: Services, provider: SpeechProvider | undefined, options: {
     execute: boolean; confirmRisk: boolean; observe?: boolean; watchOptions?: Partial<WatchOptions>; input?: InputMode; delayMs: number; jitterMs: number
-    localConsole?: boolean; controlRoute?: 'ble' | 'sta'; profile?: '480p'|'720p'; signal?: AbortSignal
+    localConsole?: boolean; controlRoute?: 'ble' | 'sta'; profile?: '480p'|'720p'|'1080p'; signal?: AbortSignal
     existingSta?: Awaited<ReturnType<typeof openDatalink>>; apDirect?: boolean; frameDelayMs?: number
   }) {
   if (options.execute !== true || options.confirmRisk !== true) throw new Error('Session requires execute and risk confirmation.')
@@ -56,7 +59,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   const view: ViewState = { muted: false, watching, layout: 'embodied', previewVisible: true, previewId: media.previewId,
     inputMode, profile: options.profile ?? '480p', subtitle: '', expressionImage: null, cardImage: null,
     ble: options.apDirect ? 'disconnected' : 'connected', rtmp: 'streaming', sta: options.existingSta ? 'connected' : 'disconnected',
-    dsh: options.localConsole ? 'disconnected' : 'connected', model: 'unknown', activeInputs: inputMode === 'both' ? ['camera_mic', 'user_mic'] : [inputMode] }
+    dsh: options.localConsole ? 'disconnected' : 'connected', model: 'unknown', activeInputs: inputMode === 'both' ? ['camera_mic', 'user_mic'] : [inputMode],
+    privacyPaused: services.isPrivacyPaused?.() === true }
   const voice = new VoicePipeline(bridge, provider, {
     emit: (event, payload) => services.emit(event, payload),
     reply: (source, text, signal) => services.reply(source, text, signal),
@@ -85,6 +89,9 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     motionMask: (moving: boolean) => gate.motion(moving, bridge.lifecycle.now().atMs),
     image: (v: 'stable' | 'recent', after: number | null, signal: AbortSignal) => services.image(v, after, signal),
     ...(services.zoomImage ? { zoomImage: (r: CropRegion, after: number | null, signal: AbortSignal) => services.zoomImage!(r, after, signal) } : {}),
+    ...(services.latestLumaGrid ? { latestLumaGrid: () => services.latestLumaGrid!() } : {}),
+    ...(services.isPrivacyPaused ? { isPrivacyPaused: () => services.isPrivacyPaused!() } : {}),
+    ...(services.setPrivacyPaused ? { setPrivacyPaused: (paused: boolean) => services.setPrivacyPaused!(paused) } : {}),
     ...(options.frameDelayMs !== undefined ? { frameDelayMs: options.frameDelayMs } : {}),
   }, { execute: options.execute, riskConfirmed: options.confirmRisk })
   function motionSignal(s: AbortSignal) {
@@ -113,6 +120,18 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     trackSubject(input: TrackSubjectInput, s: AbortSignal) {
       return raw.trackSubject!(input, AbortSignal.any([s, abort.signal]))
     },
+    compareFrames(input: FrameCompareInput, s: AbortSignal) {
+      return raw.compareFrames!(input, AbortSignal.any([s, abort.signal]))
+    },
+    setPrivacyPause(paused: boolean, s: AbortSignal) {
+      return raw.setPrivacyPause!(paused, AbortSignal.any([s, abort.signal]))
+    },
+    stopGimbal(input: StopGimbalInput, s: AbortSignal) {
+      return raw.stopGimbal!(input, AbortSignal.any([s, abort.signal]))
+    },
+    runGimbalPath(input: GimbalPathInput, s: AbortSignal) {
+      return raw.runGimbalPath!(input, AbortSignal.any([s, abort.signal]))
+    },
   }
   function render() {
     if (active) {
@@ -124,8 +143,19 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     bridge.display.update({ ...view })
   }
   function watch(on: boolean) {
-    watching = on; view.watching = on; gate.enable(on)
+    watching = on; view.watching = on; gate.enable(on && !view.privacyPaused)
     if (!on) { wakeAbort?.abort() }
+  }
+  function setPrivacyPaused(paused: boolean) {
+    if (!active) return
+    view.privacyPaused = paused
+    gate.enable(watching && !paused)
+    if (paused) {
+      wakeAbort?.abort()
+      for (const lane of jobs.values()) lane.chunks.length = 0
+    }
+    raw.notifyPrivacyChanged()
+    render()
   }
   let closing: Promise<void> | undefined
   function stop(requestCameraStop = false): Promise<void> {
@@ -155,7 +185,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   // Serialize chunks per input; bound each queue and reset partial STT on overflow.
   const jobs = new Map<Source, { running: boolean; chunks: PcmChunk[] }>()
   function input(chunk: PcmChunk) {
-    if (!active || chunk.received.epoch !== epoch) return
+    if (!active || view.privacyPaused || chunk.received.epoch !== epoch) return
     let lane = jobs.get(chunk.source)
     if (!lane) { lane = { running: false, chunks: [] }; jobs.set(chunk.source, lane) }
     if (lane.chunks.length >= 32) { lane.chunks.length = 0; voice.gap(chunk.source); services.report('audio input gap') }
@@ -244,7 +274,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     abort.signal.throwIfAborted()
     watch(watching)
     unsubscribe.push(media.onFrame(frame => {
-      if (!active || frame.received.epoch !== epoch) return
+      if (!active || view.privacyPaused || frame.received.epoch !== epoch) return
       const next = gate.sample(frame, services.quiet())
       if (next === null) return
       ticket = next
@@ -274,6 +304,12 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       }
       if (action === 'toggleLayout') view.layout = view.layout === 'embodied' ? 'viewfinder' : 'embodied'
       if (action === 'togglePreview') view.previewVisible = !view.previewVisible
+      if (action === 'togglePrivacy') {
+        const nextPaused = !(services.isPrivacyPaused?.() ?? view.privacyPaused === true)
+        if (services.setPrivacyPaused) services.setPrivacyPaused(nextPaused)
+        else setPrivacyPaused(nextPaused)
+        return
+      }
       // Pocket 3 04/14 wire signs (live-verified on 01.07.05.01): +yaw turns left, -yaw turns right; -pitch tilts up, +pitch tilts down.
       const nudge = { nudgeLeft: [5, 0], nudgeRight: [-5, 0], nudgeUp: [0, -5], nudgeDown: [0, 5] }
       const steer = { steerLeft: [1, 0], steerRight: [-1, 0], steerUp: [0, -1], steerDown: [0, 1] }
@@ -339,8 +375,21 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       render()
     }))
     render()
-    return { session, stop, voice, gate, present(update: Partial<Pick<ViewState, 'subtitle' | 'expressionImage' | 'cardImage'>>) {
-      if (active) { Object.assign(view, update); render() }
-    } }
+    return {
+      session, stop, voice, gate, setPrivacyPaused,
+      manualJoystick(x: number, y: number) {
+        if (!active) return false
+        if (Math.hypot(x, y) < 0.05) {
+          raw.stopSteer()
+          return false
+        }
+        // UI joystick: +x right, +y up; Pocket 3 04/14 wire signs: -yaw right, -pitch up.
+        raw.manualSteer(-x, -y)
+        return true
+      },
+      present(update: Partial<Pick<ViewState, 'subtitle' | 'expressionImage' | 'cardImage'>>) {
+        if (active) { Object.assign(view, update); render() }
+      },
+    }
   } catch (error) { await stop(true); throw error }
 }

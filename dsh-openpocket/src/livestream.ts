@@ -8,13 +8,16 @@ import { untilAbort } from './transaction.js'
 
 export interface DeviceConsent { execute: boolean; confirmRisk: boolean }
 export type NetworkMode = 'sta' | 'ap'
+export type StreamResolution = '480p' | '720p' | '1080p'
+export type StreamFps = 25 | 30
 export interface StreamConfig {
   receiver: string
   ssid: string
   password: string
   networkMode?: NetworkMode
-  resolution: '480p' | '720p'
+  resolution: StreamResolution
   bitrateKbps?: number
+  fps?: StreamFps
   requireNewPair?: boolean
 }
 export type StreamState = 'idle' | 'registering' | 'pairing' | 'entering' | 'joining' | 'configuring' | 'starting' |
@@ -37,9 +40,11 @@ export function validateStreamConfig(c: StreamConfig): void {
   const [a, n] = address.map(Number)
   if (!(a === 10 || a === 172 && n >= 16 && n <= 31 || a === 192 && n === 168))
     throw new Error('Expected a private receiver IPv4')
-  const rate = c.bitrateKbps ?? (c.resolution === '720p' ? 2000 : 1500)
-  if (!['480p','720p'].includes(c.resolution) || !Number.isInteger(rate) || rate < 1000 || rate > 2000)
-    throw new Error('Unsupported low-power preset')
+  const defaultBitrate = c.resolution === '1080p' ? 4000 : c.resolution === '720p' ? 2000 : 1500
+  const rate = c.bitrateKbps ?? defaultBitrate
+  const fps = c.fps ?? 25
+  if (!['480p', '720p', '1080p'].includes(c.resolution) || !Number.isInteger(rate) || rate < 1000 || rate > 6000 || (fps !== 25 && fps !== 30))
+    throw new Error('Unsupported livestream preset')
   const mode = c.networkMode ?? 'sta'
   if (mode !== 'sta' && mode !== 'ap') throw new Error('Invalid network mode')
   if (mode === 'ap') {
@@ -53,8 +58,10 @@ export function validateStreamConfig(c: StreamConfig): void {
 
 function rtmpConfig(c: StreamConfig): Uint8Array {
   const url = text.encode('rtmp://' + c.receiver + ':1935/live/pocket')
-  const rate = c.bitrateKbps ?? (c.resolution === '480p' ? 1500 : 2000)
-  return b(0, 11 + url.length, 0, c.resolution === '480p' ? 0x47 : 4, rate & 255, rate >> 8, 2, 0, 2, 0, 0, 0,
+  const rate = c.bitrateKbps ?? (c.resolution === '1080p' ? 4000 : c.resolution === '720p' ? 2000 : 1500)
+  const resByte = c.resolution === '1080p' ? 0x0a : c.resolution === '720p' ? 0x04 : 0x47
+  const fpsByte = c.fps === 30 ? 0x03 : 0x02
+  return b(0, 11 + url.length, 0, resByte, rate & 255, rate >> 8, 2, 0, fpsByte, 0, 0, 0,
     url.length, 0, ...url)
 }
 

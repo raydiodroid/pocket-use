@@ -39,7 +39,7 @@ test('Cordis apply registers the eight tools and a late Mac command without a pl
     provide(name, value) { assert.equal(name, 'openpocket'); host = value },
     on(event, cb) { assert.equal(event, 'dispose'); disposed = cb },
   })
-  assert.equal(tools.length, 8)
+  assert.equal(tools.length, 12)
   assert.equal(host.session('sample'), undefined)
   if (process.platform === 'darwin') {
     register({commands: {register(c) { command = c }}})
@@ -173,7 +173,7 @@ test('Cordis strict property lookup uses ctx.get for optional services and await
     return target[prop]
   }})
   apply(ctx)
-  assert.equal(tools.length, 8)
+  assert.equal(tools.length, 12)
   if (process.platform === 'darwin') assert.equal(typeof commandRegistration, 'function')
   assert.ok(host.panel)
   await dispose()

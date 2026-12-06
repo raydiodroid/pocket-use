@@ -28,7 +28,7 @@ export interface PluginConfig {
   vision?: VisionEndpoint & {baseUrl: string}
   controlRoute?: 'ble'|'sta'
   input?: InputMode
-  profile?: '480p'|'720p'
+  profile?: '480p'|'720p'|'1080p'
   delayMs?: number
   jitterMs?: number
   watchOptions?: Partial<WatchOptions>
@@ -52,7 +52,7 @@ export interface HostContext extends CordisSessionContext {
   emit?(event: string, payload: object): unknown
 }
 type Activate = DeviceConsent & {sessionId: string; signal?: AbortSignal}
-export type StartOptions = Activate & Omit<StreamConfig,'resolution'> & {deviceId: string; resolution?: '480p'|'720p'}
+export type StartOptions = Activate & Omit<StreamConfig,'resolution'> & {deviceId: string; resolution?: '480p'|'720p'|'1080p'}
 export interface ConnectionHooks {
   controlRoute: 'ble'|'sta'
   localConsole: boolean
@@ -61,6 +61,7 @@ export interface ConnectionHooks {
   closed(): void
   onVideoFrame?(jpeg: Uint8Array): void
   onCameraAudio?(chunk: PcmChunk & { source: 'camera_mic' }): void
+  onPrivacyPauseChanged?(paused: boolean): void
 }
 type Mounted = Awaited<ReturnType<typeof mountPocket>>
 
@@ -74,7 +75,7 @@ export function validatePluginConfig(config: PluginConfig) {
   if (config.helperPath !== undefined && (typeof config.helperPath !== 'string' ||
       !config.helperPath.startsWith('/') || config.helperPath.includes('\0'))) throw Error('Expected an absolute Mac helper path.')
   if (!['ble','sta'].includes(config.controlRoute ?? 'ble') || !['camera_mic','user_mic','both'].includes(config.input ?? 'camera_mic')
-    || !['480p','720p'].includes(config.profile ?? '480p') ||
+    || !['480p','720p','1080p'].includes(config.profile ?? '480p') ||
     ![config.delayMs ?? 2000,config.jitterMs ?? 300].every(x => Number.isFinite(x) && x >= 0 && x <= 60000))
     throw new Error('Invalid device or timing configuration.')
   if (config.watchOptions !== undefined) {
@@ -105,9 +106,17 @@ class Pictures {
   add(f: VideoFrame) {
     if (!f.jpeg.length || f.jpeg.length > 4*1024*1024) return
     if (this.latest && f.received.atMs <= this.latest.received.atMs) return
-    this.latest = {...f, jpeg: f.jpeg.slice()}
+    this.latest = {...f, jpeg: f.jpeg.slice(), ...(f.lumaGrid ? { lumaGrid: f.lumaGrid.slice() } : {})}
     this.changes.sample(this.latest, true)
     for (const notify of this.waiters) notify()
+  }
+  latestLumaGrid(): { grid: Uint8Array; atMs: number } | null {
+    if (!this.latest?.lumaGrid?.length) return null
+    return { grid: this.latest.lumaGrid.slice(), atMs: this.latest.received.atMs }
+  }
+  clear() {
+    this.latest = undefined
+    this.changes.enable(true)
   }
   async select(view: 'stable'|'recent', after: number|null, clock: HardwareBridge['lifecycle'], signal: AbortSignal) {
     while (true) {
@@ -159,13 +168,30 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
       let apDirect = false
       let ownedByRuntime = false, cleaned = false
       let mounted: Mounted | undefined
+      let privacyPaused = false
       const pictures = new Pictures(bridge.lifecycle.now().epoch, config.watchOptions)
+      const applyPrivacyPause = (paused: boolean) => {
+        const next = paused === true
+        if (privacyPaused === next) return
+        privacyPaused = next
+        diagnostics.record('info', 'session', 'session.privacy_pause', { paused: next })
+        if (next) {
+          pictures.clear()
+          panel.clearPreview()
+          if (gui) panel.telemetry({ dbfs: null })
+        }
+        gui?.onPrivacyPauseChanged?.(next)
+        mounted?.setPrivacyPaused(next)
+      }
       const clear = () => {
         if (cleaned) return
         cleaned = true
         for (const fn of off.splice(0).reverse()) fn()
         panel.clearPreview()
-        if (gui) panel.telemetry({attitude:null,dbfs:null,device:null})
+        if (gui) {
+          gui.onPrivacyPauseChanged?.(false)
+          panel.telemetry({attitude:null,dbfs:null,device:null})
+        }
         if (run === owner) run = undefined
         gui?.closed()
       }
@@ -182,7 +208,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         let actualProfile = profile
         if ('deviceId' in device) {
           const cfg = {receiver:device.receiver,networkMode:device.networkMode,ssid:device.ssid,password:device.password,resolution:device.resolution ?? profile,
-            bitrateKbps:device.bitrateKbps,requireNewPair:device.requireNewPair}
+            bitrateKbps:device.bitrateKbps,fps:device.fps,requireNewPair:device.requireNewPair}
           validateStreamConfig(cfg)
           if (!required(device.deviceId)) throw new Error('Select a Pocket 3 first.')
           actualProfile = cfg.resolution
@@ -340,6 +366,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         const epoch = bridge.lifecycle.now().epoch
         const previewId = media.previewId
         off.push(media.onFrame(f => {
+          if (privacyPaused) return
           if (f.received.epoch === epoch) {
             pictures.add(f)
             panel.setPreview(previewId, f.jpeg)
@@ -374,6 +401,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         let poseTimer: ReturnType<typeof setTimeout> | undefined, meterTimer: ReturnType<typeof setTimeout> | undefined
         if (gui) {
           off.push(media.onCameraPcm(chunk=>{
+            if (privacyPaused) return
             if(chunk.source!=='camera_mic' || chunk.received.epoch!==epoch) return
             gui.onCameraAudio?.(chunk)
             if(chunk.received.atMs-meterAt<100) return
@@ -399,6 +427,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           },
           reclaim: count=>conversation.reclaim(count),
           async image(view,after,s) {
+            if (privacyPaused) throw new Error('相机当前处于隐私暂停状态，请先恢复后再获取画面。')
             const selected=await pictures.select(view,after,bridge.lifecycle,s)
             const result=await prepare(selected,s)
             let jpeg=selected[selected.length-1].jpeg
@@ -417,6 +446,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
               ...(result.kind==='vl-fallback'?{visionText:result.text}:{})}
           },
           async zoomImage(region,after,s) {
+            if (privacyPaused) throw new Error('相机当前处于隐私暂停状态，请先恢复后再获取画面。')
             const crop = platform.cropImage ?? bridge.display.cropImage
             if (!crop) throw new Error('当前平台桥不支持局部放大裁剪。')
             const selected=await pictures.select('stable',after,bridge.lifecycle,s)
@@ -431,6 +461,9 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
               ...(result.kind === 'vl-fallback' ? { visionText: result.text } : {}),
             }
           },
+          latestLumaGrid: () => privacyPaused ? null : pictures.latestLumaGrid(),
+          isPrivacyPaused: () => privacyPaused,
+          setPrivacyPaused: applyPrivacyPause,
           status:()=>({ble,rtmp:'streaming',control:route,activeInputs:[],dsh:'registered',modelLink:platform.modelLink?.(owner.id)??'unknown',
             model:platform.acceptsImages(owner.id)?'image':vision?'vl-fallback':'text',
             attitude:null,batteryPercent:null,temperatureC:null,overheat:null}),
@@ -454,11 +487,29 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           ...(gui?.frameDelayMs !== undefined ? { frameDelayMs: gui.frameDelayMs } : {}), signal})
         owner.mounted=mounted
         if (gui) {
-          off.push(panel.bindDeviceControl((req, s) => req.scope === 'gimbal'
-            ? mounted!.session.gimbalSettings!(req.input, s)
-            : req.scope === 'tracking'
-              ? mounted!.session.trackSubject!(req.input, s)
-              : mounted!.session.cameraControl!(req.input, s)))
+          off.push(panel.bindDeviceControl(async (req, s) => {
+            if (req.scope === 'privacy') {
+              const res = await mounted!.session.setPrivacyPause!(req.paused, s)
+              return { applied: [res.paused ? 'privacy=paused' : 'privacy=resumed'], status: res.status }
+            }
+            if (req.scope === 'gimbal') {
+              if ('action' in req && req.action === 'stop_gimbal') {
+                const res = await mounted!.session.stopGimbal!({ stopTracking: req.stopTracking }, s)
+                return { applied: res.applied, status: res.status }
+              }
+              if ('path' in req && req.path) {
+                const res = await mounted!.session.runGimbalPath!(req.path, s)
+                return { applied: res.applied, status: res.status }
+              }
+              if ('joystick' in req && req.joystick) {
+                const moving = mounted!.manualJoystick(req.joystick.x, req.joystick.y)
+                return { applied: [moving ? 'joystick=steer' : 'joystick=stop'], status: mounted!.session.status() }
+              }
+              return mounted!.session.gimbalSettings!(req.input, s)
+            }
+            if (req.scope === 'tracking') return mounted!.session.trackSubject!(req.input, s)
+            return mounted!.session.cameraControl!(req.input, s)
+          }))
         }
         diagnostics.record('info', 'session', 'session.mounted', {route, apDirect, profile:actualProfile, visionFallback:!!vision})
         if(!gui?.localConsole && !platform.acceptsImages(owner.id)&&!vision)

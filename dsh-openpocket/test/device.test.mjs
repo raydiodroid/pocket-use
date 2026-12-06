@@ -391,8 +391,23 @@ test('platform write policy permits both complete Python start/stop transcripts 
   assert.equal(checkEdgeCall('sta.send', { bytes: staWrap(encodeDuml({ sender: 2, receiver: 1, seq: 14, flags: 0x40, cmdSet: 2, cmdId: 0xa5, payload: Uint8Array.of(1) })) }, selection), false)
   const formatSd = encodeDuml({sender:2,receiver:1,seq:11,flags:0x40,cmdSet:2,cmdId:0x72,payload:Uint8Array.of(0)})
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(formatSd)},selection),false)
-  const zoomOver = encodeDuml({sender:2,receiver:1,seq:12,flags:0x40,cmdSet:2,cmdId:0xb8,payload:Uint8Array.of(0x0a,0x4e,0xf4,0x01)})
+  const zoomOver = encodeDuml({sender:2,receiver:1,seq:12,flags:0x40,cmdSet:2,cmdId:0xb8,payload:Uint8Array.of(0x0a,0x4e,0xe8,0x03)})
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(zoomOver)},selection),false)
+  const zoomUnder = encodeDuml({sender:2,receiver:1,seq:15,flags:0x40,cmdSet:2,cmdId:0xb8,payload:Uint8Array.of(0x0a,0x4e,0x64,0x00)})
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(zoomUnder)},selection),false)
+  const { validateStreamConfig } = await import('../lib/livestream.js')
+  validateStreamConfig({ ...config, resolution: '1080p', fps: 30, bitrateKbps: 6000 })
+  const url = new TextEncoder().encode(`rtmp://${config.receiver}:1935/live/pocket`)
+  const fhd30 = encodeDuml({
+    sender: 2, receiver: 8, seq: 20, flags: 0x40, cmdSet: 8, cmdId: 0x78,
+    payload: Uint8Array.of(0, 11 + url.length, 0, 0x0a, 6000 & 255, 6000 >> 8, 2, 0, 3, 0, 0, 0, url.length, 0, ...url),
+  })
+  assert.equal(checkEdgeCall('ble.write', { bytes: Buffer.from(fhd30).toString('base64') }, selection), true)
+  const badRate = encodeDuml({
+    sender: 2, receiver: 8, seq: 21, flags: 0x40, cmdSet: 8, cmdId: 0x78,
+    payload: Uint8Array.of(0, 11 + url.length, 0, 0x0a, 7000 & 255, 7000 >> 8, 2, 0, 3, 0, 0, 0, url.length, 0, ...url),
+  })
+  assert.equal(checkEdgeCall('ble.write', { bytes: Buffer.from(badRate).toString('base64') }, selection), false)
 })
 
 test('a lost start receipt still triggers an authorized stop and exit before disconnect',async()=>{
