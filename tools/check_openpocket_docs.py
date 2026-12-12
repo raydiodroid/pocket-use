@@ -33,12 +33,21 @@ def headings(text):
     return found
 
 
-def audit(root, paths):
-    checked=anchors=0
+def audit(root, paths, source_paths=None):
+    checked=anchors=literals=0
     errors=[]
     known={}
     for path in paths:
-        for no,line in enumerate(unfenced(path.read_text()),1):
+        text=path.read_text()
+        # Packaged instructions can explicitly reference the full checkout. Verify those
+        # repository paths there, including shell snippets, against publishable files only.
+        if source_paths is not None:
+            for no,line in enumerate(text.splitlines(),1):
+                for name in re.findall(r'(?<![\w/.-])(?:tools|docs)/[\w./-]+\.(?:py|mjs|swift|md)\b',line,re.ASCII):
+                    literals+=1
+                    if name not in source_paths:
+                        errors.append((path.relative_to(root),no,'missing source path '+name))
+        for no,line in enumerate(unfenced(text),1):
             # Escaped/image references use the same destination grammar.
             for m in re.finditer(r'\]\(\s*(?:<([^>]+)>|((?:[^()\s]+|\([^()\s]*\))+))(?:\s+["\'][^"\']*["\'])?\s*\)',line):
                 href=html.unescape(m[1] or m[2])
@@ -55,7 +64,7 @@ def audit(root, paths):
                         known[dest]=headings(dest.read_text())
                     if unquote(url.fragment) not in known[dest]:
                         errors.append((path.relative_to(root),no,'missing heading '+unquote(url.fragment)))
-    print(len(paths),'Markdown files,',checked,'local links,',anchors,'anchors,',len(errors),'failures')
+    print(len(paths),'Markdown files,',checked,'local links,',anchors,'anchors,',literals,'source paths,',len(errors),'failures')
     for path,line,reason in errors:
         print(f'{path}:{line} {reason}')
     return not errors
@@ -66,10 +75,12 @@ if __name__=='__main__':
     cli.add_argument('--tree',type=Path,help='an extracted source distribution')
     args=cli.parse_args()
     root=(args.tree or Path(__file__).resolve().parents[1]).resolve()
+    sources=None
     if args.tree:
         paths=sorted(root.rglob('*.md'))
     else:
         listed=subprocess.check_output(['git','ls-files','--cached','--others','--exclude-standard','-z'],cwd=root)
-        paths=sorted({root/n.decode() for n in listed.split(b'\0') if n.lower().endswith(b'.md')})
-    raise SystemExit(0 if audit(root,paths) else 1)
+        sources={n.decode() for n in listed.split(b'\0') if n and (root/n.decode()).is_file()}
+        paths=sorted(root/n for n in sources if n.lower().endswith('.md'))
+    raise SystemExit(0 if audit(root,paths,sources) else 1)
 

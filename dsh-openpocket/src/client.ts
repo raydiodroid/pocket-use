@@ -49,8 +49,13 @@ interface SidebarSession {
   function apply(ctx:ClientContext) {
     const sidebar=ctx.sidebarRight, connection=ctx.connection
     const here=window.location
-    const local=connection.isLoopback && (here.protocol==='dsh-app:' && here.host==='app' ||
+    const directLocal=connection.isLoopback && (here.protocol==='dsh-app:' && here.host==='app' ||
       here.protocol==='http:' && ['127.0.0.1','localhost'].includes(here.hostname))
+    const pairedRemote=connection.isLoopback &&
+      Boolean((window as unknown as Record<string, unknown>).__DSH_REMOTE_CHANNEL_BOOT__) &&
+      (here.protocol==='http:' || here.protocol==='https:')
+    const local=directLocal || pairedRemote
+    const iframeSrcFor=(url:string)=>pairedRemote ? '/remote/sidebar/openpocket'+new URL(url).pathname : url
     const sessions=new Map<string,SidebarSession>()
     const subscribeFns=new Set<Off>()
     let updateCount=0, disposed=false
@@ -65,8 +70,12 @@ interface SidebarSession {
     async function rpc(op:'watch'|'start'|'release',payload:object,signal?:AbortSignal):Promise<LeaseUpdate> {
       const reply=await connection.rpc.call('/api','openpocket/'+op,payload,signal)
       const v=reply.value as LeaseUpdate|undefined
-      if(!reply.ok || !v || !['idle','open','close'].includes(v.action) || !Number.isSafeInteger(v.revision) || v.revision<0)
+      if(!reply.ok || !v || !['idle','open','close'].includes(v.action) || !Number.isSafeInteger(v.revision) || v.revision<0) {
+        const err = (reply as {error?:{code?:string;message?:string}}).error
+        if(err?.code==='openpocket/busy' && typeof err.message==='string' && err.message.trim())
+          throw Object.assign(Error(err.message), { userMessage: true })
         throw Error('OpenPocket RPC unavailable')
+      }
       if(v.action==='open'){
         if(typeof v.url!=='string' || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/p\/[0-9a-f]{64}\/$/.test(v.url) ||
           new URL(v.url).href!==v.url)throw Error('Invalid local panel')
@@ -117,7 +126,7 @@ interface SidebarSession {
           if(disposed || s.closedCount!==closed || !ownTabs(key).length){
             if(v.action==='open')await release(key,v.revision)
           }else receive(key,s,v)
-        }catch{if(s.closedCount===closed)s.error='未能启动本机会话控制台，请重试。'}
+        }catch(err){if(s.closedCount===closed)s.error=(err as {userMessage?:boolean})?.userMessage && err instanceof Error ? err.message : '未能启动本机会话控制台，请重试。'}
         finally{s.starting=undefined;s.startCancelled=false;publish()}
       })()
       publish()
@@ -179,7 +188,7 @@ interface SidebarSession {
     function Body({sessionId,useTabInfo}:BodyProps) {
       React.useSyncExternalStore(subscribe,()=>updateCount)
       const {tab}=useTabInfo(), s=sessions.get(sessionId)
-      if(s?.url)return h('iframe',{title:'OpenPocket 控制台',src:s.url,referrerPolicy:'no-referrer',
+      if(s?.url)return h('iframe',{title:'OpenPocket 控制台',src:iframeSrcFor(s.url),referrerPolicy:'no-referrer',
         sandbox:'allow-scripts allow-same-origin allow-forms',
         style:{display:'block',border:0,width:'100%',height:'100%',minHeight:0,
           background:'var(--dsw-alias-bg-base)',colorScheme:'light dark'}})
@@ -236,6 +245,101 @@ interface SidebarSession {
           registrations.push(ctx.slots.inject(name,()=>ctx.slots.register({name,key:id},component)))
         }
         observers.push(sidebar.mounted.subscribe(sync),sidebar.openTabs.subscribe(sync),connection.generation.subscribe(resetConnection))
+        if (typeof window !== 'undefined') {
+          const w = window as unknown as Record<string, unknown>
+          w.__OPENPOCKET_OPEN_TAB__ = () => {
+            try {
+              const sid = sidebar.mounted.getSnapshot()
+              if (!sid) return false
+              const sb = sidebar as typeof sidebar & { openTab?: (k: string) => void }
+              if (typeof sb.openTab === 'function') sb.openTab(kind)
+              else sidebar.openTabIn(sid, kind)
+              if (!sidebar.isExpanded()) sidebar.toggleExpanded()
+              return true
+            } catch {
+              return false
+            }
+          }
+          w.__OPENPOCKET_COLLAPSE_SIDEBAR__ = () => {
+            try {
+              if (sidebar.isExpanded()) sidebar.toggleExpanded()
+              return true
+            } catch {
+              return false
+            }
+          }
+        }
+        if (pairedRemote && typeof document !== 'undefined' && document.body) {
+          let modalOpen = false
+          const pill = document.createElement('button')
+          pill.type = 'button'
+          pill.textContent = 'Pocket 3'
+          pill.title = '打开 OpenPocket 遥控与取景面板'
+          pill.setAttribute('aria-label', '打开 OpenPocket 遥控与取景面板')
+          pill.style.cssText = 'position:fixed;right:14px;bottom:76px;z-index:9998;display:none;align-items:center;gap:6px;height:38px;padding:0 14px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:var(--dsw-alias-bg-layer-2,#1f2329);color:var(--dsw-alias-label-primary,#f3f4f6);font-size:13px;font-weight:600;box-shadow:0 6px 20px rgba(0,0,0,.35);cursor:pointer;'
+          const overlay = document.createElement('div')
+          overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;display:none;flex-direction:column;background:var(--dsw-alias-bg-base,#0f1115);'
+          const bar = document.createElement('div')
+          bar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1));'
+          const title = document.createElement('strong')
+          title.textContent = 'OpenPocket 控制台'
+          title.style.cssText = 'font-size:14px;color:var(--dsw-alias-label-primary,#f3f4f6);'
+          const closeBtn = document.createElement('button')
+          closeBtn.type = 'button'
+          closeBtn.textContent = '关闭'
+          closeBtn.style.cssText = 'padding:5px 12px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.18));background:var(--dsw-alias-bg-layer-2,#1f2329);color:var(--dsw-alias-label-primary,#f3f4f6);font-size:12px;font-weight:600;'
+          const frame = document.createElement('iframe')
+          frame.title = 'OpenPocket 移动端控制台'
+          frame.referrerPolicy = 'no-referrer'
+          frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms')
+          frame.style.cssText = 'flex:1 1 auto;width:100%;border:0;min-height:0;background:var(--dsw-alias-bg-base,#0f1115);'
+          const waitBox = document.createElement('div')
+          waitBox.style.cssText = 'display:none;padding:20px;text-align:center;font-size:13px;color:var(--dsw-alias-label-secondary,#9ca3af);'
+          waitBox.textContent = '正在打开或同步当前会话的 OpenPocket 控制台…'
+          bar.append(title, closeBtn)
+          overlay.append(bar, waitBox, frame)
+          document.body.append(pill, overlay)
+
+          const activeUrl = () => {
+            const key = sidebar.mounted.getSnapshot()
+            if (key && sessions.get(key)?.url) return sessions.get(key)!.url!
+            for (const s of sessions.values()) if (s.url) return s.url
+            return undefined
+          }
+          const renderPortrait = () => {
+            const portrait = document.body.classList?.contains('dsh-remote-portrait') === true
+            pill.style.display = portrait && !modalOpen ? 'inline-flex' : 'none'
+            overlay.style.display = portrait && modalOpen ? 'flex' : 'none'
+            if (portrait && modalOpen) {
+              const raw = activeUrl()
+              if (raw) {
+                const targetSrc = iframeSrcFor(raw)
+                if (frame.src !== targetSrc && !frame.src.endsWith(targetSrc)) frame.src = targetSrc
+                frame.style.display = 'block'
+                waitBox.style.display = 'none'
+              } else {
+                frame.style.display = 'none'
+                waitBox.style.display = 'block'
+              }
+            }
+          }
+          pill.addEventListener('click', () => {
+            modalOpen = true
+            const key = sidebar.mounted.getSnapshot()
+            if (key && !activeUrl()) {
+              if (!ownTabs(key).length) sidebar.openTabIn(key, kind)
+              void start(key)
+            }
+            renderPortrait()
+          })
+          closeBtn.addEventListener('click', () => { modalOpen = false; renderPortrait() })
+          const offPortraitSub = subscribe(renderPortrait)
+          const obs = typeof MutationObserver !== 'undefined'
+            ? new MutationObserver(renderPortrait) : undefined
+          obs?.observe(document.body, { attributes: true, attributeFilter: ['class'] })
+          renderPortrait()
+          registrations.push(() => { offPortraitSub(); obs?.disconnect(); pill.remove(); overlay.remove() })
+        }
         sync()
       }catch(error){void cleanup();throw error}
       return cleanup

@@ -75,6 +75,7 @@ export function attachGatePipe(media, selection, signal, spawnSelected) {
   signal.addEventListener('abort',failureClose,{once:true})
   if(signal.aborted) close()
   return {epoch:media.epoch,now:()=>media.now(),close,
+    ...(media.verifyPublisher ? {verifyPublisher:s=>media.verifyPublisher(s)} : {}),
     onEvent(fn){handlers.add(fn);return ()=>handlers.delete(fn)},
     onClose(fn){if(closed) fn();else ends.add(fn);return ()=>ends.delete(fn)},
     async request(method,args,s) {

@@ -85,6 +85,68 @@ test('unknown config fields and raw credentials are rejected without echo',()=>{
   }
 })
 
+for (const resumeImmediately of [false, true]) {
+  test('privacy pause discards in-flight look, zoom and wake (immediate resume: ' + resumeImmediately + ')', async t => {
+    const fake = mockBridge(), s = signal(), conversation = conversationFixture(true)
+    const compose = Promise.withResolvers(), crop = Promise.withResolvers(), save = Promise.withResolvers()
+    const composing = Promise.withResolvers(), cropping = Promise.withResolvers(), saving = Promise.withResolvers()
+    const saved = []
+    const host = createPocketHost({
+      ...conversation.ctx,
+      openpocketPlatform: {
+        bridge: fake.bridge,
+        acceptsImages: () => true,
+        speechProvider: {outputRateHz:24000, openSTT() { throw Error('unexpected STT') }, async *tts() {}},
+        composeMontage(_frames, signal) { composing.resolve(signal); return compose.promise },
+        cropImage(_bytes, _region, signal) { cropping.resolve(signal); return crop.promise },
+      },
+      attachments: {
+        async saveImage({data}, {signal}) {
+          saved.push(data[2])
+          if (data[2] !== 3) { saving.resolve(signal); await save.promise }
+          return {attachmentId: 'frame-' + data[2], mediaType:'image/jpeg', bytes:data.length, width:2, height:2}
+        },
+      },
+    })
+    t.after(async () => {
+      fake.lifecycle({type:'link', link:'rtmp', connected:false})
+      await host.dispose()
+    })
+    const link = await fake.bridge.ble.connect('fixture',s), media = await fake.bridge.rtmp.listen({},s)
+    await host.attach({sessionId:'main', link, media, execute:true, confirmRisk:true})
+    const session = host.session('main')
+    function frame(id, luma) {
+      fake.advance(1)
+      const received = fake.bridge.lifecycle.now()
+      fake.frame({received, ptsMs:received.atMs, captureEarliestMs:received.atMs,
+        jpeg:Uint8Array.of(255,216,id,255,217), lumaGrid:Uint8Array.of(luma)})
+    }
+    host.setWatch(true)
+    frame(1, 0)
+    frame(2, 255)
+    const oldLook = assert.rejects(session.look('recent',s))
+    const oldZoom = assert.rejects(session.zoom({x:0, y:0, width:0.5, height:0.5}, s))
+    const [composeSignal, cropSignal, saveSignal] = await Promise.all([composing.promise, cropping.promise, saving.promise])
+    assert.equal(saveSignal.aborted, false)
+    // The wake is waiting for its first attachment. Both image transforms ignore abort deliberately.
+    assert.deepEqual(saved, [1])
+    await session.setPrivacyPause(true,s)
+    if (resumeImmediately) await session.setPrivacyPause(false,s)
+    assert.ok(composeSignal.aborted && cropSignal.aborted && saveSignal.aborted)
+    compose.resolve(Uint8Array.of(255,216,1,255,217))
+    crop.resolve(Uint8Array.of(255,216,2,255,217))
+    save.resolve()
+    await Promise.all([oldLook, oldZoom])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(saved, [1])
+    assert.deepEqual(conversation.messages, [])
+    if (!resumeImmediately) await session.setPrivacyPause(false,s)
+    const fresh = session.look('recent',s)
+    frame(3, 0)
+    assert.equal((await fresh).attachment.attachmentId, 'frame-3')
+  })
+}
+
 test('cancelling while the consumer is paused releases all Cordis subscriptions',async()=>{
   const f=conversationFixture(), c=createCordisConversation(f.ctx,'main')
   const ac=new AbortController(), stream=c.reply(parts,ac.signal)

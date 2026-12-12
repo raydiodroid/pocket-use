@@ -3,9 +3,53 @@ import Foundation
 import Darwin
 import CoreBluetooth
 import CoreGraphics
+import CoreVideo
 import ImageIO
 
 @main enum OpenPocketBridgeSelfTest {
+    static func testMediaPrivacy() {
+        let queue = PocketMediaQueue()
+        precondition(queue.offer(PocketMediaEvent(name:"camera",data:[:],at:8)))
+        _ = queue.offer(PocketMediaEvent(name:"frame",data:[:],at:9))
+        queue.setPaused(true,now:10)
+        precondition(!queue.offer(PocketMediaEvent(name:"mic",data:[:],at:11)))
+        precondition(queue.next() == nil)
+        queue.setPaused(false,now:20)
+        precondition(!queue.offer(PocketMediaEvent(name:"camera",data:[:],at:20)))
+        precondition(!queue.offer(PocketMediaEvent(name:"frame",data:["captureEarliestMs":19.0],at:21)))
+        precondition(queue.offer(PocketMediaEvent(name:"frame",data:["captureEarliestMs":NSNull()],at:22)))
+        precondition(queue.next()?.at == 22 && queue.next() == nil)
+
+        let bus = PocketNativePreviewBus(), first = UUID(), second = UUID()
+        var image:CVPixelBuffer?
+        precondition(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &image) == kCVReturnSuccess)
+        var output = [Int]()
+        bus.attach({ _, pts in output.append(pts) }, onClear:{ output.append(-1) })
+        bus.beginSession(first)
+        bus.publish(image!,ptsMs:1,owner:first,earliestMs:1)
+        bus.setPublishing(true,owner:first,now:2)
+        bus.publish(image!,ptsMs:3,owner:first,earliestMs:3)
+        bus.setPublishing(false,owner:first,now:4)
+        bus.publish(image!,ptsMs:5,owner:first,earliestMs:5)
+        bus.setPublishing(true,owner:first,now:6)
+        bus.publish(image!,ptsMs:7,owner:first,earliestMs:6)
+        bus.publish(image!,ptsMs:8,owner:first,earliestMs:8)
+        bus.beginSession(second)
+        bus.setPublishing(true,owner:second,now:9)
+        bus.endSession(first)
+        bus.setPublishing(true,owner:first,now:10)
+        bus.publish(image!,ptsMs:11,owner:first,earliestMs:11)
+        bus.publish(image!,ptsMs:12,owner:second,earliestMs:12)
+        bus.setHostVisible(false)
+        bus.publish(image!,ptsMs:13,owner:second,earliestMs:13)
+        precondition(output == [3,-1,8,-1,12,-1])
+
+        var recovery = PocketDecodeRecovery()
+        for _ in 1...9 { precondition(recovery.canRetryAfterError()) }
+        precondition(!recovery.canRetryAfterError())
+        recovery.decodedPicture()
+        precondition(recovery.canRetryAfterError())
+    }
     static func testGattTransfers() {
         let bytes = Data((0..<93).map(UInt8.init))
         var unacknowledged = PocketATTWrite(frame:bytes,mtu:20,withResponse:false)!
@@ -73,17 +117,25 @@ import ImageIO
             return Frame(d)!
         }
         precondition(allowed(gimbalFrame(0x4c,[0xfe,0x09]), receiverAddress: address))
+        precondition(allowed(gimbalFrame(0x4c,[0xfe,0x04]), receiverAddress: address))
+        precondition(allowed(gimbalFrame(0x4c,[0xfe,0x05]), receiverAddress: address))
         precondition(allowed(gimbalFrame(0x4c,[0xfe,0x08]), receiverAddress: address))
         precondition(!allowed(gimbalFrame(0x4c,[0xfe,0x0a]), receiverAddress: address))
-        // Verify 04/14 hard angular speed bounds: 5..90 deg/s and >=0.2s (2 ticks) motor floor.
-        // 15 deg in 0.2s (75 deg/s) and 15 deg in 3.0s (5 deg/s) are allowed.
+        // Verify 04/0C timed velocity sweep (0xc1 active <=90 deg/s combined, 0x00 zero stop) and rejections.
+        precondition(allowed(gimbalFrame(0x0c,[0x32,0,0x2c,0x01,0,0,0xc1,0]), receiverAddress: address))
+        precondition(allowed(gimbalFrame(0x0c,[0,0,0,0,0,0,0,0]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x0c,[0,0,0x84,0x03,0x84,0x03,0xc1,0]), receiverAddress: address))
+        // Verify 04/14 expanded single-step bounds (±45° yaw, ±30° pitch/roll), 3-axis flags=0, and 5..90 deg/s.
         precondition(allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,2]), receiverAddress: address))
+        precondition(allowed(gimbalFrame(0x14,[0xc2,0x01,0xc8,0,0x2c,0x01,0,10]), receiverAddress: address))
         precondition(allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,30]), receiverAddress: address))
-        // 15 deg in 0.1s (150 deg/s), 15+10 deg diagonal in 0.2s (>90 deg/s), 5 deg in 0.1s (<0.2s floor),
-        // and 10 deg in 2.1s (<5 deg/s lower bound) are all rejected.
-        precondition(!allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,1]), receiverAddress: address))
-        precondition(!allowed(gimbalFrame(0x14,[0x96,0,0,0,0x64,0,4,2]), receiverAddress: address))
+        // 46° yaw, 45° in 0.1s (450°/s), 45°+30° in 0.2s (>90°/s), 5° in 0.1s (<0.2s floor),
+        // non-zero roll with flags=4, and 10° in 2.1s (<5°/s) are all rejected.
+        precondition(!allowed(gimbalFrame(0x14,[0xcc,0x01,0,0,0,0,4,10]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x14,[0xc2,0x01,0,0,0,0,4,1]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x14,[0xc2,0x01,0,0,0x2c,0x01,4,2]), receiverAddress: address))
         precondition(!allowed(gimbalFrame(0x14,[0x32,0,0,0,0,0,4,1]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x14,[0x32,0,0x32,0,0,0,4,2]), receiverAddress: address))
         precondition(!allowed(gimbalFrame(0x14,[0x64,0,0,0,0,0,4,21]), receiverAddress: address))
         // Verify Round 20 gimbal mode/speed (04/4C, 04/50) and bounded camera controls (02/xx) allowlist.
         func ctrlFrame(_ rcv:UInt8,_ set:UInt8,_ id:UInt8,_ payload:[UInt8]) -> Frame {
@@ -154,6 +206,7 @@ import ImageIO
             ctrlFrame(1,2,0xa6,startTrack),
             ctrlFrame(1,2,0xa6,minTrack),
             ctrlFrame(1,2,0xa6,stopTrack),
+            gimbalFrame(0x0c,[0,0,0,0,0,0,0,0]),
             gimbalFrame(0x14,[0x96,0,0,0,0,0,4,2]),
             gimbalFrame(0x4c,[0xfe,0x09]),
             ctrlFrame(4,4,0x50,[0,5,1,0]),
@@ -171,12 +224,31 @@ import ImageIO
             ctrlFrame(1,2,0x8e,[1,1,0x3b,0,2,1,1]),
             ctrlFrame(1,2,0x8e,[0,1,0x0f,0]),
             ctrlFrame(1,2,0xa0,[]),
+            ctrlFrame(1,2,0x12,[0x00,0x01]),
+            ctrlFrame(1,2,0x12,[0x00,0x03]),
             ctrlFrame(1,2,0xe1,[0x01]),
             ctrlFrame(8,8,0x79,[0]),
             Frame(idReply)!,
         ] {
             precondition(FishPocketBridge.validDatagram(staWrap(staFrame), address))
         }
+        precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x12,[0x00,0x02])), address))
+        // Verify 08/78 allows up to 20000 kbps, copy2SD (p[6]=2|3), and bitrateAdaptive (p[7]=0|1), while rejecting >20000.
+        let rtmpUrl = Array(("rtmp://" + address + ":1935/live/pocket").utf8)
+        func rtmpFrame(_ rate: Int, _ fovByte: UInt8, _ adaptiveByte: UInt8) -> Frame {
+            let payload: [UInt8] = [0, UInt8(11 + rtmpUrl.count), 0, 0x0a, UInt8(rate & 0xff), UInt8(rate >> 8),
+                                    fovByte, adaptiveByte, 3, 0, 0, 0, UInt8(rtmpUrl.count), 0] + rtmpUrl
+            var d: [UInt8] = [0x55, UInt8(13 + payload.count), 4]
+            d.append(UInt8(checksum(d[...], initial: 0x77, polynomial: 0x8c)))
+            d += [2, 8, 0x55, 0, 0x40, 8, 0x78] + payload
+            let c = checksum(d[...], initial: 0x3692, polynomial: 0x8408)
+            d += [UInt8(truncatingIfNeeded: c), UInt8(c >> 8)]
+            return Frame(d)!
+        }
+        precondition(allowed(rtmpFrame(10000, 3, 1), receiverAddress: address))
+        precondition(allowed(rtmpFrame(20000, 2, 0), receiverAddress: address))
+        precondition(!allowed(rtmpFrame(20001, 2, 0), receiverAddress: address))
+        precondition(!allowed(rtmpFrame(6000, 4, 0), receiverAddress: address))
         precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x28,[0x01,0x01,0x80,0,0,0,0x40])), address))
         precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x8e,[1,1,0x39,0,1,1])), address))
         precondition(!FishPocketBridge.validDatagram(staWrap(ctrlFrame(1,2,0x4a,[0,1,9,0,0,0])), address))
@@ -195,6 +267,7 @@ import ImageIO
     static func main() throws {
         guard CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) else { exit(2) }
         testGattTransfers()
+        testMediaPrivacy()
         let raw = Data([0x55,0x15,4,0xa9,2,4,0x55,0x70,0x40,4,0x14,0x32,0,0,0,0,0,4,10,1,0x46])
         var channels = PocketNotificationChannels(), arm = PocketArmGate()
         precondition(channels.receive("FFF4", raw.prefix(3)).isEmpty)
@@ -209,11 +282,16 @@ import ImageIO
         precondition(!matchesPublisher("192.168.9.3",selected:"192.168.9.2"))
         precondition(!matchesPublisher("192.168.9.2",selected:nil))
         precondition(matchesPublisher("192.168.9.2",selected:"192.168.9.2"))
+        precondition(samePrivateSubnet("172.20.10.1", "172.20.10.4"))
+        precondition(!samePrivateSubnet("172.20.10.1", "172.20.10.1"))
+        precondition(!samePrivateSubnet("172.20.10.1", "10.0.0.5"))
+        precondition(!samePrivateSubnet("172.20.10.1", "8.8.8.8"))
         let peer = "192.168.9.2"
         precondition(permitsStaPeer(peer,configured:nil,confirmed:peer,piped:true,publishing:true))
+        precondition(permitsStaPeer(peer,configured:nil,confirmed:peer,piped:false,publishing:true))
+        precondition(!permitsStaPeer(peer,configured:nil,confirmed:nil,piped:false,publishing:true))
         precondition(!permitsStaPeer(peer,configured:nil,confirmed:"192.168.9.3",piped:true,publishing:true))
         precondition(!permitsStaPeer(peer,configured:nil,confirmed:peer,piped:true,publishing:false))
-        precondition(!permitsStaPeer(peer,configured:nil,confirmed:peer,piped:false,publishing:true))
         precondition(!permitsStaPeer(peer,configured:"192.168.9.3",confirmed:peer,piped:true,publishing:true))
         let queue = PocketMediaQueue(capacity:2)
         for i in 0..<4 {
@@ -252,6 +330,15 @@ import ImageIO
         precondition(pocketCrop(["jpeg":sampleB64,"x":0.8,"y":0.2,"width":0.5,"height":0.5]) == nil)
         precondition(pocketCrop(["jpeg":sampleB64,"x":0.1,"y":0.1,"width":0.01,"height":0.5]) == nil)
         try testRound6Rtmp()
+        // Verify VideoDecoder accepts 1920x1080 RTMP AVCDecoderConfigurationRecord and rejects >1920x1080.
+        let dec1080 = VideoDecoder { _, _ in }
+        try dec1080.configure([0x01, 0x42, 0xc0, 0x28, 0xff, 0xe1, 0x00, 0x0a, 0x67, 0x42, 0xc0, 0x28, 0xf4, 0x03, 0xc0, 0x11, 0x3f, 0x2a, 0x01, 0x00, 0x03, 0x68, 0xce, 0xd0])
+        precondition(dec1080.session != nil)
+        let dec1440 = VideoDecoder { _, _ in }
+        do {
+            try dec1440.configure([0x01, 0x42, 0xc0, 0x28, 0xff, 0xe1, 0x00, 0x0a, 0x67, 0x42, 0xc0, 0x28, 0xf4, 0x01, 0x40, 0x05, 0xac, 0x80, 0x01, 0x00, 0x03, 0x68, 0xce, 0xd0])
+            preconditionFailure("1440p RTMP should be rejected")
+        } catch MediaError.invalid {}
         // Fixed RTMP publish and FLV media tags from the independent Gate 0 reference encoder.
         let bytes = Data(base64Encoded:"AwAAAAAAIxQAAAAAAgAHY29ubmVjdAA/8AAAAAAAAAMAA2FwcAIABGxpdmUAAAkDAAAAAAAZFAAAAAACAAxjcmVhdGVTdHJlYW0AQAAAAAAAAAAFAwAAAAAAJBQBAAAAAgAHcHVibGlzaAAAAAAAAAAAAAUCAAZwb2NrZXQCAARsaXZlBgAAAAAABgkBAAAAFwEAAAABBAAAAAAAAwgBAAAArwEC")!
         var response = Data(), kinds = [Int]()
@@ -304,6 +391,36 @@ import ImageIO
             "expires":Int64(Date().timeIntervalSince1970*1000)+5000])
         precondition(pong["kind"] as? String == "pong" && pong["probe"] as? String == probe)
         precondition((pong["atMs"] as! Double) >= (ready["atMs"] as! Double))
+        // Verify heartbeat ping without probe (used by remote-bridge.ts acceptRemoteBridge) also receives a valid pong.
+        let heartbeatPong=try rpc(fd,["v":1,"kind":"ping","epoch":ready["epoch"]!,
+            "expires":Int64(Date().timeIntervalSince1970*1000)+5000])
+        precondition(heartbeatPong["kind"] as? String == "pong" && heartbeatPong["probe"] == nil)
+        // Verify EmbeddedBinding openpocket_open_discovery and openpocket_open_device C entry points.
+        if let discPtr = openpocketOpenDiscovery() {
+            defer { free(discPtr); openpocketReleaseBinding() }
+            let discData = Data(String(cString: discPtr).utf8)
+            let discObj = try JSONSerialization.jsonObject(with: discData) as! [String: Any]
+            let discFD = Int32(discObj["fd"] as! Int)
+            defer { Darwin.close(discFD) }
+            precondition(discFD >= 0 && (discObj["token"] as? String)?.count ?? 0 >= 32)
+        } else {
+            preconditionFailure("openpocketOpenDiscovery failed")
+        }
+        let specStr = "{\"deviceId\":\"\(cameraID.uuidString)\",\"localAddress\":\"172.20.10.1\"}"
+        for field in ["\"publisher\":true", "\"maximumDelayMs\":true"] {
+            let invalid = specStr.dropLast() + "," + field + "}"
+            precondition(String(invalid).withCString { openpocketOpenDevice($0) } == nil)
+        }
+        if let devPtr = specStr.withCString({ openpocketOpenDevice($0) }) {
+            defer { free(devPtr); openpocketReleaseBinding() }
+            let devData = Data(String(cString: devPtr).utf8)
+            let devObj = try JSONSerialization.jsonObject(with: devData) as! [String: Any]
+            let devFD = Int32(devObj["fd"] as! Int)
+            defer { Darwin.close(devFD) }
+            precondition(devFD >= 0 && devObj["localAddress"] as? String == "172.20.10.1")
+        } else {
+            preconditionFailure("openpocketOpenDevice failed")
+        }
         // Both operations fail before instantiating CBCentralManager.
         for (index,op) in ["ble.arm","ble.write"].enumerated() {
             let args:[String:Any] = op == "ble.arm" ? [:] : ["bytes":"malformed-input"]

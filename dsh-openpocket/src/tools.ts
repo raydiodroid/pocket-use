@@ -1,20 +1,23 @@
 import {
-  boundedAngle, buildCommand, commandRegistry, defaultSteerCurve, gimbalRotationPresets, motionLimits,
-  parseAeLockReply, parseIsoMaxReply, parseIsoReply, parseProductShowcaseReply, parseShutterReply,
-  parseTrackingPollReply, readAttitude, readBatteryTelemetry, readCameraStatus, readStorageTelemetry,
-  readTrackingTelemetry, steerMotionPlan, validateRotationSpeed,
+  activeLimitAxes, boundedAngle, buildCommand, commandRegistry, defaultSteerCurve, gimbalControlLimits,
+  gimbalRotationPresets, motionLimits, parseAeLockReply, parseIsoMaxReply, parseIsoReply,
+  parseProductShowcaseReply, parseShutterReply, parseTrackingPollReply, readAttitude, readBatteryTelemetry,
+  readCameraStatus, readStorageTelemetry, readTrackingTelemetry, steerMotionPlan, validateRotationSpeed,
+  validateVelocityCommand,
 } from './commands.js'
 import type {
-  BatteryTelemetry, CameraControlCommand, CameraStatusTelemetry, GimbalMode, GimbalSteerCurve, StorageTelemetry,
+  BatteryTelemetry, CameraControlCommand, CameraStatusTelemetry, GimbalLimitAxis, GimbalMode,
+  GimbalSteerCurve, RecenterMode, StorageTelemetry,
 } from './commands.js'
 import type { DiagnosticRecord } from './diagnostic-log.js'
 import { DumlStream } from './duml.js'
-import { angleDifference, GimbalFault, motionPoseFault, MotionWitness, posesNear } from './gimbal.js'
+import { angleDifference, GimbalFault, levelPitchDeg, makeLimitFault, motionPoseFault, MotionWitness, posesNear, yawDeltaWithinTravel } from './gimbal.js'
 import type { Motion, Pose } from './gimbal.js'
 import type {
-  CameraControlInput, CameraParamsSnapshot, ControlCommandResult, FrameCompareInput, FrameCompareResult,
-  GimbalPathInput, GimbalPathResult, GimbalSettingsInput, Observation, PocketSession, PresetSlot,
-  PrivacyPauseResult, Status, StopGimbalInput, StopGimbalResult, TrackingState, TrackSubjectInput,
+  AbsoluteGimbalTarget, CameraControlInput, CameraParamsSnapshot, ControlCommandResult, FrameCompareInput,
+  FrameCompareResult, GimbalPathInput, GimbalPathResult, GimbalSettingsInput, MoveGimbalOptions, Observation,
+  ObservationAttitude, PocketSession, PresetPose, PresetSlot, PrivacyPauseResult, Status, StopGimbalInput,
+  StopGimbalResult, TrackingState, TrackSubjectInput, VelocityGimbalInput,
 } from './index.js'
 import { compareLumaGrids } from './observation.js'
 import type { CropRegion, Stamp, Unsubscribe } from './bridge.js'
@@ -27,6 +30,7 @@ export interface DeviceTelemetrySnapshot {
   currentMa: number | null
   gimbalMode: GimbalMode | null
   yawRelativeDeg: number | null
+  limitAxes?: readonly GimbalLimitAxis[]
   recording: boolean | null
   playback: boolean | null
   captureMode: string | null
@@ -35,6 +39,7 @@ export interface DeviceTelemetrySnapshot {
   sdFreeMb: number | null
   sdTotalMb: number | null
   presets: readonly PresetSlot[]
+  presetPoses?: Partial<Record<PresetSlot, PresetPose>>
   tracking: TrackingState | null
   rotationSpeedDegPerSec: number
   steerCurve: GimbalSteerCurve
@@ -77,6 +82,7 @@ export type ToolPort = SessionPort & ({
 })
 
 export interface ArmMotion { execute: boolean; riskConfirmed: boolean }
+type BrakeResult = 'acked' | 'sent' | 'rejected' | 'unconfirmed'
 
 function cancellable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -100,26 +106,28 @@ export interface SteerSummary {
 
 function displayAttitude(attitude: Pose) {
   const { yawDeg, rollDeg, blocked, limit } = attitude
-  // Pocket 3 50-byte 04/05 encodes level-centered tilt as -i16@20 (+up / -down), whereas i16@0 sits near ±180°.
-  const rawPitch = attitude.i16At20Deg !== undefined ? Math.round(-attitude.i16At20Deg * 10) / 10 : attitude.pitchDeg
-  const pitchDeg = rawPitch === 0 ? 0 : rawPitch
-  return { yawDeg, pitchDeg, rollDeg, blocked, limit }
+  const pitchDeg = levelPitchDeg(attitude)
+  const yawRelativeDeg = Math.round(attitude.yawRelativeDeg * 10) / 10
+  return { yawDeg, yawRelativeDeg, pitchDeg, rollDeg, blocked, limit }
 }
 
-/** Host calls stop synchronously on disconnect, foreground loss, serious thermal event or emergency stop.
- * A terminal safety fault requires a fresh controller and operator authorization. */
+/** The host cancels operations synchronously via brakeBeforeClose and keeps the control
+ * transport alive for a bounded brake acknowledgement before disposing the session. */
 export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): PocketSession & {
+  runGimbalPath(input: GimbalPathInput, signal: AbortSignal, reserveTurn?: () => void): Promise<GimbalPathResult>
   manualMotion(command: Motion, signal: AbortSignal): Promise<Stamp>
   manualSteer(yawDeg: number, pitchDeg: number, onEnd?: (summary: SteerSummary) => void): void
   stopSteer(): SteerSummary | null
   getRotationSpeed(): number
   getSteerCurve(): GimbalSteerCurve
   notifyPrivacyChanged(): void
+  brakeBeforeClose(): Promise<BrakeResult> | undefined
   stop(): void; dispose(): void
 } {
   const epoch = port.epoch
   const streams = { FFF4: new DumlStream(), FFF5: new DumlStream() }
   const lifetime = new AbortController()
+  const closing = new AbortController()
   const armed = arm?.execute === true && arm.riskConfirmed === true
   let pose: Pose | undefined
   let poseLogged = false
@@ -132,8 +140,11 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   let tracking: TrackingState | null = null
   let trackingLogged = false
   let trackingReqId = 0
-  const presets = new Map<PresetSlot, { yawRelativeDeg: number; pitchDeg: number }>()
-  let cameraParams: CameraParamsSnapshot = {}
+  const presets = new Map<PresetSlot, PresetPose>()
+  const cameraParams: CameraParamsSnapshot = {}
+  const readableCameraKeys = ['shutterSpeed', 'iso', 'aeLock', 'isoMax', 'productShowcase', 'audioParamHex'] as const
+  const hardwareSyncedCameraKeys = new Set<typeof readableCameraKeys[number]>()
+  let cameraControlActive = false
   let rotationSpeedDegPerSec: number = motionLimits.defaultRotationSpeedDegPerSec
   let steerCurve: GimbalSteerCurve = defaultSteerCurve
   let compareBaseline: { grid: Uint8Array; atMs: number } | null = null
@@ -148,11 +159,54 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   let motionGen = 0
   let lastSettledMs: number | null = null
   let active: AbortController | undefined
+  let blockedLatch: GimbalFault | undefined
+  let braking: Promise<BrakeResult> | undefined
+  const brakes = new WeakMap<AbortController, Promise<BrakeResult>>()
   let activeStartedAtLimit = false
+  let activeLimitCtx: { origin: Pose; requested?: { yawDeg: number; pitchDeg: number; rollDeg: number } } | undefined
   const pendingControls = new Map<string, (reply: { status: number | undefined; payload: Uint8Array }) => void>()
   let lastEmittedDeviceKey = ''
 
+  function presetPosesSnapshot(): Partial<Record<PresetSlot, PresetPose>> | undefined {
+    if (!presets.size) return undefined
+    const out: Partial<Record<PresetSlot, PresetPose>> = {}
+    for (const slot of ['A', 'B', 'C'] as const) {
+      const saved = presets.get(slot)
+      if (saved) {
+        out[slot] = {
+          yawRelativeDeg: Math.round(saved.yawRelativeDeg * 10) / 10,
+          pitchDeg: Math.round(saved.pitchDeg * 10) / 10,
+          rollDeg: Math.round(saved.rollDeg * 10) / 10,
+        }
+      }
+    }
+    return out
+  }
+  function cameraParamsSnapshot(): CameraParamsSnapshot | undefined {
+    const hasFields = Object.keys(cameraParams).length > 0
+    if (!hasFields && hardwareSyncedCameraKeys.size === 0) return undefined
+    return {
+      ...cameraParams,
+      ...(hardwareSyncedCameraKeys.size ? { hardwareSyncedKeys: [...hardwareSyncedCameraKeys] } : {}),
+    }
+  }
+  function currentObservationAttitude(): ObservationAttitude | undefined {
+    if (!pose) return undefined
+    return {
+      yawRelativeDeg: Math.round(pose.yawRelativeDeg * 10) / 10,
+      pitchDeg: levelPitchDeg(pose),
+      rollDeg: pose.rollDeg,
+      limitAxes: activeLimitAxes(pose),
+    }
+  }
+  function withAttitude(frame: Observation): Observation {
+    const att = currentObservationAttitude()
+    return att ? { ...frame, attitude: att } : frame
+  }
+
   function deviceSnapshot(): DeviceTelemetrySnapshot {
+    const camParams = cameraParamsSnapshot()
+    const savedPoses = presetPosesSnapshot()
     return {
       batteryPercent: battery?.batteryPercent ?? null,
       temperatureC: battery?.temperatureC ?? null,
@@ -161,14 +215,16 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       currentMa: battery?.currentMa ?? null,
       gimbalMode: pose?.gimbalMode ?? null,
       yawRelativeDeg: pose ? Math.round(pose.yawRelativeDeg * 10) / 10 : null,
+      limitAxes: pose ? activeLimitAxes(pose) : [],
       recording: cameraStatus?.recording ?? null,
       playback: cameraStatus?.playback ?? null,
       captureMode: cameraStatus?.captureMode ?? null,
-      ...(Object.keys(cameraParams).length ? { cameraParams: { ...cameraParams } } : {}),
+      ...(camParams ? { cameraParams: camParams } : {}),
       sdPresent: storage?.sdPresent ?? null,
       sdFreeMb: storage?.sdFreeMb ?? null,
       sdTotalMb: storage?.sdTotalMb ?? null,
       presets: (['A', 'B', 'C'] as const).filter(s => presets.has(s)),
+      ...(savedPoses ? { presetPoses: savedPoses } : {}),
       tracking: tracking ? { ...tracking } : null,
       rotationSpeedDegPerSec,
       steerCurve,
@@ -216,13 +272,35 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     if (stamp.epoch !== epoch || !Number.isFinite(stamp.atMs)) throw new Error('Stale device epoch')
     return stamp.atMs
   }
-  const connected = (motion = true) => {
+  const connected = (motion = true, allowClosing = false) => {
     lifetime.signal.throwIfAborted()
+    if (!allowClosing) closing.signal.throwIfAborted()
     const current = port.status()
     if (current.rtmp !== 'streaming') throw new GimbalFault('link')
     if (motion && (current.control !== (port.route ?? 'ble') || (port.route !== 'sta' && current.ble !== 'connected'))) {
       throw new GimbalFault('link')
     }
+  }
+  function checkMotion() {
+    connected()
+    if (blockedLatch) throw blockedLatch
+    if (braking) throw new GimbalFault('busy')
+  }
+  function interruptMotion() {
+    // A failed optional platform hook must not suppress the independent protocol brake.
+    try { port.interruptMotion() }
+    catch { port.trace?.({ level: 'warn', category: 'gimbal', event: 'gimbal.interrupt_failed' }) }
+  }
+  // An obstruction latches motion until reconnect. Keep the host privacy switch, media
+  // controls, stop commands, telemetry and outstanding brake acknowledgement alive.
+  function blockMotion(fault: GimbalFault) {
+    if (blockedLatch) return
+    blockedLatch = fault
+    const controller = active ?? steer?.controller
+    active?.abort(fault)
+    if (steer) endSteer(fault)
+    else if (active) interruptMotion()
+    if (controller) void brake(controller)
   }
   function endSteer(fault?: GimbalFault, silent = false): SteerSummary | null {
     const s = steer
@@ -231,7 +309,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     if (s.timer !== undefined) clearTimeout(s.timer)
     clearTimeout(s.watchdog)
     s.controller.abort(fault)
-    if (fault && !lifetime.signal.aborted) port.interruptMotion()
+    if (fault && !lifetime.signal.aborted) interruptMotion()
     const endPose = pose ?? s.origin
     const ms = Math.round(performance.now() - s.startedWall)
     const dYawRel = Math.round(angleDifference(endPose.yawRelativeDeg, s.origin.yawRelativeDeg) * 10) / 10
@@ -265,7 +343,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     lifetime.abort(reason)
     active?.abort(reason)
     if (steer) endSteer(reason instanceof GimbalFault ? reason : undefined, true)
-    if (wasMoving && armed) port.interruptMotion()
+    if (wasMoving && armed && (!active || !brakes.has(active))) interruptMotion()
   }
   const onFrame = (bytes: Uint8Array, channel: 'FFF4' | 'FFF5' = 'FFF4', received?: Stamp) => {
     if (lifetime.signal.aborted) return
@@ -273,6 +351,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       const now=clock()
       if(received && (received.epoch!==epoch || !Number.isFinite(received.atMs) || received.atMs>now || now-received.atMs>motionLimits.telemetryAgeMs))return
       for (const frame of streams[channel].push(bytes)) {
+        if (closing.signal.aborted && !(frame.sender === 4 && frame.cmdSet === 4 && frame.cmdId === 0x0c && (frame.flags & 0x80))) continue
         const attitude = readAttitude(frame)
         if (attitude) {
           // Ignore duplicated or reordered pushes; support 16-bit sequence rollover.
@@ -301,12 +380,22 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
           port.attitudeChanged?.(displayAttitude(pose))
           emitDeviceTelemetry()
           if (active || steer) {
-            if (pose.blocked) { stop(new GimbalFault('blocked')); return }
+            // A single BLE notification may also carry a control ACK after this pose.
+            if (pose.blocked) { blockMotion(new GimbalFault('blocked')); continue }
+            if (active && activeStartedAtLimit && !pose.limit) {
+              activeStartedAtLimit = false
+            }
             if (pose.limit) {
-              if (active && !activeStartedAtLimit) { active.abort(new GimbalFault('limit')); return }
-              if (steer && motionPoseFault(pose, { kind: 'angle', yawDeg: steer.yawDeg, pitchDeg: steer.pitchDeg })) {
-                endSteer(new GimbalFault('limit'))
-                return
+              if (active && !activeStartedAtLimit) {
+                active.abort(makeLimitFault(pose, activeLimitCtx?.requested, activeLimitCtx?.origin))
+                continue
+              }
+              if (steer) {
+                const steerFault = motionPoseFault(pose, { kind: 'angle', yawDeg: steer.yawDeg, pitchDeg: steer.pitchDeg })
+                if (steerFault) {
+                  endSteer(steerFault)
+                  continue
+                }
               }
             }
           }
@@ -405,19 +494,24 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   function status(): Status {
     const base = port.status()
     const now = port.now()
+    const camParams = cameraParamsSnapshot()
+    const savedPoses = presetPosesSnapshot()
     const extras = {
       batteryPercent: battery?.batteryPercent ?? base.batteryPercent,
       temperatureC: battery?.temperatureC ?? base.temperatureC,
       overheat: battery?.overheat ?? base.overheat,
       ...(cameraStatus ? { camera: { recording: cameraStatus.recording, playback: cameraStatus.playback, captureMode: cameraStatus.captureMode } } : {}),
-      ...(Object.keys(cameraParams).length ? { cameraParams: { ...cameraParams } } : {}),
+      ...(camParams ? { cameraParams: camParams } : {}),
       ...(storage ? { sdPresent: storage.sdPresent, ...(storage.sdFreeMb !== null ? { sdFreeMb: storage.sdFreeMb, sdTotalMb: storage.sdTotalMb } : {}) } : {}),
       ...(presets.size ? { presets: (['A', 'B', 'C'] as const).filter(s => presets.has(s)) } : {}),
+      ...(savedPoses ? { presetPoses: savedPoses } : {}),
       ...(tracking ? { tracking: { ...tracking } } : {}),
       rotationSpeedDegPerSec,
       steerCurve,
       privacyPaused: port.isPrivacyPaused?.() === true,
       rotationSpeedBounds,
+      gimbalLimits: gimbalControlLimits,
+      limitAxes: pose ? activeLimitAxes(pose) : [],
     }
     if (lifetime.signal.aborted || now.epoch !== epoch || base.control !== (port.route ?? 'ble') ||
         (port.route !== 'sta' && base.ble !== 'connected') || !pose ||
@@ -461,16 +555,19 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   // - FPV (04/4C 01 08): 04/14 yaw sign is direct (-wireYaw => -dYawRel / pan right).
   // - Lock (04/4C 00 08): firmware preserves the yaw sign of whichever non-lock mode (follow vs fpv)
   //   preceded Lock! Tracking lastNonLockGimbalMode from 04/05 keeps all 4 modes 100% consistent.
-  // Pitch never inverts in any mode.
+  // - Pitch wire sign is inverted relative to levelPitchDeg (-i16@20, +up/-down) in all 4 modes:
+  //   live-verified 04/14 wire +pitch tilts DOWN (-dLevelPitch, +dI16At20) and -pitch tilts UP (+dLevelPitch).
   const shouldInvertWireYaw = (p: Pose) =>
     p.gimbalMode === 'follow' || (p.gimbalMode === 'lock' && lastNonLockGimbalMode === 'follow')
   const wireAngleYaw = (yawDeg: number, p: Pose) =>
     yawDeg === 0 ? 0 : (shouldInvertWireYaw(p) ? -yawDeg : yawDeg)
+  const wireAnglePitch = (pitchDeg: number) =>
+    pitchDeg === 0 ? 0 : -pitchDeg
 
   async function runMotion<T>(command: Motion, signal: AbortSignal,
     complete: (settled: Stamp, signal: AbortSignal) => Promise<T>, manual = false) {
     signal.throwIfAborted()
-    connected()
+    checkMotion()
     if (!armed) throw new Error('Motion requires explicit execute and risk confirmation')
     if (active || steer) throw new GimbalFault('busy')
     const now = clock()
@@ -484,7 +581,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     const origin = pose
     const seq = moveSeq = (moveSeq + 1) & 0xffff
     const wireCommand: Motion = command.kind === 'angle'
-      ? { ...command, yawDeg: wireAngleYaw(command.yawDeg, origin) }
+      ? { ...command, yawDeg: wireAngleYaw(command.yawDeg, origin), pitchDeg: wireAnglePitch(command.pitchDeg) }
       : command
     const frame = buildCommand(wireCommand, seq)
     const cmdHex = command.kind === 'recenter' ? '04/4C' : '04/14'
@@ -496,14 +593,22 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     const combined = AbortSignal.any([signal, controller.signal, lifetime.signal])
     active = controller
     activeStartedAtLimit = origin.limit
+    activeLimitCtx = {
+      origin,
+      ...(command.kind === 'angle'
+        ? { requested: { yawDeg: command.yawDeg, pitchDeg: command.pitchDeg, rollDeg: command.rollDeg ?? 0 } }
+        : {}),
+    }
     lastWriteMs = now
     motionGen++
     let resolveSettled!: (stamp: Stamp) => void
     const settledPromise = new Promise<Stamp>(resolve => { resolveSettled = resolve })
     const witness = new MotionWitness(origin, command, now)
-    const plannedAngle = command.kind === 'angle' ? boundedAngle(command.yawDeg, command.pitchDeg, command.maxRateDps) : null
+    const plannedAngle = command.kind === 'angle'
+      ? boundedAngle(command.yawDeg, command.pitchDeg, command.maxRateDps, command.rollDeg ?? 0)
+      : null
     const motionTimeoutMs = plannedAngle
-      ? Math.min(8000, Math.max(motionLimits.timeoutMs, plannedAngle.durationTicks * 100 + 2500))
+      ? Math.min(20000, Math.max(motionLimits.timeoutMs, plannedAngle.durationTicks * 100 + 3000))
       : motionLimits.timeoutMs
     let written = false, accepted = false
     let deadline: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
@@ -557,9 +662,13 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
         source, route, cmd: cmdHex, seq: seqHex, bytes: frame.length, gimbalMode: origin.gimbalMode,
         ...(command.kind === 'recenter'
           ? { mode: command.mode }
-          : { yaw: command.yawDeg, wireYaw: wireCommand.kind === 'angle' ? wireCommand.yawDeg : command.yawDeg,
-              pitch: command.pitchDeg, rateDps: plannedAngle!.rateDps, durationTicks: plannedAngle!.durationTicks }),
-        originYawRel: origin.yawRelativeDeg, originPitch: origin.pitchDeg,
+          : command.kind === 'angle'
+            ? { yaw: command.yawDeg, wireYaw: wireCommand.kind === 'angle' ? wireCommand.yawDeg : command.yawDeg,
+                pitch: command.pitchDeg, wirePitch: wireCommand.kind === 'angle' ? wireCommand.pitchDeg : command.pitchDeg,
+                ...(command.rollDeg ? { roll: command.rollDeg } : {}),
+                rateDps: plannedAngle!.rateDps, durationTicks: plannedAngle!.durationTicks }
+            : {}),
+        originYawRel: origin.yawRelativeDeg, originPitch: levelPitchDeg(origin),
         ...(origin.i16At20Deg !== undefined ? { originI16At20: origin.i16At20Deg } : {}),
       },
     })
@@ -599,8 +708,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       return result
     } catch (err) {
       const latestPose = pose ?? origin
-      // Physical obstruction (blocked) or dropped link terminates the session; hitting a soft/mechanical
-      // travel limit only halts the current motion so look/zoom/status and opposite-direction recovery remain usable.
+      // Obstruction latches motion until reconnect. A travel limit only halts the current action.
       const terminalFault = err instanceof GimbalFault && (err.code === 'blocked' || err.code === 'link')
       port.trace?.({
         level: 'warn', category: 'gimbal', event: 'gimbal.fail',
@@ -614,7 +722,9 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
           ...(latestPose.i16At20Deg !== undefined ? { endI16At20: latestPose.i16At20Deg } : {}),
         },
       })
-      if (terminalFault) {
+      if (err instanceof GimbalFault && err.code === 'blocked') {
+        blockMotion(err)
+      } else if (terminalFault) {
         stop(err)
       } else if (!lifetime.signal.aborted) {
         if (err instanceof GimbalFault && err.code === 'limit') {
@@ -623,7 +733,10 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
         // Recoverable action failure (e.g. limit boundary / ACK timeout / reject / frame wait) fails closed for this
         // call and interrupts any queued write without permanently bricking the rest of the live camera session.
         controller.abort()
-        port.interruptMotion()
+        if (!brakes.has(controller)) {
+          interruptMotion()
+          if (signal.aborted && !positionAtSettle) void brake(controller)
+        }
       }
       throw err
     } finally {
@@ -632,6 +745,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       clearInterval(guard)
       active = undefined
       activeStartedAtLimit = false
+      activeLimitCtx = undefined
       onPose = undefined
       onAck = undefined
       if (!lifetime.signal.aborted) port.motionMask(false)
@@ -639,11 +753,11 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   }
 
   async function observedFrame(settled: Stamp, signal: AbortSignal) {
-    return {settled, frame:await image('stable',settled.atMs,signal)}
+    return { settled, frame: withAttitude(await image('stable', settled.atMs, signal)) }
   }
 
   function manualSteer(yawAxis: number, pitchAxis: number, onEnd?: (summary: SteerSummary) => void) {
-    connected()
+    checkMotion()
     if (!armed) throw new Error('Motion requires explicit execute and risk confirmation')
     if (active) throw new GimbalFault('busy')
     const now = clock()
@@ -719,7 +833,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       if (!pose || stepNow < pose.atMs || stepNow - pose.atMs > motionLimits.telemetryAgeMs) {
         endSteer(new GimbalFault('stale')); return
       }
-      if (pose.blocked) { stop(new GimbalFault('blocked')); return }
+      if (pose.blocked) { blockMotion(new GimbalFault('blocked')); return }
       const wallNow = performance.now()
       const stepPlan = steerMotionPlan(current.yawAxis, current.pitchAxis, rotationSpeedDegPerSec, {
         curve: current.curve,
@@ -732,7 +846,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       if (pf) { endSteer(pf); return }
       const seq = moveSeq = (moveSeq + 1) & 0xffff
       const frame = buildCommand({
-        kind: 'angle', yawDeg: wireAngleYaw(stepPlan.yawDeg, pose), pitchDeg: stepPlan.pitchDeg,
+        kind: 'angle', yawDeg: wireAngleYaw(stepPlan.yawDeg, pose), pitchDeg: wireAnglePitch(stepPlan.pitchDeg),
         maxRateDps: stepPlan.rateDps,
       }, seq)
       if (current.pendingSeqs.size >= 8) {
@@ -769,6 +883,8 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   async function sendControl(command: CameraControlCommand, signal: AbortSignal, label: string): Promise<Uint8Array> {
     signal.throwIfAborted()
     connected()
+    if (blockedLatch && (command.kind === 'trackBox' || command.kind === 'gimbalMode' ||
+        command.kind === 'gimbalTiltLock' || command.kind === 'gimbalSpeed')) throw blockedLatch
     if (!armed) throw new Error('Control requires explicit execute and risk confirmation')
     const entry = commandRegistry[command.kind]
     const seq = moveSeq = (moveSeq + 1) & 0xffff
@@ -779,7 +895,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     const route = port.route ?? 'ble'
     const ctrlKey = `${entry.receiver}:${entry.cmdSet}:${entry.cmdId}:${seq}`
     const started = performance.now()
-    const bounded = AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(2500)])
+    const bounded = AbortSignal.any([signal, closing.signal, lifetime.signal, AbortSignal.timeout(2500)])
     let resolveAck!: (reply: { status: number | undefined; payload: Uint8Array }) => void
     const ackPromise = new Promise<{ status: number | undefined; payload: Uint8Array }>(r => { resolveAck = r })
     pendingControls.set(ctrlKey, resolveAck)
@@ -815,106 +931,316 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     }
   }
 
+  async function sendControlFrame(
+    receiver: number,
+    cmdSet: number,
+    cmdId: number,
+    seq: number,
+    frame: Uint8Array,
+    combined: AbortSignal,
+    allowBusy = false,
+    ackTimeoutMs = 2000,
+    onSent?: () => void,
+  ): Promise<void> {
+    const ctrlKey = `${receiver}:${cmdSet}:${cmdId}:${seq}`
+    const request = new AbortController()
+    const owner = AbortSignal.any([combined, request.signal])
+    let resolveAck!: (reply: { status: number | undefined; payload: Uint8Array }) => void
+    const ackPromise = new Promise<{ status: number | undefined; payload: Uint8Array }>(r => { resolveAck = r })
+    pendingControls.set(ctrlKey, resolveAck)
+    try {
+      const write = port.route === 'sta' ? port.writeSta(frame, owner) : port.writeBle(frame, owner)
+      await cancellable(write, owner)
+      onSent?.()
+      const reply = await cancellable(ackPromise, AbortSignal.any([owner, AbortSignal.timeout(ackTimeoutMs)]))
+      if (reply.payload.length !== 1) throw new GimbalFault('malformed')
+      if (reply.status !== 0 && !(allowBusy && reply.status === 0xd7)) {
+        throw new GimbalFault(reply.status === undefined ? 'malformed' : 'rejected', reply.status)
+      }
+    } finally {
+      pendingControls.delete(ctrlKey)
+      // In particular, retire an unacknowledged velocity command before queuing its brake.
+      request.abort()
+    }
+  }
+
+  function brake(controller: AbortController): Promise<BrakeResult> {
+    const existing = brakes.get(controller)
+    if (existing) return existing
+    // Cancellation, a fault and the velocity loop's finally may all arrive together.
+    // One independent, bounded zero-velocity write per operation. An ACK confirms
+    // receipt of that instruction, not measured mechanical standstill.
+    const pending = sendBrake().finally(() => { if (braking === pending) braking = undefined })
+    brakes.set(controller, pending)
+    braking = pending
+    return pending
+  }
+
+  async function sendBrake(): Promise<BrakeResult> {
+    const deadline = new AbortController()
+    const timer = setTimeout(() => deadline.abort(), 600)
+    let sent = false
+    try {
+      connected(true, true)
+      const signal = AbortSignal.any([lifetime.signal, deadline.signal])
+      const seq = moveSeq = (moveSeq + 1) & 0xffff
+      const frame = buildCommand({ kind: 'gimbalVelocity', yawDps: 0, pitchDps: 0, rollDps: 0, enable: false }, seq)
+      await sendControlFrame(4, 4, 0x0c, seq, frame, signal, false, 600, () => { sent = true })
+      return 'acked'
+    } catch (err) {
+      if (err instanceof GimbalFault && err.code === 'rejected') return 'rejected'
+      return sent ? 'sent' : 'unconfirmed'
+    } finally {
+      clearTimeout(timer)
+      deadline.abort()
+    }
+  }
+
+  async function sendAngleStep(
+    stepYaw: number,
+    stepPitch: number,
+    stepRoll: number,
+    rateDps: number,
+    currentPose: Pose,
+    combined: AbortSignal,
+    pacing: 'settle' | 'blend' | 'exact' = 'settle',
+  ): Promise<void> {
+    const stepCmd = {
+      kind: 'angle' as const,
+      yawDeg: stepYaw,
+      pitchDeg: stepPitch,
+      ...(stepRoll !== 0 ? { rollDeg: stepRoll } : {}),
+      maxRateDps: rateDps,
+    }
+    const target = boundedAngle(stepYaw, stepPitch, rateDps, stepRoll)
+    const seq = moveSeq = (moveSeq + 1) & 0xffff
+    const frame = buildCommand({
+      ...stepCmd,
+      yawDeg: wireAngleYaw(target.yawDeg, currentPose),
+      pitchDeg: wireAnglePitch(target.pitchDeg),
+      ...(target.rollDeg !== 0 ? { rollDeg: target.rollDeg } : {}),
+      maxRateDps: target.rateDps,
+    }, seq)
+    await sendControlFrame(4, 4, 0x14, seq, frame, combined, true)
+    const stepMs = target.durationTicks * 100
+    // Blend intermediate chunks smoothly (slight overlap like manualSteer), use exact stepMs for
+    // zero-dwell pass-through waypoints, and keep +110 ms settle margin only for final/dwelled stops.
+    const waitMs = pacing === 'blend'
+      ? Math.max(80, stepMs - 30)
+      : pacing === 'exact'
+        ? stepMs
+        : stepMs + 110
+    await cancellable(new Promise<void>(r => setTimeout(r, waitMs)), combined)
+  }
+
+  async function waitForPoseSettle(combined: AbortSignal, minWaitMs = 0): Promise<Stamp> {
+    const started = clock()
+    const settleStart = started + minWaitMs
+    let stableSince: Pose | null = null
+    let samples = 0
+    return new Promise<Stamp>((resolve, reject) => {
+      if (combined.aborted) { reject(combined.reason); return }
+      let settled = false
+      const prevOnPose = onPose
+      const cleanup = () => {
+        clearInterval(guard)
+        clearTimeout(timeout)
+        combined.removeEventListener('abort', onAbort)
+        if (onPose === checkPose) onPose = prevOnPose
+      }
+      const onAbort = () => { cleanup(); reject(combined.reason) }
+      const finish = (atMs: number) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve({ epoch, atMs })
+      }
+      const checkPose = (p: Pose) => {
+        prevOnPose?.(p)
+        if (p.blocked) { cleanup(); reject(new GimbalFault('blocked')); return }
+        if (p.limit && !activeStartedAtLimit) {
+          cleanup()
+          reject(makeLimitFault(p, activeLimitCtx?.requested, activeLimitCtx?.origin))
+          return
+        }
+        if (p.atMs < settleStart || p.resetting) {
+          stableSince = null
+          samples = 0
+          return
+        }
+        if (stableSince === null || !posesNear(stableSince, p)) {
+          stableSince = p
+          samples = 1
+          return
+        }
+        samples++
+        if (samples >= 3 && p.atMs - stableSince.atMs >= motionLimits.dwellMs) {
+          finish(p.atMs)
+        }
+      }
+      const guard = setInterval(() => {
+        try {
+          connected()
+          if (!pose || clock() - pose.atMs > motionLimits.telemetryAgeMs) {
+            cleanup(); reject(new GimbalFault('stale'))
+          }
+        } catch (err) { cleanup(); reject(err) }
+      }, 100)
+      const timeout = setTimeout(() => {
+        // Fresh telemetry can still describe a moving gimbal. Only checkPose can prove dwell.
+        cleanup()
+        reject(new GimbalFault('settle'))
+      }, minWaitMs + 2500)
+      combined.addEventListener('abort', onAbort, { once: true })
+      onPose = checkPose
+    })
+  }
+
+  async function runExclusiveMotion<T>(
+    opts: {
+      timeoutMs: number
+      enforceThrottle: boolean
+      requested?: { yawDeg: number; pitchDeg: number; rollDeg: number }
+      preflightCommand?: Motion
+    },
+    signal: AbortSignal,
+    fn: (controller: AbortController, combined: AbortSignal, origin: Pose) => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted()
+    checkMotion()
+    if (!armed) throw new Error('Motion requires explicit execute and risk confirmation')
+    if (active || steer) throw new GimbalFault('busy')
+    const now = clock()
+    if (opts.enforceThrottle && now - lastWriteMs < motionLimits.minIntervalMs) throw new GimbalFault('throttle')
+    if (!pose) throw new GimbalFault('missing')
+    if (now < pose.atMs || now - pose.atMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
+    if (pose.blocked) throw new GimbalFault('blocked')
+    if (pose.resetting) throw new GimbalFault('reset')
+    if (opts.preflightCommand) {
+      const fault = motionPoseFault(pose, opts.preflightCommand)
+      if (fault) throw fault
+    }
+    const origin = pose
+    const controller = new AbortController()
+    const combined = AbortSignal.any([signal, controller.signal, lifetime.signal, AbortSignal.timeout(opts.timeoutMs)])
+    active = controller
+    activeStartedAtLimit = origin.limit
+    activeLimitCtx = { origin, ...(opts.requested ? { requested: opts.requested } : {}) }
+    lastWriteMs = now
+    motionGen++
+    port.motionMask(true)
+    try {
+      return await fn(controller, combined, origin)
+    } catch (err) {
+      const terminalFault = err instanceof GimbalFault && (err.code === 'blocked' || err.code === 'link')
+      if (err instanceof GimbalFault && err.code === 'blocked') {
+        blockMotion(err)
+      } else if (terminalFault) {
+        stop(err)
+      } else if (!lifetime.signal.aborted) {
+        if (err instanceof GimbalFault && err.code === 'limit') {
+          try { lastSettledMs = Math.max(lastSettledMs ?? -Infinity, clock()) } catch { /* epoch closed */ }
+        }
+        controller.abort()
+        if (!brakes.has(controller)) {
+          interruptMotion()
+          if (signal.aborted) void brake(controller)
+        }
+      }
+      throw err
+    } finally {
+      active = undefined
+      activeStartedAtLimit = false
+      activeLimitCtx = undefined
+      onPose = undefined
+      if (!lifetime.signal.aborted) port.motionMask(false)
+    }
+  }
+
   async function driveToAngleTarget(
     targetYawRel: number,
     targetPitch: number,
     rateDps: number,
     combined: AbortSignal,
+    targetRoll?: number,
+    originForLimit?: Pose,
+    blendOut = false,
   ): Promise<void> {
-    for (let stepIdx = 0; stepIdx < 16; stepIdx++) {
+    const requestedSummary = {
+      yawDeg: Math.round(yawDeltaWithinTravel(targetYawRel, (originForLimit ?? pose)!.yawRelativeDeg) * 10) / 10,
+      pitchDeg: Math.round((targetPitch - levelPitchDeg((originForLimit ?? pose)!)) * 10) / 10,
+      rollDeg: targetRoll !== undefined
+        ? Math.round(angleDifference(targetRoll, (originForLimit ?? pose)!.rollDeg) * 10) / 10
+        : 0,
+    }
+    for (let stepIdx = 0; ; stepIdx++) {
       combined.throwIfAborted()
       connected()
       const stepNow = clock()
       if (!pose || stepNow < pose.atMs || stepNow - pose.atMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
-      if (pose.blocked) { stop(new GimbalFault('blocked')); throw new GimbalFault('blocked') }
-      const dYaw = angleDifference(targetYawRel, pose.yawRelativeDeg)
-      const dPitch = angleDifference(targetPitch, pose.pitchDeg)
-      if (Math.abs(dYaw) <= 1.5 && Math.abs(dPitch) <= 1.5) break
-      const stepYaw = Math.max(-motionLimits.yawStepDeg, Math.min(motionLimits.yawStepDeg, Math.round(dYaw * 10) / 10))
-      const stepPitch = Math.max(-motionLimits.pitchStepDeg, Math.min(motionLimits.pitchStepDeg, Math.round(dPitch * 10) / 10))
-      const target = boundedAngle(stepYaw, stepPitch, rateDps)
-      const seq = moveSeq = (moveSeq + 1) & 0xffff
-      const frame = buildCommand({
-        kind: 'angle', yawDeg: wireAngleYaw(target.yawDeg, pose), pitchDeg: target.pitchDeg,
-        maxRateDps: target.rateDps,
-      }, seq)
-      const ctrlKey = `4:4:20:${seq}`
-      let resolveAck!: (reply: { status: number | undefined; payload: Uint8Array }) => void
-      const ackPromise = new Promise<{ status: number | undefined; payload: Uint8Array }>(r => { resolveAck = r })
-      pendingControls.set(ctrlKey, resolveAck)
-      try {
-        const write = port.route === 'sta' ? port.writeSta(frame, combined) : port.writeBle(frame, combined)
-        await cancellable(write, combined)
-        const reply = await cancellable(ackPromise, AbortSignal.any([combined, AbortSignal.timeout(2000)]))
-        if (reply.status !== 0 && reply.status !== 0xd7) {
-          throw new GimbalFault(reply.status === undefined ? 'malformed' : 'rejected', reply.status)
-        }
-      } finally {
-        pendingControls.delete(ctrlKey)
-      }
-      await cancellable(new Promise<void>(r => setTimeout(r, target.durationTicks * 100 + 120)), combined)
+      if (pose.blocked) throw new GimbalFault('blocked')
+      const dYaw = yawDeltaWithinTravel(targetYawRel, pose.yawRelativeDeg)
+      const dPitch = targetPitch - levelPitchDeg(pose)
+      const dRoll = targetRoll !== undefined ? angleDifference(targetRoll, pose.rollDeg) : 0
+      if (Math.abs(dYaw) <= 1.5 && Math.abs(dPitch) <= 1.5 && Math.abs(dRoll) <= 1.5) break
+      // Exhausting the correction budget is not evidence of reaching the target.
+      if (stepIdx >= 24) throw new GimbalFault('settle')
+      const stepsLeft = Math.max(
+        1,
+        Math.ceil(Math.abs(dYaw) / motionLimits.yawStepDeg),
+        Math.ceil(Math.abs(dPitch) / motionLimits.pitchStepDeg),
+        Math.ceil(Math.abs(dRoll) / motionLimits.rollStepDeg),
+      )
+      // Evenly split multi-step spans (e.g. 40° -> 20°+20° instead of 30°+10° slow tail).
+      const stepYaw = Math.abs(dYaw) <= 0.5 ? 0 : Math.round((dYaw / stepsLeft) * 10) / 10
+      const stepPitch = Math.abs(dPitch) <= 0.5 ? 0 : Math.round((dPitch / stepsLeft) * 10) / 10
+      const stepRoll = Math.abs(dRoll) <= 0.5 ? 0 : Math.round((dRoll / stepsLeft) * 10) / 10
+      if (stepYaw === 0 && stepPitch === 0 && stepRoll === 0) break
+      const pf = motionPoseFault(pose, {
+        kind: 'angle', yawDeg: stepYaw, pitchDeg: stepPitch,
+        ...(stepRoll !== 0 ? { rollDeg: stepRoll } : {}), maxRateDps: rateDps,
+      })
+      if (pf) throw makeLimitFault(pose, requestedSummary, originForLimit ?? pose)
+      const pacing = stepsLeft > 1 ? 'blend' : blendOut ? 'exact' : 'settle'
+      await sendAngleStep(stepYaw, stepPitch, stepRoll, rateDps, pose, combined, pacing)
+      if (stepsLeft === 1 && blendOut) break
     }
   }
 
   async function gotoPreset(slot: PresetSlot, signal: AbortSignal): Promise<void> {
     const saved = presets.get(slot)
     if (!saved) throw new Error(`预设机位 ${slot} 尚未保存。`)
-    signal.throwIfAborted()
-    connected()
-    if (!armed) throw new Error('Motion requires explicit execute and risk confirmation')
-    if (active || steer) throw new GimbalFault('busy')
-    const now = clock()
-    if (!pose) throw new GimbalFault('missing')
-    if (now < pose.atMs || now - pose.atMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
-    if (pose.blocked) throw new GimbalFault('blocked')
-    if (pose.resetting) throw new GimbalFault('reset')
-    const controller = new AbortController()
-    const combined = AbortSignal.any([signal, controller.signal, lifetime.signal, AbortSignal.timeout(15000)])
-    active = controller
-    activeStartedAtLimit = true
-    motionGen++
-    port.motionMask(true)
-    port.trace?.({
-      level: 'info', category: 'gimbal', event: 'gimbal.preset_goto',
-      fields: {
-        slot, targetYawRel: saved.yawRelativeDeg, targetPitch: saved.pitchDeg,
-        originYawRel: pose.yawRelativeDeg, originPitch: pose.pitchDeg,
-      },
-    })
-    try {
-      await driveToAngleTarget(saved.yawRelativeDeg, saved.pitchDeg, rotationSpeedDegPerSec, combined)
+    await runExclusiveMotion({ timeoutMs: 45000, enforceThrottle: false }, signal, async (_c, combined, origin) => {
+      port.trace?.({
+        level: 'info', category: 'gimbal', event: 'gimbal.preset_goto',
+        fields: {
+          slot, targetYawRel: saved.yawRelativeDeg, targetPitch: saved.pitchDeg,
+          originYawRel: origin.yawRelativeDeg, originPitch: levelPitchDeg(origin),
+        },
+      })
+      await driveToAngleTarget(
+        saved.yawRelativeDeg, saved.pitchDeg, rotationSpeedDegPerSec, combined,
+        saved.rollDeg !== undefined && Math.abs(saved.rollDeg) > 0.5 ? saved.rollDeg : undefined,
+        origin,
+      )
       lastSettledMs = clock()
       lastWriteMs = lastSettledMs
       motionGen++
-    } finally {
-      active = undefined
-      activeStartedAtLimit = false
-      if (!lifetime.signal.aborted) port.motionMask(false)
-    }
+    })
   }
 
-  async function runGimbalPath(input: GimbalPathInput, signal: AbortSignal): Promise<GimbalPathResult> {
-    signal.throwIfAborted()
-    connected()
-    if (!armed) throw new Error('Motion requires explicit execute and risk confirmation')
-    if (active || steer) throw new GimbalFault('busy')
-    const now = clock()
-    if (!pose) throw new GimbalFault('missing')
-    if (now < pose.atMs || now - pose.atMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
-    if (pose.blocked) throw new GimbalFault('blocked')
-    if (pose.resetting) throw new GimbalFault('reset')
-
+  async function runGimbalPath(input: GimbalPathInput, signal: AbortSignal, reserveTurn?: () => void): Promise<GimbalPathResult> {
     const rateDps = input.speedDegPerSec !== undefined
       ? validateRotationSpeed(input.speedDegPerSec, 'speed_deg_per_sec')
       : rotationSpeedDegPerSec
     const defaultDwell = input.dwellMs ?? 600
     const loops = input.loops ?? 1
-    const points: { label: string; yawRelativeDeg: number; pitchDeg: number; dwellMs: number }[] = []
+    const points: { label: string; yawRelativeDeg: number; pitchDeg: number; rollDeg?: number; dwellMs: number }[] = []
     if (input.presets) {
       for (const slot of input.presets) {
         const saved = presets.get(slot)
         if (!saved) throw new Error(`预设机位 ${slot} 尚未保存，无法加入巡航航迹。`)
-        points.push({ label: slot, yawRelativeDeg: saved.yawRelativeDeg, pitchDeg: saved.pitchDeg, dwellMs: defaultDwell })
+        points.push({ label: slot, yawRelativeDeg: saved.yawRelativeDeg, pitchDeg: saved.pitchDeg, ...(saved.rollDeg !== undefined ? { rollDeg: saved.rollDeg } : {}), dwellMs: defaultDwell })
       }
     } else if (input.waypoints) {
       for (let i = 0; i < input.waypoints.length; i++) {
@@ -923,30 +1249,50 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
           label: `WP${i + 1}`,
           yawRelativeDeg: wp.yawRelativeDeg,
           pitchDeg: wp.pitchDeg,
+          ...(wp.rollDeg !== undefined ? { rollDeg: wp.rollDeg } : {}),
           dwellMs: wp.dwellMs ?? defaultDwell,
         })
       }
     }
     if (!points.length) throw new Error('巡航航迹至少需要一个有效机位点。')
-
-    const controller = new AbortController()
-    const timeoutMs = Math.min(180000, Math.max(20000, points.length * loops * (10000 + defaultDwell)))
-    const combined = AbortSignal.any([signal, controller.signal, lifetime.signal, AbortSignal.timeout(timeoutMs)])
-    active = controller
-    activeStartedAtLimit = true
-    motionGen++
-    port.motionMask(true)
-    port.trace?.({
-      level: 'info', category: 'gimbal', event: 'gimbal.path_start',
-      fields: { count: points.length, loops, rateDps, dwellMs: defaultDwell },
-    })
-    let visited = 0
-    let loopsCompleted = 0
-    try {
+    // Size timeout from actual angular travel distance, per-step settle overhead, and dwell durations.
+    let estMoveMs = 0
+    let prevYaw = pose ? pose.yawRelativeDeg : points[0].yawRelativeDeg
+    let prevPitch = pose ? levelPitchDeg(pose) : points[0].pitchDeg
+    let prevRoll = pose ? pose.rollDeg : (points[0].rollDeg ?? 0)
+    for (let loopIdx = 0; loopIdx < loops; loopIdx++) {
+      for (const pt of points) {
+        const dy = Math.abs(yawDeltaWithinTravel(pt.yawRelativeDeg, prevYaw))
+        const dp = Math.abs(pt.pitchDeg - prevPitch)
+        const dr = pt.rollDeg !== undefined ? Math.abs(angleDifference(pt.rollDeg, prevRoll)) : 0
+        const segSteps = Math.max(
+          1,
+          Math.ceil(dy / motionLimits.yawStepDeg),
+          Math.ceil(dp / motionLimits.pitchStepDeg),
+          Math.ceil(dr / motionLimits.rollStepDeg),
+        )
+        estMoveMs += Math.round((Math.hypot(dy, dp, dr) / rateDps) * 1000) + segSteps * 650 + pt.dwellMs + 1500
+        prevYaw = pt.yawRelativeDeg
+        prevPitch = pt.pitchDeg
+        if (pt.rollDeg !== undefined) prevRoll = pt.rollDeg
+      }
+    }
+    const timeoutMs = Math.min(240000, Math.max(45000, estMoveMs + 15000))
+    return runExclusiveMotion({ timeoutMs, enforceThrottle: false }, signal, async (_c, combined, origin) => {
+      port.trace?.({
+        level: 'info', category: 'gimbal', event: 'gimbal.path_start',
+        fields: { count: points.length, loops, rateDps, dwellMs: defaultDwell },
+      })
+      let visited = 0
+      let loopsCompleted = 0
       for (let loopIdx = 0; loopIdx < loops; loopIdx++) {
-        for (const pt of points) {
+        for (let ptIdx = 0; ptIdx < points.length; ptIdx++) {
+          const pt = points[ptIdx]
           combined.throwIfAborted()
-          await driveToAngleTarget(pt.yawRelativeDeg, pt.pitchDeg, rateDps, combined)
+          reserveTurn?.()
+          const isLastStep = loopIdx === loops - 1 && ptIdx === points.length - 1
+          const blendOut = pt.dwellMs === 0 && !isLastStep
+          await driveToAngleTarget(pt.yawRelativeDeg, pt.pitchDeg, rateDps, combined, pt.rollDeg, origin, blendOut)
           visited++
           if (pt.dwellMs > 0) {
             await cancellable(new Promise<void>(r => setTimeout(r, pt.dwellMs)), combined)
@@ -959,23 +1305,21 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       motionGen++
       port.trace?.({
         level: 'info', category: 'gimbal', event: 'gimbal.path_done',
-        fields: { visited, loopsCompleted },
+        fields: { visited, loopsCompleted, rateDps },
       })
       return {
         applied: [`path=${points.map(p => p.label).join('→')}`, `loops=${loopsCompleted}`, `rate=${rateDps}°/s`],
+        effectiveRateDegPerSec: rateDps,
         visited,
         loopsCompleted,
         status: status(),
       }
-    } finally {
-      active = undefined
-      activeStartedAtLimit = false
-      if (!lifetime.signal.aborted) port.motionMask(false)
-    }
+    })
   }
 
   async function gimbalSettings(input: GimbalSettingsInput, signal: AbortSignal): Promise<ControlCommandResult> {
     const applied: string[] = []
+    const notes: string[] = []
     if (input.mode) {
       if (input.mode === 'follow') {
         await sendControl({ kind: 'gimbalMode', mode: 'follow' }, signal, 'mode:follow')
@@ -983,6 +1327,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       } else if (input.mode === 'tilt_locked') {
         await sendControl({ kind: 'gimbalMode', mode: 'follow' }, signal, 'mode:follow')
         await sendControl({ kind: 'gimbalTiltLock', locked: true }, signal, 'tiltLock:on')
+        notes.push('tilt_locked applies follow+tiltLock=on; hardware 04/05 telemetry still reports gimbalMode="follow".')
       } else {
         await sendControl({ kind: 'gimbalMode', mode: input.mode }, signal, 'mode:' + input.mode)
       }
@@ -1025,55 +1370,74 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
         const now = clock()
         if (!pose) throw new GimbalFault('missing')
         if (now < pose.atMs || now - pose.atMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
-        presets.set(slot, { yawRelativeDeg: pose.yawRelativeDeg, pitchDeg: pose.pitchDeg })
+        const savedYawRel = Math.round(pose.yawRelativeDeg * 10) / 10
+        const savedPitch = levelPitchDeg(pose)
+        const savedRoll = Math.round(pose.rollDeg * 10) / 10
+        presets.set(slot, { yawRelativeDeg: savedYawRel, pitchDeg: savedPitch, rollDeg: savedRoll })
         port.trace?.({
           level: 'info', category: 'gimbal', event: 'gimbal.preset_save',
-          fields: { slot, yawRel: pose.yawRelativeDeg, pitch: pose.pitchDeg },
+          fields: { slot, yawRel: savedYawRel, pitch: savedPitch, roll: savedRoll },
         })
         emitDeviceTelemetry(true)
         applied.push(`preset:${slot}=saved`)
+        notes.push(`Preset ${slot} stored in session memory as handle-relative absolute pose {yawRelativeDeg:${savedYawRel}, pitchDeg:${savedPitch}, rollDeg:${savedRoll}} (cleared on disconnect; inspect via status.presetPoses).`)
       } else if (action === 'clear') {
         presets.delete(slot)
         emitDeviceTelemetry(true)
         applied.push(`preset:${slot}=cleared`)
       } else {
+        const target = presets.get(slot)
         await gotoPreset(slot, signal)
         applied.push(`preset:${slot}=goto`)
+        if (target) {
+          notes.push(`Moved toward preset ${slot} {yawRelativeDeg:${target.yawRelativeDeg}, pitchDeg:${target.pitchDeg}, rollDeg:${target.rollDeg}} (±1.5° settle tolerance, no image attached; compare status.attitude or call pocket_look).`)
+        }
       }
     }
-    return { applied, status: status() }
+    return { applied, ...(notes.length ? { notes } : {}), status: status() }
   }
 
   async function syncCameraParams(signal: AbortSignal): Promise<string[]> {
+    signal.throwIfAborted()
+    lifetime.signal.throwIfAborted()
+    // Never present a previous successful read as the result of a failed refresh.
+    // ACK-only writes remain cached separately from hardware-confirmed values.
+    for (const key of hardwareSyncedCameraKeys) delete cameraParams[key]
+    hardwareSyncedCameraKeys.clear()
     const synced: string[] = []
     const tryQuery = async (cmd: CameraControlCommand, label: string) => {
       try { return await sendControl(cmd, signal, label) }
-      catch { return null }
+      catch {
+        signal.throwIfAborted()
+        closing.signal.throwIfAborted()
+        lifetime.signal.throwIfAborted()
+        return null
+      }
     }
     const shutterRaw = await tryQuery({ kind: 'readShutterSpeed' }, 'sync:shutter')
     if (shutterRaw) {
       const parsed = parseShutterReply(shutterRaw)
-      if (parsed) { cameraParams.shutterSpeed = parsed; synced.push(`shutter=${parsed}`) }
+      if (parsed) { cameraParams.shutterSpeed = parsed; hardwareSyncedCameraKeys.add('shutterSpeed'); synced.push(`shutter=${parsed}`) }
     }
     const isoRaw = await tryQuery({ kind: 'readIso' }, 'sync:iso')
     if (isoRaw) {
       const parsed = parseIsoReply(isoRaw)
-      if (parsed !== null) { cameraParams.iso = parsed; synced.push(`iso=${parsed}`) }
+      if (parsed !== null) { cameraParams.iso = parsed; hardwareSyncedCameraKeys.add('iso'); synced.push(`iso=${parsed}`) }
     }
     const aeRaw = await tryQuery({ kind: 'readAeLock' }, 'sync:aeLock')
     if (aeRaw) {
       const parsed = parseAeLockReply(aeRaw)
-      if (parsed !== null) { cameraParams.aeLock = parsed; synced.push(`aeLock=${parsed ? 'on' : 'off'}`) }
+      if (parsed !== null) { cameraParams.aeLock = parsed; hardwareSyncedCameraKeys.add('aeLock'); synced.push(`aeLock=${parsed ? 'on' : 'off'}`) }
     }
     const isoMaxRaw = await tryQuery({ kind: 'readCameraParam', pid: 0x000f }, 'sync:isoMax')
     if (isoMaxRaw) {
       const parsed = parseIsoMaxReply(isoMaxRaw)
-      if (parsed !== null) { cameraParams.isoMax = parsed; synced.push(`isoMax=${parsed}`) }
+      if (parsed !== null) { cameraParams.isoMax = parsed; hardwareSyncedCameraKeys.add('isoMax'); synced.push(`isoMax=${parsed}`) }
     }
     const showcaseRaw = await tryQuery({ kind: 'readCameraParam', pid: 0x003b }, 'sync:productShowcase')
     if (showcaseRaw) {
       const parsed = parseProductShowcaseReply(showcaseRaw)
-      if (parsed !== null) { cameraParams.productShowcase = parsed; synced.push(`productShowcase=${parsed ? 'on' : 'off'}`) }
+      if (parsed !== null) { cameraParams.productShowcase = parsed; hardwareSyncedCameraKeys.add('productShowcase'); synced.push(`productShowcase=${parsed ? 'on' : 'off'}`) }
     }
     const audioRaw = await tryQuery({ kind: 'readAudioParam' }, 'sync:audio')
     if (audioRaw && audioRaw.length > 1) {
@@ -1081,15 +1445,21 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       const n = Math.min(16, audioRaw.length)
       for (let i = 0; i < n; i++) hex += audioRaw[i].toString(16).padStart(2, '0')
       cameraParams.audioParamHex = hex
+      hardwareSyncedCameraKeys.add('audioParamHex')
       synced.push('audio=ok')
     }
-    emitDeviceTelemetry(true)
+    if (!synced.length) throw new Error('相机参数回读失败，未收到任何有效参数。')
     return synced
   }
 
   async function cameraControl(input: CameraControlInput, signal: AbortSignal): Promise<ControlCommandResult> {
+    if (cameraControlActive) throw new Error('相机参数操作尚未完成，请稍后重试。')
+    cameraControlActive = true
     const applied: string[] = []
-    if (input.captureMode !== undefined) {
+    const notes: string[] = []
+    let wroteWriteOnlyParam = false
+    try {
+      if (input.captureMode !== undefined) {
       if (input.captureMode !== 'livestream' && port.status().rtmp === 'streaming' && input.allowStreamInterrupt !== true) {
         throw new Error('切换至非直播拍摄模式会中断当前 RTMP 推流；请传入 allow_stream_interrupt=true 确认。')
       }
@@ -1098,88 +1468,139 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     }
     if (input.zoom !== undefined) {
       await sendControl({ kind: 'digitalZoom', zoom: input.zoom }, signal, `zoom:${input.zoom.toFixed(1)}x`)
+      cameraParams.zoom = Math.round(input.zoom * 10) / 10
+      wroteWriteOnlyParam = true
       applied.push(`zoom=${input.zoom.toFixed(1)}x`)
     }
     if (input.medTele !== undefined) {
       await sendControl({ kind: 'medTele', enabled: input.medTele }, signal, `medTele:${input.medTele ? 'on' : 'off'}`)
+      cameraParams.medTele = input.medTele
+      wroteWriteOnlyParam = true
       applied.push(`medTele=${input.medTele ? 'on' : 'off'}`)
     }
     if (input.focusMode !== undefined) {
       await sendControl({ kind: 'focusMode', mode: input.focusMode }, signal, `focus:${input.focusMode}`)
       cameraParams.focusMode = input.focusMode
+      wroteWriteOnlyParam = true
       applied.push(`focusMode=${input.focusMode}`)
     }
     if (input.productShowcase !== undefined) {
       await sendControl({ kind: 'productShowcase', enabled: input.productShowcase }, signal, `showcase:${input.productShowcase ? 'on' : 'off'}`)
       cameraParams.productShowcase = input.productShowcase
+      hardwareSyncedCameraKeys.delete('productShowcase')
       applied.push(`productShowcase=${input.productShowcase ? 'on' : 'off'}`)
     }
     if (input.exposureMode !== undefined) {
       await sendControl({ kind: 'exposureMode', mode: input.exposureMode }, signal, `expMode:${input.exposureMode}`)
+      cameraParams.exposureMode = input.exposureMode
+      wroteWriteOnlyParam = true
       applied.push(`exposureMode=${input.exposureMode}`)
     }
     if (input.shutterSpeed !== undefined) {
       await sendControl({ kind: 'shutterSpeed', shutter: input.shutterSpeed }, signal, `shutter:${input.shutterSpeed}`)
       cameraParams.shutterSpeed = input.shutterSpeed
+      hardwareSyncedCameraKeys.delete('shutterSpeed')
       applied.push(`shutter=${input.shutterSpeed}`)
     }
     if (input.ev !== undefined) {
       await sendControl({ kind: 'ev', ev: input.ev }, signal, `ev:${input.ev >= 0 ? '+' : ''}${input.ev.toFixed(1)}`)
+      cameraParams.ev = Math.round(input.ev * 10) / 10
+      wroteWriteOnlyParam = true
       applied.push(`ev=${input.ev >= 0 ? '+' : ''}${input.ev.toFixed(1)}`)
     }
     if (input.iso !== undefined) {
       await sendControl({ kind: 'iso', iso: input.iso }, signal, `iso:${input.iso}`)
       cameraParams.iso = input.iso
+      hardwareSyncedCameraKeys.delete('iso')
       applied.push(`iso=${input.iso}`)
     }
     if (input.isoMax !== undefined) {
       await sendControl({ kind: 'isoMax', isoMax: input.isoMax }, signal, `isoMax:${input.isoMax}`)
       cameraParams.isoMax = input.isoMax
+      hardwareSyncedCameraKeys.delete('isoMax')
       applied.push(`isoMax=${input.isoMax}`)
     }
     if (input.aeLock !== undefined) {
       await sendControl({ kind: 'aeLock', locked: input.aeLock }, signal, `aeLock:${input.aeLock ? 'on' : 'off'}`)
       cameraParams.aeLock = input.aeLock
+      hardwareSyncedCameraKeys.delete('aeLock')
       applied.push(`aeLock=${input.aeLock ? 'on' : 'off'}`)
     }
     if (input.antiFlicker !== undefined) {
       await sendControl({ kind: 'antiFlicker', mode: input.antiFlicker }, signal, `flicker:${input.antiFlicker}`)
       cameraParams.antiFlicker = input.antiFlicker
+      wroteWriteOnlyParam = true
       applied.push(`antiFlicker=${input.antiFlicker}`)
     }
     if (input.photoCountdown !== undefined) {
       await sendControl({ kind: 'photoCountdown', seconds: input.photoCountdown }, signal, `timer:${input.photoCountdown}s`)
       cameraParams.photoCountdown = input.photoCountdown
+      wroteWriteOnlyParam = true
       applied.push(`photoCountdown=${input.photoCountdown}s`)
+    }
+    if (input.photoRatio !== undefined) {
+      await sendControl({ kind: 'photoRatio', ratio: input.photoRatio }, signal, `photoRatio:${input.photoRatio}`)
+      cameraParams.photoRatio = input.photoRatio
+      wroteWriteOnlyParam = true
+      applied.push(`photoRatio=${input.photoRatio}`)
     }
     if (input.whiteBalance !== undefined) {
       if (input.whiteBalance === 'auto') {
         await sendControl({ kind: 'whiteBalance', mode: 'auto' }, signal, 'wb:auto')
+        cameraParams.whiteBalance = 'auto'
+        wroteWriteOnlyParam = true
         applied.push('whiteBalance=auto')
       } else {
         const k = Math.round(input.whiteBalance / 100) * 100
         await sendControl({ kind: 'whiteBalance', mode: 'custom', kelvin: k }, signal, `wb:${k}K`)
+        cameraParams.whiteBalance = k
+        wroteWriteOnlyParam = true
         applied.push(`whiteBalance=${k}K`)
       }
     }
     if (input.color !== undefined) {
       await sendControl({ kind: 'colorProfile', profile: input.color }, signal, `color:${input.color}`)
+      cameraParams.color = input.color
+      wroteWriteOnlyParam = true
       applied.push(`color=${input.color}`)
     }
     if (input.action === 'photo') {
       await sendControl({ kind: 'takePhoto' }, signal, 'photo')
       applied.push('action=photo')
+      notes.push(`02/01 shutter ACK 0x00 received (sdPresent=${storage?.sdPresent ?? 'unknown'}, sdFreeMb=${storage?.sdFreeMb ?? 'unknown'}). Camera saves to microSD without returning filename/path or write-complete telemetry; use pocket_look to inspect live view.`)
     } else if (input.action === 'record_start' || input.action === 'record_stop') {
       await sendControl({ kind: 'recordVideo', start: input.action === 'record_start' }, signal, input.action)
       applied.push(`action=${input.action}`)
+      notes.push(`02/02 record ACK 0x00 received (current camera.recording=${cameraStatus?.recording ?? 'unknown'}, sdPresent=${storage?.sdPresent ?? 'unknown'}). Hardware updates status.camera.recording asynchronously via 02/80; call pocket_status after ~1s to confirm.`)
     }
-    if (input.syncParams === true) {
-      const synced = await syncCameraParams(signal)
-      applied.push(synced.length ? `sync(${synced.join(',')})` : 'sync=done')
-    } else {
-      emitDeviceTelemetry(true)
+    if (wroteWriteOnlyParam) {
+      notes.push('ACK 0x00 cached in status.cameraParams; Pocket 3 firmware has no DUML readback for zoom/ev/whiteBalance/exposureMode/focusMode/antiFlicker — confirm actual live effect via pocket_look.')
     }
-    return { applied, status: status() }
+      if (input.syncParams === true) {
+        const synced = await syncCameraParams(signal)
+        applied.push(`sync(${synced.join(',')})`)
+        const missing = readableCameraKeys.filter(key => !hardwareSyncedCameraKeys.has(key))
+        if (missing.length) applied.push('sync_failed=' + missing.join(','))
+        notes.push('sync_params hardware-queried: shutterSpeed, iso, aeLock, isoMax, productShowcase, audioParamHex (confirmed keys in status.cameraParams.hardwareSyncedKeys).')
+      }
+      return { applied, ...(notes.length ? { notes } : {}), status: status() }
+    } catch (err) {
+      const baseMsg = err instanceof Error ? err.message : String(err)
+      const extras: string[] = []
+      if (tracking?.active === true && /0xe3/.test(baseMsg) && /expMode:manual|focus:single|showcase:on/.test(baseMsg)) {
+        extras.push('ActiveTrack 6.0 正在锁定中导致固件互斥，请先调用 pocket_track_subject(action="stop") 后再试')
+      }
+      if (applied.length > 0) {
+        extras.push(`此前已生效: ${applied.join(', ')}`)
+      }
+      if (extras.length > 0) {
+        throw new Error(`${baseMsg}（${extras.join('；')}）`)
+      }
+      throw err
+    } finally {
+      cameraControlActive = false
+      if (!lifetime.signal.aborted) emitDeviceTelemetry(true)
+    }
   }
 
   async function trackSubject(input: TrackSubjectInput, signal: AbortSignal): Promise<ControlCommandResult> {
@@ -1190,12 +1611,16 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
         kind: 'trackBox', requestId: trackingReqId,
         centerX: input.centerX, centerY: input.centerY, width: input.width, height: input.height,
       }, signal, `track:start#${trackingReqId}`)
-      let activeNow = true
+      let activeNow = false
       try {
         const pollReply = await sendControl({ kind: 'readTrackingStatus' }, signal, 'track:poll')
         const parsed = parseTrackingPollReply(pollReply)
         if (parsed !== null) activeNow = parsed
-      } catch { /* best-effort status confirmation; 02/A6 ACK already succeeded */ }
+      } catch {
+        // A start ACK alone does not establish subject lock.
+        signal.throwIfAborted()
+        lifetime.signal.throwIfAborted()
+      }
       tracking = {
         active: activeNow,
         centerX: Math.round(input.centerX * 10000) / 10000,
@@ -1283,23 +1708,20 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     return { paused, status: status() }
   }
 
+  function cancelMotion() {
+    const controller = active ?? steer?.controller
+    const stoppedSteer = Boolean(endSteer(undefined, true))
+    const stoppedMotion = Boolean(active)
+    active?.abort(new Error('Gimbal motion stopped'))
+    if (controller && !brakes.has(controller)) interruptMotion()
+    return { stoppedSteer, stoppedMotion, pending: controller ? brake(controller) : braking }
+  }
+
   async function stopGimbal(input: StopGimbalInput = {}, signal: AbortSignal): Promise<StopGimbalResult> {
     signal.throwIfAborted()
     lifetime.signal.throwIfAborted()
-    const applied: string[] = []
-    const steerSummary = endSteer(undefined, true)
-    const stoppedSteer = Boolean(steerSummary)
-    let stoppedMotion = false
-    if (active) {
-      stoppedMotion = true
-      active.abort(new Error('Gimbal motion stopped'))
-    }
-    if (stoppedSteer || stoppedMotion) {
-      port.interruptMotion()
-      applied.push('gimbal=stopped')
-    } else {
-      applied.push('gimbal=idle')
-    }
+    const { stoppedSteer, stoppedMotion, pending } = cancelMotion()
+    const applied = pending ? ['gimbal=cancelled', 'brake=' + await pending] : ['gimbal=idle']
     let stoppedTracking = false
     if (input.stopTracking === true) {
       await sendControl({ kind: 'stopTracking' }, signal, 'track:stop')
@@ -1317,7 +1739,12 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
 
   return {
     epoch, status, stop,
-    // Manual controls confirm telemetry. A model turn also needs a dated image.
+    brakeBeforeClose() {
+      if (lifetime.signal.aborted) return
+      closing.abort()
+      return cancelMotion().pending
+    },
+    // Manual controls and recenter need only telemetry. Image-returning tools opt in separately.
     manualMotion(command, signal) { return runMotion(command,signal,async settled=>settled,true) },
     manualSteer,
     stopSteer() { return endSteer(undefined, true) },
@@ -1342,7 +1769,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       const frameWaitMs = Math.max(motionLimits.timeoutMs, (port.frameDelayMs ?? 0) + 3000)
       const frame = await image(view, lastSettledMs, AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(frameWaitMs)]))
       if (gen !== motionGen || active || steer) throw new Error('View changed while retrieving frame')
-      return frame
+      return withAttitude(frame)
     },
     async zoom(region, signal) {
       if (port.isPrivacyPaused?.()) throw new Error('相机当前处于隐私暂停状态，请先恢复后再获取画面。')
@@ -1371,17 +1798,191 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
           ![attachment.width, attachment.height, attachment.bytes].every(n => Number.isSafeInteger(n) && n > 0)) {
         throw new Error('Capture lacks a usable image attachment')
       }
-      return result
+      return withAttitude(result)
     },
-    async move(yaw, pitch, signal, speedDegPerSec) {
+    async move(yaw, pitch, signal, speedDegPerSec, options?: MoveGimbalOptions) {
+      const rollRaw = options?.rollDeltaDeg ?? 0
+      if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || !Number.isFinite(rollRaw)) {
+        throw new Error('Expected finite angles')
+      }
+      if (Math.abs(yaw) > motionLimits.maxToolYawDeltaDeg ||
+          Math.abs(pitch) > motionLimits.maxToolPitchDeltaDeg ||
+          Math.abs(rollRaw) > motionLimits.maxToolRollDeltaDeg) {
+        throw new Error(
+          `Relative gimbal move exceeds tool envelope (max ±${motionLimits.maxToolYawDeltaDeg}° yaw, ±${motionLimits.maxToolPitchDeltaDeg}° pitch, ±${motionLimits.maxToolRollDeltaDeg}° roll).`,
+        )
+      }
       const rate = speedDegPerSec !== undefined
         ? validateRotationSpeed(speedDegPerSec, 'speed_deg_per_sec')
         : rotationSpeedDegPerSec
-      const { yawDeg, pitchDeg, rateDps } = boundedAngle(yaw, pitch, rate)
-      return runMotion({ kind: 'angle', yawDeg, pitchDeg, maxRateDps: rateDps }, signal, observedFrame)
+      const roundTenth = (v: number) => Math.round(v * 10) / 10
+      const yawR = roundTenth(yaw), pitchR = roundTenth(pitch), rollR = roundTenth(rollRaw)
+      if (yawR === 0 && pitchR === 0 && rollR === 0) throw new Error('No movement after rounding')
+      if (Math.abs(yawR) <= motionLimits.yawStepDeg &&
+          Math.abs(pitchR) <= motionLimits.pitchStepDeg &&
+          Math.abs(rollR) <= motionLimits.rollStepDeg) {
+        return runMotion({
+          kind: 'angle', yawDeg: yawR, pitchDeg: pitchR,
+          ...(rollR !== 0 ? { rollDeg: rollR } : {}), maxRateDps: rate,
+        }, signal, observedFrame)
+      }
+      const steps = Math.max(
+        Math.ceil(Math.abs(yawR) / motionLimits.yawStepDeg),
+        Math.ceil(Math.abs(pitchR) / motionLimits.pitchStepDeg),
+        Math.ceil(Math.abs(rollR) / motionLimits.rollStepDeg),
+      )
+      const estSeconds = Math.hypot(yawR, pitchR, rollR) / rate + steps * 0.4 + ((port.frameDelayMs ?? 0) + 5000) / 1000
+      const timeoutMs = Math.min(45000, Math.max(12000, Math.round(estSeconds * 1000)))
+      const requested = { yawDeg: yawR, pitchDeg: pitchR, rollDeg: rollR }
+      const preflightStep: Motion = {
+        kind: 'angle',
+        yawDeg: Math.max(-motionLimits.yawStepDeg, Math.min(motionLimits.yawStepDeg, yawR)),
+        pitchDeg: Math.max(-motionLimits.pitchStepDeg, Math.min(motionLimits.pitchStepDeg, pitchR)),
+        ...(rollR !== 0 ? { rollDeg: Math.max(-motionLimits.rollStepDeg, Math.min(motionLimits.rollStepDeg, rollR)) } : {}),
+        maxRateDps: rate,
+      }
+      return runExclusiveMotion(
+        { timeoutMs, enforceThrottle: true, requested, preflightCommand: preflightStep },
+        signal,
+        async (_c, combined, origin) => {
+          let remY = yawR, remP = pitchR, remR = rollR
+          for (let i = 0; i < steps; i++) {
+            combined.throwIfAborted()
+            connected()
+            const now = clock()
+            if (!pose || now < pose.atMs || now - pose.atMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
+            if (pose.blocked) throw new GimbalFault('blocked')
+            const left = steps - i
+            const sy = i === steps - 1 ? remY : roundTenth(remY / left)
+            const sp = i === steps - 1 ? remP : roundTenth(remP / left)
+            const sr = i === steps - 1 ? remR : roundTenth(remR / left)
+            remY = roundTenth(remY - sy); remP = roundTenth(remP - sp); remR = roundTenth(remR - sr)
+            if (sy === 0 && sp === 0 && sr === 0) continue
+            const pf = motionPoseFault(pose, {
+              kind: 'angle', yawDeg: sy, pitchDeg: sp, ...(sr !== 0 ? { rollDeg: sr } : {}), maxRateDps: rate,
+            })
+            if (pf) throw makeLimitFault(pose, requested, origin)
+            await sendAngleStep(sy, sp, sr, rate, pose, combined, i < steps - 1 ? 'blend' : 'settle')
+          }
+          const settled = await waitForPoseSettle(combined, 0)
+          lastSettledMs = settled.atMs
+          lastWriteMs = clock()
+          motionGen++
+          return observedFrame(settled, combined)
+        },
+      )
     },
-    async recenter(mode, signal) {
-      await runMotion({ kind: 'recenter', mode }, signal, observedFrame)
+    async moveAbsolute(target: AbsoluteGimbalTarget, signal: AbortSignal) {
+      if (target.yawRelativeDeg === undefined && target.pitchDeg === undefined && target.rollDeg === undefined) {
+        throw new Error('Specify at least one of target_yaw_relative_deg, target_pitch_deg, or target_roll_deg.')
+      }
+      if (target.yawRelativeDeg !== undefined && (!Number.isFinite(target.yawRelativeDeg) ||
+          target.yawRelativeDeg < motionLimits.minTargetYawDeg || target.yawRelativeDeg > motionLimits.maxTargetYawDeg)) {
+        throw new Error(`Expected target_yaw_relative_deg in [${motionLimits.minTargetYawDeg}, ${motionLimits.maxTargetYawDeg}].`)
+      }
+      if (target.pitchDeg !== undefined && (!Number.isFinite(target.pitchDeg) ||
+          target.pitchDeg < motionLimits.minTargetPitchDeg || target.pitchDeg > motionLimits.maxTargetPitchDeg)) {
+        throw new Error(`Expected target_pitch_deg in [${motionLimits.minTargetPitchDeg}, ${motionLimits.maxTargetPitchDeg}].`)
+      }
+      if (target.rollDeg !== undefined && (!Number.isFinite(target.rollDeg) ||
+          target.rollDeg < -motionLimits.maxTargetRollDeg || target.rollDeg > motionLimits.maxTargetRollDeg)) {
+        throw new Error(`Expected target_roll_deg in [-${motionLimits.maxTargetRollDeg}, ${motionLimits.maxTargetRollDeg}].`)
+      }
+      const rate = target.speedDegPerSec !== undefined
+        ? validateRotationSpeed(target.speedDegPerSec, 'speed_deg_per_sec')
+        : rotationSpeedDegPerSec
+      const estAbsMs = pose
+        ? Math.round((Math.hypot(
+            target.yawRelativeDeg !== undefined ? yawDeltaWithinTravel(target.yawRelativeDeg, pose.yawRelativeDeg) : 0,
+            target.pitchDeg !== undefined ? target.pitchDeg - levelPitchDeg(pose) : 0,
+            target.rollDeg !== undefined ? angleDifference(target.rollDeg, pose.rollDeg) : 0,
+          ) / rate) * 1000) + 18000
+        : 45000
+      const absTimeoutMs = Math.min(90000, Math.max(35000, estAbsMs))
+      return runExclusiveMotion({ timeoutMs: absTimeoutMs, enforceThrottle: true }, signal, async (_c, combined, origin) => {
+        const goalYaw = target.yawRelativeDeg ?? Math.round(origin.yawRelativeDeg * 10) / 10
+        const goalPitch = target.pitchDeg ?? levelPitchDeg(origin)
+        const goalRoll = target.rollDeg
+        const dY = yawDeltaWithinTravel(goalYaw, origin.yawRelativeDeg)
+        const dP = goalPitch - levelPitchDeg(origin)
+        const dR = goalRoll !== undefined ? angleDifference(goalRoll, origin.rollDeg) : 0
+        if (Math.abs(dY) <= 1.0 && Math.abs(dP) <= 1.0 && Math.abs(dR) <= 1.0) {
+          throw new Error('Already within 1.0° of target gimbal angle (no movement needed).')
+        }
+        const req = { yawDeg: Math.round(dY * 10) / 10, pitchDeg: Math.round(dP * 10) / 10, rollDeg: Math.round(dR * 10) / 10 }
+        activeLimitCtx = { origin, requested: req }
+        await driveToAngleTarget(goalYaw, goalPitch, rate, combined, goalRoll, origin)
+        const settled = await waitForPoseSettle(combined, 0)
+        lastSettledMs = settled.atMs
+        lastWriteMs = clock()
+        motionGen++
+        return observedFrame(settled, combined)
+      })
+    },
+    async moveVelocity(input: VelocityGimbalInput, signal: AbortSignal) {
+      const vel = validateVelocityCommand(input.yawDps ?? 0, input.pitchDps ?? 0, input.rollDps ?? 0, true)
+      if (!Number.isFinite(input.durationMs) || input.durationMs < motionLimits.minVelocityDurationMs ||
+          input.durationMs > motionLimits.maxVelocityDurationMs) {
+        throw new Error(`Expected duration_ms in [${motionLimits.minVelocityDurationMs}, ${motionLimits.maxVelocityDurationMs}].`)
+      }
+      const durationMs = Math.round(input.durationMs)
+      const preflightVel: Motion = {
+        kind: 'gimbalVelocity', yawDps: vel.yawDps, pitchDps: vel.pitchDps, rollDps: vel.rollDps, enable: true,
+      }
+      const req = {
+        yawDeg: Math.round(vel.yawDps * durationMs / 100) / 10,
+        pitchDeg: Math.round(vel.pitchDps * durationMs / 100) / 10,
+        rollDeg: Math.round(vel.rollDps * durationMs / 100) / 10,
+      }
+      return runExclusiveMotion(
+        { timeoutMs: durationMs + 8000, enforceThrottle: true, requested: req, preflightCommand: preflightVel },
+        signal,
+        async (controller, combined, _origin) => {
+          const endWall = performance.now() + durationMs
+          let startedVelocity = false
+          let brakeResult: BrakeResult | undefined
+          try {
+            while (true) {
+              combined.throwIfAborted()
+              connected()
+              const stepNow = clock()
+              if (!pose || stepNow < pose.atMs || stepNow - pose.atMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
+              const pf = motionPoseFault(pose, preflightVel)
+              if (pf) throw pf
+              const seq = moveSeq = (moveSeq + 1) & 0xffff
+              // Live-verified on Pocket 3 (01.07.05.01): 04/0C pitch sign is direct (+up / -down),
+              // unlike 04/14 which requires wireAnglePitch inversion.
+              const frame = buildCommand({
+                kind: 'gimbalVelocity',
+                yawDps: wireAngleYaw(vel.yawDps, pose),
+                pitchDps: vel.pitchDps,
+                rollDps: vel.rollDps,
+                enable: true,
+              }, seq)
+              startedVelocity = true
+              await sendControlFrame(4, 4, 0x0c, seq, frame, combined, true, 1000)
+              const remaining = endWall - performance.now()
+              if (remaining <= 0) break
+              await cancellable(new Promise<void>(r => setTimeout(r, Math.min(150, remaining))), combined)
+            }
+          } finally {
+            if (startedVelocity && !lifetime.signal.aborted) brakeResult = await brake(controller)
+          }
+          combined.throwIfAborted()
+          if (brakeResult !== 'acked') {
+            throw new GimbalFault(brakeResult === 'rejected' ? 'rejected' : brakeResult === 'sent' ? 'ack' : 'write',
+              undefined, { message: '云台制动未获确认，请检查机身状态。' })
+          }
+          const settled = await waitForPoseSettle(combined, 100)
+          lastSettledMs = settled.atMs
+          lastWriteMs = clock()
+          motionGen++
+          return observedFrame(settled, combined)
+        },
+      )
+    },
+    async recenter(mode: RecenterMode, signal: AbortSignal) {
+      await runMotion({ kind: 'recenter', mode }, signal, async settled => settled)
       return status()
     },
   }

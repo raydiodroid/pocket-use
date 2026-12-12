@@ -15,6 +15,8 @@ export type Fields = Record<string, unknown>
 export interface NativeEvent { name: string; data: Fields; epoch: string; atMs: number }
 export interface NativePort {
   readonly epoch: string
+  /** Local receiver check only. Never forwarded as a wire method. */
+  verifyPublisher?(signal: AbortSignal): Promise<void>
   /** Conservative upper bound in the native monotonic domain. */
   now(): number
   /** Lower clock bound for correlated BLE replies during startup. Motion always uses now(). */
@@ -42,7 +44,7 @@ export function unpackBytes(value: unknown, limit: number) {
   return result
 }
 const actions = new Set<UiAction>(['center','selfie','emergencyStop','interrupt','mute','stopWatch','startWatch','toggleLayout',
-  'togglePreview','inputCamera','inputUser','inputBoth','profile480','profile720','nudgeLeft','nudgeRight','nudgeUp','nudgeDown',
+  'togglePreview','togglePrivacy','inputCamera','inputUser','inputBoth','profile480','profile720','nudgeLeft','nudgeRight','nudgeUp','nudgeDown',
   'steerLeft','steerRight','steerUp','steerDown','steerStop'])
 const idle = () => AbortSignal.timeout(10000)
 
@@ -63,7 +65,13 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
   const dispatch = (e:NativeEvent) => { for (const fn of [...(handlers.get(e.name) ?? [])]) fn(e) }
   const mediaQueue:NativeEvent[] = []
   const gaps = new Map<string,number>()
-  let scheduled = false
+  let scheduled = false, suspended = false, resumeAfter = -Infinity
+  function allowMedia(e:NativeEvent) {
+    if (suspended || e.atMs <= resumeAfter) return false
+    const earliest = e.data.captureEarliestMs
+    return e.name !== 'frame' || earliest == null ||
+      (typeof earliest === 'number' && Number.isFinite(earliest) && earliest <= e.atMs && earliest > resumeAfter)
+  }
   function reportGap(name:string, dropped:number) {
     dispatch({epoch:port.epoch,name:'lifecycle',atMs:port.now(),
       data:{type:'mediaGap',stream:name === 'camera' ? 'camera_mic' : 'user_mic',dropped}})
@@ -73,6 +81,7 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
     const batch=mediaQueue.splice(0)
     for(const item of batch) {
       if (lifetime.signal.aborted) return
+      if (!allowMedia(item)) continue
       if (item.name !== 'frame') {
         const missed=gaps.get(item.name)
         if(missed) {gaps.delete(item.name);reportGap(item.name,missed)}
@@ -83,6 +92,7 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
     }
   }
   function enqueue(e:NativeEvent) {
+    if (!allowMedia(e)) return
     if (e.name === 'frame' || mediaQueue.filter(item=>item.name===e.name).length >= 8) {
       const oldest=mediaQueue.findIndex(item=>item.name===e.name)
       if(oldest>=0) {
@@ -100,7 +110,7 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
     const revoke = e.name === 'action' && e.data.action === 'emergencyStop' ||
       e.name === 'lifecycle' && (d.type === 'rtmpPhase' && d.phase === 'failed' && nativeFailure({code:d.code})?.code.startsWith('RTMP_') ||
         d.type === 'link' && d.connected === false ||
-        d.type === 'foreground' && d.active === false || d.type === 'memoryPressure' ||
+        d.type === 'foreground' && d.active === false || d.type === 'micInvalidated' || d.type === 'memoryPressure' ||
         d.type === 'thermal' && ['critical','serious'].includes(String(d.level)))
     if (!revoke && (age < -1 || age > 5000)) {
       if (e.name === 'notification') trace?.({level:'warn', category:'ble', event:'ble.drop',
@@ -196,6 +206,8 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
           captureEarliestMs:typeof earliest==='number' && Number.isFinite(earliest)&&earliest<=e.atMs?earliest:null,
           jpeg:unpackBytes(e.data.jpeg,1048576),lumaGrid})
       })},onCameraPcm(fn){return on('camera',e=>{if(listening)fn(pcm(e,'camera_mic'))})},
+        ...(port.verifyPublisher ? { verifyPublisher: (signal: AbortSignal) =>
+          port.verifyPublisher!(AbortSignal.any([signal, lifetime.signal])) } : {}),
         async openStaControl(signal){
           if(!listening||sta) throw Error('STA unavailable')
           await call('sta.open',{},signal);sta=true
@@ -282,7 +294,22 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
       async cropImage(jpeg:Uint8Array, region:import('./bridge.js').CropRegion, s:AbortSignal) {
         return unpackBytes(await call('display.crop',{jpeg:packBytes(jpeg),x:region.x,y:region.y,width:region.width,height:region.height},s),1048576)
       },
-    } : {}),update(view){lastView={...view};if(!rendering)void render()},
+    } : {}),update(view){
+      const pause = view.privacyPaused === true || view.rtmp === 'stopped'
+      if (pause !== suspended) {
+        suspended = pause
+        if (!pause) resumeAfter = port.now()
+        mediaQueue.length = 0
+        gaps.clear()
+        // A coalesced ordinary UI update must never hide a pause/resume boundary.
+        // The wire enqueues calls synchronously in order, even with a pending ACK.
+        lastView = undefined
+        void call('display.update',{view:{...view}}).catch(() => { lost(); port.close() })
+      } else {
+        lastView = {...view}
+        if (!rendering) void render()
+      }
+    },
       onAction(fn){return on('action',e=>{const a=e.data.action as UiAction;if(actions.has(a))fn(a)})}}
   }
   return {bridge, nativePort:port, async close(){if(!lifetime.signal.aborted)try{await port.request('stop',{},idle())}finally{lost();offClose();port.close()}}}

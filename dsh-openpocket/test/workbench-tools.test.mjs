@@ -210,7 +210,10 @@ test('pocket_stop_gimbal halts active steering and optionally clears ActiveTrack
     }),
     interruptMotion: () => { interrupts++ },
     motionMask: () => {},
-    image: async () => { throw new Error('unused') },
+    image: async () => ({
+      epoch: 'e2', captureEarliestMs: nowMs, receivedAtMs: nowMs,
+      attachment: { attachmentId: 'att-t1', mediaType: 'image/jpeg', bytes: 1024, width: 1280, height: 720 },
+    }),
     onBle(fn) { bleHandler = fn; return () => {} },
     async writeBle(bytes) {
       const f = decodeDuml(bytes)
@@ -291,9 +294,98 @@ test('panel /api/device-control validates steerCurve, joystick, stop_gimbal, and
   assert.ok(!html.includes('id="privacy-stage-btn"'), 'Must not render duplicate privacy pause button')
   assert.ok(!html.includes('id="model"'), 'Header must not show noisy model-unknown pill')
   assert.ok(!html.includes('id="dsh"'), 'Header must not show redundant DSH pill')
-  for (const id of ['id="preset-patrol"', 'id="camera-sync-params"', 'id="ctrl-shutter"', 'id="ctrl-iso-max"', 'id="btn-ae-lock"', 'id="btn-showcase"']) {
+  for (const id of ['id="preset-patrol"', 'id="camera-sync-params"', 'id="ctrl-shutter"', 'id="ctrl-iso-max"', 'id="btn-ae-lock"', 'id="btn-showcase"', 'id="mic-source"', 'id="stream-bitrate-adaptive"', 'id="stream-copy2sd"', 'value="20000"']) {
     assert.ok(html.includes(id), `Expected T1/T2 control ${id} in web/index.html`)
   }
+  // Verify Sec-Fetch-Site: same-origin proxy POST is accepted on connectionPaths when Origin is absent,
+  // while mismatched Origin or missing both Origin & Sec-Fetch-Site remain rejected (403).
+  assert.equal((await panel.handleLoopback(new Request(origin + '/api/device-control', {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
+    body: JSON.stringify({ epoch, scope: 'privacy', paused: false }),
+  }))).status, 200)
+  assert.equal((await panel.handleLoopback(new Request(origin + '/api/device-control', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.invalid', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
+    body: JSON.stringify({ epoch, scope: 'privacy', paused: false }),
+  }))).status, 403)
+  assert.equal((await panel.handleLoopback(new Request(origin + '/api/device-control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
+    body: JSON.stringify({ epoch, scope: 'privacy', paused: false }),
+  }))).status, 403)
+})
+
+test('sessionScope shared allows pet/voice/other sessions to access pocket_* and exposes voice/frame runtime seams', async () => {
+  const fake = mockBridge('shared-scope'), signal = new AbortController().signal
+  let host
+  const tools = new Map()
+  const sttOpened = []
+  const provider = {
+    outputRateHz: 24000,
+    openSTT(source, fmt) {
+      sttOpened.push({ source, fmt })
+      return { async push() {}, async finish() { return '' }, cancel() {} }
+    },
+    async *tts() {},
+  }
+  apply({
+    provide(_name, value) { host = value },
+    tools: { register: t => tools.set(t.name, t) },
+    attachments: { async saveImage({ data }) { return { attachmentId: 'img-1', mediaType: 'image/jpeg', bytes: data.length, width: 320, height: 180 } } },
+    openpocketPlatform: {
+      bridge: fake.bridge,
+      acceptsImages: () => true,
+      speechProvider: { outputRateHz: 24000, openSTT() { throw Error('unused') }, async *tts() {} },
+      resolveCredential() { throw Error('unused') },
+    },
+  }, { sessionScope: 'shared' })
+
+  assert.equal(host.getSessionScope(), 'shared')
+  assert.equal(host.session('other-pet-session'), undefined) // no live session yet
+
+  const link = await fake.bridge.ble.connect('fixture', signal)
+  const media = await fake.bridge.rtmp.listen({}, signal)
+  await host.attach({ sessionId: 'main', link, media, execute: true, confirmRisk: true })
+
+  // Shared mode lets another session (e.g. pet/voice plugin or second tab) access tools.
+  assert.ok(host.session('other-pet-session'))
+  assert.equal(host.activeSessionId(), 'main')
+  const st = await tools.get('pocket_status').execute({}, { signal, agent: { id: 'other-pet-session' } })
+  assert.equal(st.rtmp, 'streaming')
+
+  // Switching to bound restores strict single-session isolation.
+  host.setSessionScope('bound')
+  assert.equal(host.session('other-pet-session'), undefined)
+  host.setSessionScope('shared')
+  assert.ok(host.session('other-pet-session'))
+
+  // Video listener + dynamic SpeechProvider + external EchoGuard playback + input mode switcher.
+  const frames = []
+  const offFrame = host.onVideoFrame(jpeg => frames.push(jpeg.length))
+  fake.advance(10)
+  fake.frame({ received: fake.bridge.lifecycle.now(), captureEarliestMs: 10, ptsMs: 10, jpeg: Uint8Array.of(0xff, 0xd8, 0x01, 0xff, 0xd9) })
+  assert.deepEqual(frames, [5])
+  offFrame()
+
+  host.setSpeechProvider(provider)
+  host.notifyExternalPlayback(true, undefined, 'hello')
+  host.notifyExternalPlayback(false)
+  await host.setInputMode('user_mic')
+  // Within EchoGuard speaker tail (+20ms): STT is suppressed by external playback protection.
+  fake.advance(20)
+  fake.pcm({ received: fake.bridge.lifecycle.now(), source: 'user_mic', channels: 1, sampleRateHz: 16000, pcm: new Uint8Array(640).fill(0x3f) })
+  await new Promise(r => setImmediate(r))
+  assert.equal(sttOpened.length, 0)
+  // After tail expires (+3000ms): user_mic opens STT cleanly.
+  fake.advance(3000)
+  fake.pcm({ received: fake.bridge.lifecycle.now(), source: 'user_mic', channels: 1, sampleRateHz: 16000, pcm: new Uint8Array(640).fill(0x3f) })
+  await new Promise(r => setImmediate(r))
+  assert.ok(sttOpened.some(s => s.source === 'user_mic' && s.fmt.sampleRateHz === 16000))
+
+  fake.lifecycle({ type: 'link', link: 'rtmp', connected: false })
+  await new Promise(r => setImmediate(r))
+  await host.dispose()
 })
 
 test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync readback, guard captureMode, and run gimbal paths', async () => {
@@ -355,7 +447,10 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
     }),
     interruptMotion: () => {},
     motionMask: () => {},
-    image: async () => { throw new Error('unused') },
+    image: async () => ({
+      epoch: 'e2', captureEarliestMs: nowMs, receivedAtMs: nowMs,
+      attachment: { attachmentId: 'att-t1', mediaType: 'image/jpeg', bytes: 1024, width: 1280, height: 720 },
+    }),
     onBle(fn) { bleHandler = fn; return () => {} },
     async writeBle(bytes) {
       assert.equal(checkEdgeCall('ble.write', { bytes: b64(bytes) }, selection), true)
@@ -373,7 +468,7 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
       else if (f.cmdSet === 4 && f.cmdId === 0x14) {
         const dv = new DataView(f.payload.buffer, f.payload.byteOffset)
         yaw += dv.getInt16(0, true) / 10
-        pitch += dv.getInt16(4, true) / 10
+        pitch -= dv.getInt16(4, true) / 10
         nowMs += 50
         bleHandler(attitudeFrame(++poseSeq, yaw, pitch), 'FFF4', { epoch: 'e2', atMs: nowMs })
       }
@@ -388,7 +483,7 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
   const switched = await session.cameraControl({ captureMode: 'timelapse', allowStreamInterrupt: true }, forever())
   assert.ok(switched.applied.includes('captureMode=timelapse'))
 
-  // Read-only sync populates cameraParams cleanly.
+  // Read-only sync populates cameraParams and lists hardware-queried keys cleanly.
   const synced = await session.cameraControl({ syncParams: true }, forever())
   assert.equal(synced.status.cameraParams.shutterSpeed, '1/100')
   assert.equal(synced.status.cameraParams.iso, 400)
@@ -396,15 +491,90 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
   assert.equal(synced.status.cameraParams.isoMax, 3200)
   assert.equal(synced.status.cameraParams.productShowcase, true)
   assert.equal(synced.status.cameraParams.audioParamHex, '000102')
+  assert.deepEqual(synced.status.cameraParams.hardwareSyncedKeys, [
+    'shutterSpeed', 'iso', 'aeLock', 'isoMax', 'productShowcase', 'audioParamHex',
+  ])
 
-  // Save presets A (0,0) and B (10,0), then run smooth multi-waypoint gimbal patrol A -> B.
-  await session.gimbalSettings({ preset: { action: 'save', slot: 'A' } }, forever())
+  // Write-only camera params (zoom/ev/whiteBalance/exposureMode) are cached on ACK with verification notes,
+  // and photo/record actions emit clear confirmation notes.
+  const tuned = await session.cameraControl({ zoom: 2.5, ev: -0.7, whiteBalance: 5600, exposureMode: 'auto', action: 'photo' }, forever())
+  assert.equal(tuned.status.cameraParams.zoom, 2.5)
+  assert.equal(tuned.status.cameraParams.ev, -0.7)
+  assert.equal(tuned.status.cameraParams.whiteBalance, 5600)
+  assert.equal(tuned.status.cameraParams.exposureMode, 'auto')
+  assert.ok(tuned.notes.some(n => /02\/01 shutter ACK 0x00/.test(n)))
+  assert.ok(tuned.notes.some(n => /no DUML readback/.test(n)))
+
+  // Save presets A (0,0) and B (10,0), verify presetPoses exposure, and run smooth patrol A -> B.
+  const saveA = await session.gimbalSettings({ preset: { action: 'save', slot: 'A' } }, forever())
+  assert.deepEqual(saveA.status.presetPoses.A, { yawRelativeDeg: 0, pitchDeg: 0, rollDeg: 0 })
+  assert.ok(saveA.notes.some(n => /session memory/.test(n)))
   yaw = 10
   bleHandler(attitudeFrame(++poseSeq, yaw, pitch), 'FFF4', { epoch: 'e2', atMs: nowMs })
-  await session.gimbalSettings({ preset: { action: 'save', slot: 'B' } }, forever())
+  const saveB = await session.gimbalSettings({ preset: { action: 'save', slot: 'B' } }, forever())
+  assert.deepEqual(saveB.status.presetPoses.B, { yawRelativeDeg: 10, pitchDeg: 0, rollDeg: 0 })
+  // look() attaches current attitude alongside the frame.
+  const frameWithPose = await session.look('stable', forever())
+  assert.deepEqual(frameWithPose.attitude, { yawRelativeDeg: 10, pitchDeg: 0, rollDeg: 0, limitAxes: [] })
   const patrol = await session.runGimbalPath({ presets: ['A', 'B'], speedDegPerSec: 60, dwellMs: 10, loops: 1 }, forever())
   assert.equal(patrol.visited, 2)
   assert.equal(patrol.loopsCompleted, 1)
+  assert.equal(patrol.effectiveRateDegPerSec, 60)
   assert.ok(Math.abs(yaw - 10) <= 1.5)
+  // Smooth zero-dwell 40° nod splits evenly (20°+20°) and reports per-call effectiveRateDegPerSec=90.
+  const smoothNod = await session.runGimbalPath({
+    waypoints: [
+      { yawRelativeDeg: 10, pitchDeg: 0, dwellMs: 0 },
+      { yawRelativeDeg: 10, pitchDeg: 40, dwellMs: 0 },
+      { yawRelativeDeg: 10, pitchDeg: 0, dwellMs: 0 },
+    ],
+    speedDegPerSec: 90,
+    loops: 1,
+  }, forever())
+  assert.equal(smoothNod.effectiveRateDegPerSec, 90)
+  assert.equal(smoothNod.visited, 3)
+  assert.ok(Math.abs(pitch) <= 1.5)
+  // Multi-param cameraControl call reports already-applied fields if a later parameter is rejected.
+  let rejectFocusSingle = false
+  const origStatus = session.status()
+  assert.equal(origStatus.cameraParams.zoom, 2.5)
+  const partialRejectSession = createPocketToolsSession({
+    epoch: 'e3',
+    now: () => ({ epoch: 'e3', atMs: 1000 }),
+    status: () => ({
+      ble: 'connected', rtmp: 'streaming', control: 'ble', activeInputs: ['camera_mic'],
+      dsh: 'registered', modelLink: 'online', model: 'image', attitude: null,
+      batteryPercent: 85, temperatureC: 36, overheat: false,
+    }),
+    interruptMotion: () => {},
+    motionMask: () => {},
+    image: async () => ({
+      epoch: 'e3', captureEarliestMs: 1000, receivedAtMs: 1000,
+      attachment: { attachmentId: 'att-e3', mediaType: 'image/jpeg', bytes: 1024, width: 1280, height: 720 },
+    }),
+    onBle(fn) { rejectFocusSingle = fn; return () => {} },
+    async writeBle(bytes) {
+      const f = decodeDuml(bytes)
+      if (f.cmdSet === 2 && f.cmdId === 0xa5) {
+        rejectFocusSingle(encodeDuml({ sender: f.receiver, receiver: 2, seq: f.seq, flags: 0x80, cmdSet: f.cmdSet, cmdId: f.cmdId, payload: Uint8Array.of(0x00, 0x01, 0x00, 0x00) }))
+        return
+      }
+      const statusCode = (f.cmdSet === 2 && (f.cmdId === 0x24 || f.cmdId === 0x1e)) ? 0xe3 : 0x00
+      rejectFocusSingle(encodeDuml({ sender: f.receiver, receiver: 2, seq: f.seq, flags: 0x80, cmdSet: f.cmdSet, cmdId: f.cmdId, payload: Uint8Array.of(statusCode) }))
+    },
+  }, { execute: true, riskConfirmed: true })
+  await assert.rejects(
+    partialRejectSession.cameraControl({ zoom: 1.0, focusMode: 'single', ev: 0 }, forever()),
+    /0xe3.*此前已生效: zoom=1\.0x/,
+  )
+  assert.equal(partialRejectSession.status().cameraParams.zoom, 1.0)
+  // When ActiveTrack 6.0 is active, 0xe3 on manual exposure / AF-S / productShowcase suggests stopping tracking first.
+  await partialRejectSession.trackSubject({ action: 'start', centerX: 0.5, centerY: 0.5, width: 0.3, height: 0.4 }, forever())
+  await assert.rejects(
+    partialRejectSession.cameraControl({ exposureMode: 'manual' }, forever()),
+    /0xe3.*ActiveTrack 6\.0 正在锁定中.*pocket_track_subject/,
+  )
+  partialRejectSession.dispose()
+
   session.dispose()
 })

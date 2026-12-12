@@ -81,7 +81,7 @@ test('unsupported arguments and cancelled moves never enter the controller', asy
   const move = tools.get('pocket_move_gimbal')
   await assert.rejects(move.execute({ ...delta, yaw_delta_deg: Infinity }, { signal }), /finite/)
   await assert.rejects(move.execute(delta, { signal: cancelled }), { name: 'AbortError' })
-  await assert.rejects(tools.get('pocket_recenter').execute({ mode: 'raw' }, { signal }), /center or selfie/)
+  await assert.rejects(tools.get('pocket_recenter').execute({ mode: 'raw' }, { signal }), /center, selfie/)
   await assert.rejects(tools.get('pocket_zoom').execute({ x: 0.8, y: 0.1, width: 0.5, height: 0.5 }, { signal }), /normalized ROI/)
   await assert.rejects(tools.get('pocket_gimbal_settings').execute({}, { signal }), /Specify at least one/)
   await assert.rejects(tools.get('pocket_gimbal_settings').execute({ mode: 'bogus' }, { signal }), /Invalid gimbal mode/)
@@ -220,4 +220,102 @@ test('pocket_zoom forwards validated ROI parameters and renders attachment clean
   const z = await tools.get('pocket_zoom').execute({ x: 0.2, y: 0.25, width: 0.5, height: 0.4 }, { signal })
   assert.deepEqual(zoomed, { x: 0.2, y: 0.25, width: 0.5, height: 0.4 })
   assert.deepEqual(tools.get('pocket_zoom').output.render({}, z)[1], { type: 'image', attachment: frame.attachment })
+})
+
+test('pocket_move_gimbal supports roll, absolute targeting, timed velocity, and extended recenter/path options', async () => {
+  const calls = []
+  const session = {
+    epoch: settled.epoch,
+    async move(yaw, pitch, _s, speedDps, opts) { calls.push(['rel', yaw, pitch, speedDps, opts]); return { settled, frame } },
+    async moveAbsolute(target) { calls.push(['abs', target]); return { settled, frame } },
+    async moveVelocity(vel) { calls.push(['vel', vel]); return { settled, frame } },
+    async recenter(mode) { calls.push(['recenter', mode]); return { rtmp: 'streaming' } },
+    async runGimbalPath(input) { calls.push(['path', input]); return { applied: [], visited: 1, loopsCompleted: 1, status: { rtmp: 'streaming' } } },
+  }
+  const tools = load(session)
+  const move = tools.get('pocket_move_gimbal')
+  await move.execute({ yaw_delta_deg: 120, pitch_delta_deg: -45, roll_delta_deg: 15, speed_preset: 'fast' }, { signal })
+  await move.execute({ target_yaw_relative_deg: -210, target_pitch_deg: 100, target_roll_deg: 10, speed_deg_per_sec: 40 }, { signal })
+  await move.execute({ velocity_yaw_dps: 30, velocity_pitch_dps: -10, duration_ms: 1200 }, { signal })
+  await tools.get('pocket_recenter').execute({ mode: 'roll_only' }, { signal })
+  await tools.get('pocket_gimbal_path').execute({ waypoints: [{ yaw_relative_deg: -180, pitch_deg: -60, roll_deg: 20 }] }, { signal })
+
+  assert.deepEqual(calls, [
+    ['rel', 120, -45, 60, { rollDeltaDeg: 15 }],
+    ['abs', { yawRelativeDeg: -210, pitchDeg: 100, rollDeg: 10, speedDegPerSec: 40 }],
+    ['vel', { yawDps: 30, pitchDps: -10, rollDps: 0, durationMs: 1200 }],
+    ['recenter', 'roll_only'],
+    ['path', { waypoints: [{ yawRelativeDeg: -180, pitchDeg: -60, rollDeg: 20 }] }],
+  ])
+
+  for (const bad of [
+    {},
+    { yaw_delta_deg: 10, target_yaw_relative_deg: 20 },
+    { velocity_yaw_dps: 10, duration_ms: 500, speed_deg_per_sec: 20 },
+    { yaw_delta_deg: 250, pitch_delta_deg: 0 },
+    { target_yaw_relative_deg: 90 },
+    { target_pitch_deg: -80 },
+    { target_pitch_deg: 130 },
+    { velocity_yaw_dps: 80, velocity_pitch_dps: 80, duration_ms: 500 },
+  ]) {
+    await assert.rejects(move.execute(bad, { signal }))
+  }
+  const st = await load().get('pocket_status').execute({}, { signal })
+  assert.equal(st.gimbalLimits.relativeDeltaDeg.yaw, 240)
+  assert.deepEqual(st.gimbalLimits.hardwareControllableDeg.pan, [-235, 58])
+  assert.deepEqual(st.gimbalLimits.hardwareControllableDeg.tilt, [-70, 120])
+})
+
+test('apply optionally registers static systemPrompt section with Pocket 3 form factor, visual centering rule, bounds, and guardrails', () => {
+  const sections = []
+  const tools = new Map()
+  const ctx = {
+    tools: { register: t => tools.set(t.name, t) },
+    openpocket: { session: () => undefined },
+    inject(deps, cb) {
+      assert.deepEqual(deps, ['systemPrompt'])
+      cb({
+        systemPrompt: { section: spec => { sections.push(spec); return () => {} } },
+        effect: fn => fn(),
+      })
+    },
+  }
+  apply(ctx)
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].name, 'dsh-openpocket')
+  assert.equal(sections[0].interpolate, false)
+  const p1 = sections[0].text({ agent: { id: 'live' } })
+  const p2 = sections[0].text({ agent: { id: 'other' } })
+  // Static across calls so gimbal pose jitter never triggers repeated system-prompt appends.
+  assert.equal(p1, p2)
+  assert.match(p1, /手掌大小|三轴云台相机/)
+  assert.match(p1, /80°.*48°/)
+  assert.match(p1, /不做水平镜像/)
+  assert.match(p1, /yaw_delta_deg < 0/)
+  assert.match(p1, /\-235°.*\+58°/)
+  assert.match(p1, /\-70°.*\+120°/)
+  assert.match(p1, /肉轴/)
+  assert.match(p1, /bash sleep/)
+  for (const toolName of [
+    'pocket_status', 'pocket_look', 'pocket_zoom', 'pocket_compare_frames', 'pocket_privacy_pause',
+    'pocket_move_gimbal', 'pocket_stop_gimbal', 'pocket_gimbal_path', 'pocket_recenter',
+    'pocket_gimbal_settings', 'pocket_camera_control', 'pocket_track_subject',
+  ]) {
+    assert.match(p1, new RegExp(toolName))
+  }
+  // Key tool schema clarity checks from live model feedback.
+  const trackDesc = tools.get('pocket_track_subject').description
+  assert.doesNotMatch(trackDesc, /02\/89|02\/A6|02\/A5/)
+  assert.match(trackDesc, /auto-?tighten|tightens/i)
+  assert.match(trackDesc, /tracking=locked.*tracking=sent.*tracking=stopped.*tracking=idle/s)
+  const camDesc = tools.get('pocket_camera_control').description
+  assert.match(camDesc, /0xd9/)
+  assert.match(camDesc, /Mutually exclusive while ActiveTrack 6\.0 is locked.*exposure_mode="manual"/s)
+  assert.match(trackDesc, /exposure_mode="manual".*0xe3/)
+  const moveProps = tools.get('pocket_move_gimbal').parameters.properties
+  assert.match(moveProps.yaw_delta_deg.description, /Mode 1 relative/)
+  assert.match(moveProps.target_yaw_relative_deg.description, /Mode 2 absolute/)
+  assert.match(moveProps.velocity_yaw_dps.description, /Mode 3 velocity/)
+  const wpProps = tools.get('pocket_gimbal_path').parameters.properties.waypoints.items.properties
+  assert.ok(wpProps.yaw_relative_deg.description && wpProps.pitch_deg.description && wpProps.dwell_ms.description)
 })

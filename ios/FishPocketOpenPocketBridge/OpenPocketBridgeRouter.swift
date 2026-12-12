@@ -10,6 +10,7 @@ final class FishPocketBridge: @unchecked Sendable {
     private let montageQueue = DispatchQueue(label:"openpocket.montage")
     private let q = DispatchQueue(label:"openpocket.ipc"), epoch = UUID().uuidString
     private let deviceID:String?, address:String?, expectedPeer:String?, delay:Double?
+    private let previewOwner = UUID()
     private var token:String, input:Int32, output:Int32
     private let display: ([String:Any])->Void
     private var reader: DispatchSourceRead?, writer: DispatchSourceWrite?, deadline: DispatchSourceTimer?
@@ -20,7 +21,7 @@ final class FishPocketBridge: @unchecked Sendable {
     private lazy var audio = PocketAudio { [weak self] name,data in self?.event(name,data) }
     private lazy var media: PocketMedia? = {
         guard let address else { return nil }
-        return PocketMedia(address:address,expectedPeer:expectedPeer,maximumDelayMs:delay) { [weak self] name,data in self?.event(name,data) }
+        return PocketMedia(address:address,expectedPeer:expectedPeer,maximumDelayMs:delay,previewOwner:previewOwner) { [weak self] name,data in self?.event(name,data) }
     }()
 
     static func embedded(deviceID:String?, address:String?, expectedPeer:String? = nil, maximumDelayMs:Double? = nil,
@@ -58,7 +59,16 @@ final class FishPocketBridge: @unchecked Sendable {
             if (!s.active && Self.mono()-start > 5000) || s.pending.values.contains(where:{$0.expires < Self.wall()}) { s.shutdown() }
         }
         deadline=timer;timer.resume()
-        if selected { lifecycle = PocketLifecycle { [weak self] data in self?.event("lifecycle", data) } }
+        if selected {
+            #if os(iOS)
+            PocketNativePreviewBus.shared.beginSession(previewOwner)
+            #endif
+            lifecycle = PocketLifecycle(onBackgroundChange: { [weak self] bg in
+                self?.media?.setBackgrounded(bg)
+            }, onThermalChange: { [weak self] level in
+                self?.media?.setThermalThrottled(level == "serious" || level == "critical")
+            }) { [weak self] data in self?.event("lifecycle", data) }
+        }
     }
     private static func wall()->Int64 { Int64(Date().timeIntervalSince1970*1000) }
     private static func mono()->Double { PocketClock.now() }
@@ -79,7 +89,9 @@ final class FishPocketBridge: @unchecked Sendable {
         }
     }
     func event(_ name:String,_ data:[String:Any]) {
-        let item = PocketMediaEvent(name:name,data:data,at:Self.mono())
+        var fields = data
+        let at = fields.removeValue(forKey:"sourceAtMs") as? Double ?? Self.mono()
+        let item = PocketMediaEvent(name:name,data:fields,at:at)
         if ["frame","camera","mic"].contains(name) {
             if mediaEvents.offer(item) { q.async { self.drainMedia() } }
         } else {
@@ -141,8 +153,12 @@ final class FishPocketBridge: @unchecked Sendable {
         guard obj["epoch"] as? String == epoch,
               let expires=obj["expires"] as? Int64,expires>=now,expires<=now+30000 else {shutdown();return}
         if obj["kind"] as? String == "ping" {
-            guard let probe=obj["probe"] as? String, UUID(uuidString:probe) != nil else {shutdown();return}
-            packet(["kind":"pong","epoch":epoch,"probe":probe,"atMs":Self.mono(),"expires":now+10000]);return
+            var reply:[String:Any] = ["kind":"pong","epoch":epoch,"atMs":Self.mono(),"expires":now+10000]
+            if let probeValue = obj["probe"], !(probeValue is NSNull) {
+                guard let probe = probeValue as? String, UUID(uuidString:probe) != nil else {shutdown();return}
+                reply["probe"] = probe
+            }
+            packet(reply);return
         }
         guard let id=obj["id"] as? Int,id>0 else {shutdown();return}
         if obj["kind"] as? String == "cancel" {
@@ -205,6 +221,11 @@ final class FishPocketBridge: @unchecked Sendable {
             }
         case "display.update":
             guard let v=args["view"] as? [String:Any] else{reply(.failure(BridgeFault.rejected));return}
+            let state = v["rtmp"] as? String
+            let paused = v["privacyPaused"] as? Bool != false || (state != "streaming" && state != "listening")
+            let now = Self.mono()
+            mediaEvents.setPaused(paused, now:now)
+            media?.setPreviewEnabled(!paused && state == "streaming", now:now)
             DispatchQueue.main.async {self.display(v)};reply(.success(true))
         default:reply(.failure(BridgeFault.rejected))
         }
@@ -220,8 +241,8 @@ final class FishPocketBridge: @unchecked Sendable {
         case 4:return a.count==34 && a.suffix(2).elementsEqual([0,0])
         case 5:
             let staCoords: Set<Int> = [
-                0x0001,0x0081,0x0088,0x0414,0x044c,0x0450,
-                0x0201,0x0202,0x021e,0x0224,0x0228,0x0229,0x022a,0x022b,0x022c,0x022e,
+                0x0001,0x0081,0x0088,0x040c,0x0414,0x044c,0x0450,
+                0x0201,0x0202,0x0212,0x021e,0x0224,0x0228,0x0229,0x022a,0x022b,0x022c,0x022e,
                 0x0242,0x0246,0x024a,0x0268,0x0269,0x028e,0x02a0,0x02a5,0x02a6,0x02b8,0x02e1,0x02ff,0x0879,
             ]
             guard a.count>=33,let f=Frame(Array(a.dropFirst(20))),staCoords.contains(f.coordinate) else{return false}
@@ -236,9 +257,20 @@ final class FishPocketBridge: @unchecked Sendable {
     }
     private func releaseDevices() {
         ble.close()
-        if deviceID != nil { media?.close(); audio.close() }
+        if deviceID != nil {
+            let now = Self.mono()
+            mediaEvents.setPaused(true, now:now)
+            endPreview()
+            media?.close()
+            audio.close()
+        }
     }
-    func close(){q.async{self.shutdown()}}
+    private func endPreview() {
+        #if os(iOS)
+        PocketNativePreviewBus.shared.endSession(previewOwner)
+        #endif
+    }
+    func close(){endPreview();q.async{self.shutdown()}}
     private func shutdown(){
         guard !closed else{return};closed=true;token="";pending=[:];received=Data();outgoing=Data()
         lifecycle?.close(); lifecycle = nil

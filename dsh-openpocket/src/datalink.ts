@@ -100,6 +100,8 @@ export function parseDatagram(data: Uint8Array) {
 
 interface PendingTx {
   raw: Uint8Array
+  owner: AbortSignal
+  detach?: () => void
   sentAt: number
   retries: number
   cmdSet?: number
@@ -135,13 +137,21 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
   let lastResyncAt = -Infinity
   let onReceive = receive
   const unacked = new Map<number, PendingTx>()
+  function retire(seq: number) {
+    unacked.get(seq)?.detach?.()
+    unacked.delete(seq)
+  }
+  function retireAll() {
+    for (const seq of unacked.keys()) retire(seq)
+  }
   let lastLoggedPeer = -1, lastLoggedNak = -1, lastPeerLogMs = -Infinity, peerLogCount = 0
   let rxReplyLogCount = 0, txErrLogCount = 0, identityReplyCount = 0, lastIdentityPollSeq = -1
+  let ackSendFailures = 0
   const close = () => {
     if (!closing) {
       stage = 'closed'; lifetime.abort(); clearInterval(keepalive); clearInterval(retryHandshake); clearTimeout(resyncTimer)
       resyncing?.reject(new Error('STA link closed')); resyncing = undefined
-      unacked.clear()
+      retireAll()
       off?.(); parent.removeEventListener('abort', fail)
       closing = Promise.resolve().then(() => socket.close())
     }
@@ -156,6 +166,8 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     if (wasReady) lost()
   }
   let txChain: Promise<void> = Promise.resolve()
+  // A co-located peer can acknowledge DUML before socket.send has resolved.
+  let inflight: { cmdSet: number; cmdId: number; seq: number; receiver: number; acknowledged: boolean } | undefined
   function isPermanentSendError(error: unknown) {
     if (!(error instanceof Error)) return false
     const code = (error as { code?: unknown }).code
@@ -179,7 +191,24 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
   async function send(data: Uint8Array, s = signal) {
     s.throwIfAborted()
     const bounded = AbortSignal.any([s, signal, AbortSignal.timeout(3000)])
-    await untilAbort(socket.send(data, bounded), bounded)
+    try { await untilAbort(socket.send(data, bounded), bounded) }
+    catch (error) {
+      // untilAbort uses a generic error. Preserve the cancellation or timeout here,
+      // since it determines whether this UDP slot remains safe to reuse.
+      bounded.throwIfAborted()
+      throw error
+    }
+  }
+  function sendKeepaliveAck() {
+    if (signal.aborted || stage === 'closed') return
+    void send(ackPacket(id, rx2, rx3, peer, lastTx)).then(() => {
+      ackSendFailures = 0
+    }, error => {
+      if (signal.aborted || stage === 'closed') return
+      ackSendFailures++
+      recordTxError(error, 'ack')
+      if (isPermanentSendError(error) || ackSendFailures >= 5) fail()
+    })
   }
   function preparePacket(frame: Uint8Array) {
     const seq = (lastTx + 8) & 65535
@@ -190,14 +219,14 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     return { seq, counter: c, raw: commandPacket(id, seq, peer, c, frame) }
   }
   function sendCommand(frame: Uint8Array, s = signal, recordTx = true): Promise<void> {
+    const txSessionId = id
     const run = async () => {
-      if (signal.aborted || (stage !== 'ready' && stage !== 'identity')) {
+      if (signal.aborted || txSessionId !== id || (stage !== 'ready' && stage !== 'identity')) {
         throw new Error('Verified STA session unavailable')
       }
       s.throwIfAborted()
       let meta: { cmdSet: number; cmdId: number; seq: number; receiver: number; flags: number } | undefined
       try { meta = decodeDuml(frame) } catch { /* opaque frame */ }
-      const txSessionId = id
       const built = preparePacket(frame)
       if (recordTx) {
         trace?.({
@@ -208,40 +237,72 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
           },
         })
       }
+      inflight = meta ? { ...meta, acknowledged: false } : undefined
+      let acknowledged = false
+      let sendFailure: { reason: unknown } | undefined
       try {
         await send(built.raw, s)
       } catch (error) {
-        // Do not advance lastTx/counter or enqueue into unacked when the local bridge/OS
-        // rejected or aborted transmission before bytes entered the wire, otherwise a single
-        // rejected command opens a permanent sequence hole and collapses the STA session.
+        // A local rejection consumes no slot. On cancellation or transport timeout,
+        // delivery is uncertain. An ACK can even precede a failed IPC completion.
         recordTxError(error, meta ? hexCmd(meta.cmdSet, meta.cmdId) : undefined, built.seq)
-        throw error
+        const timedOut = error instanceof Error && error.name === 'TimeoutError'
+        const delivered = inflight?.acknowledged || ((peer - built.seq) & 65535) < 32768
+        if (s === signal || signal.aborted || txSessionId !== id || (!s.aborted && !timedOut && !delivered)) throw error
+        sendFailure = { reason: error }
+      } finally {
+        acknowledged = inflight?.acknowledged === true
+        inflight = undefined
       }
-      if (id !== txSessionId || signal.aborted || stage === 'closed') return
+      // Closing the session aborts its lifetime signal, including while send() is pending.
+      if (id !== txSessionId || signal.aborted) return
       lastTx = built.seq
       counter = built.counter
       const alreadyAcked = ((peer - built.seq) & 65535) < 32768
       if (peer === lastTx) lastPeerProgressMs = performance.now()
-      if (alreadyAcked) return
+      if (alreadyAcked || acknowledged) {
+        if (sendFailure) throw sendFailure.reason
+        return s.throwIfAborted()
+      }
       if (unacked.size >= 16) {
         // Never evict the head-of-window entry blocking Pocket 3's in-order receive window.
         // Drop redundant periodic 00/81 identity replies first; otherwise keep head intact.
         let evicted = false
         for (const [seqKey, entry] of unacked) {
           if (entry.cmdSet === 0 && entry.cmdId === 0x81) {
-            unacked.delete(seqKey); evicted = true; break
+            retire(seqKey); evicted = true; break
           }
         }
         if (!evicted) {
           const keys = [...unacked.keys()]
-          if (keys.length > 1) unacked.delete(keys[keys.length - 1])
+          if (keys.length > 1) retire(keys[keys.length - 1])
         }
       }
       if (unacked.size === 0) lastPeerProgressMs = performance.now()
-      unacked.set(built.seq, {
-        raw: built.raw, sentAt: performance.now(), retries: 0,
+      const entry: PendingTx = {
+        raw: built.raw, owner: s, sentAt: performance.now(), retries: 0,
         cmdSet: meta?.cmdSet, cmdId: meta?.cmdId, dSeq: meta?.seq, rcv: meta?.receiver,
-      })
+      }
+      unacked.set(built.seq, entry)
+      if (s === signal) return
+      // The camera expects consecutive UDP slots. Never retry a cancelled command, and
+      // never skip its slot either. A read-only version query can fill a missing slot
+      // without moving the gimbal or applying a stale camera setting.
+      const cancel = () => {
+        if (signal.aborted || id !== txSessionId || unacked.get(built.seq) !== entry) return
+        const seq = meta?.seq ?? built.seq
+        const query = buildCommand({ kind: 'readCameraVersion' }, seq)
+        const raw = commandPacket(id, built.seq, peer, built.counter, query)
+        unacked.set(built.seq, { raw, owner: signal, sentAt: performance.now(), retries: 0,
+          cmdSet: 0, cmdId: 1, dSeq: seq, rcv: 1 })
+        void send(raw).catch(error => recordTxError(error, '00/01', built.seq))
+      }
+      if (s.aborted || sendFailure) {
+        cancel()
+        throw sendFailure?.reason ?? s.reason
+      }
+      entry.detach = () => s.removeEventListener('abort', cancel)
+      s.addEventListener('abort', cancel, { once: true })
     }
     const next = txChain.then(run, run)
     txChain = next.then(() => {}, () => {})
@@ -251,7 +312,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     if ((stage !== 'ready' && stage !== 'identity') || signal.aborted || !unacked.size) return
     const now = performance.now()
     for (const [udpSeq, entry] of unacked) {
-      if (entry.retries >= 12) { unacked.delete(udpSeq); continue }
+      if (entry.retries >= 12) { retire(udpSeq); continue }
       const minAge = entry.retries < 3 ? (urgent ? 60 : 180) : entry.retries < 6 ? 150 : 300
       if (now - entry.sentAt < minAge) continue
       entry.retries++
@@ -266,8 +327,9 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
         },
       })
       const cmdLabel = entry.cmdSet !== undefined && entry.cmdId !== undefined ? hexCmd(entry.cmdSet, entry.cmdId) : undefined
-      void send(entry.raw).catch(error => {
-        if (isPermanentSendError(error)) unacked.delete(udpSeq)
+      void send(entry.raw, entry.owner).catch(error => {
+        if (unacked.get(udpSeq) !== entry || entry.owner.aborted) return
+        if (isPermanentSendError(error)) retire(udpSeq)
         recordTxError(error, cmdLabel, udpSeq)
       })
     }
@@ -294,7 +356,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     rx2 = 8; rx3 = 8; peer = 8; lastTx = 8; counter = 0
     hasRx2 = false; hasRx3 = false; nextAckMs = -Infinity
     lastIdentityPollSeq = -1; lastLoggedPeer = -1; lastLoggedNak = -1
-    unacked.clear()
+    retireAll()
     stage = 'handshake'
     clearInterval(retryHandshake)
     clearTimeout(resyncTimer)
@@ -309,6 +371,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
   function incoming(data: Uint8Array, received?: Stamp) {
     const d = parseDatagram(data)
     if (!d || d.session !== id || signal.aborted) return
+    ackSendFailures = 0
     if (d.baseKind === 0) {
       if (stage !== 'handshake' || d.seq !== 0) return
       if (d.content.length !== 1 || d.content[0] !== 1) { fail(); return }
@@ -325,7 +388,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
       peer = d.peer
       if (peer !== prevPeer) lastPeerProgressMs = performance.now()
       for (const udpSeq of [...unacked.keys()]) {
-        if (((peer - udpSeq) & 65535) < 32768) unacked.delete(udpSeq)
+        if (((peer - udpSeq) & 65535) < 32768) retire(udpSeq)
       }
       if (peer === lastTx) lastPeerProgressMs = performance.now()
       const nak = d.nakBits ?? 0
@@ -354,9 +417,11 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     if ([1, 3, 5].includes(d.baseKind)) {
       // Each UDP delivery is independent. A discarded fragment cannot be joined to a later datagram.
       for (const f of new DumlStream().push(d.content)) {
-        if ((f.flags & 0x80) !== 0) {
+        if (f.version === 1 && f.receiver === 2 && (f.flags & 0x80) !== 0) {
+          if (inflight?.receiver === f.sender && inflight.cmdSet === f.cmdSet &&
+              inflight.cmdId === f.cmdId && inflight.seq === f.seq) inflight.acknowledged = true
           for (const [udpSeq, entry] of unacked) {
-            if (entry.cmdSet === f.cmdSet && entry.cmdId === f.cmdId && entry.dSeq === f.seq) unacked.delete(udpSeq)
+            if (entry.rcv === f.sender && entry.cmdSet === f.cmdSet && entry.cmdId === f.cmdId && entry.dSeq === f.seq) retire(udpSeq)
           }
         }
         if (stage === 'identity' && f.version === 1 && f.sender === 1 && f.receiver === 2 && f.cmdSet === 0 &&
@@ -386,7 +451,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
                 retransmitPending(false)
                 if (nowTick >= nextAckMs) {
                   nextAckMs = nowTick + 80
-                  void send(ackPacket(id, rx2, rx3, peer, lastTx)).catch(fail)
+                  sendKeepaliveAck()
                 }
               }
             }, 100)
@@ -431,7 +496,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     const now = performance.now()
     if ((now >= nextAckMs || (rx3Advanced && now >= nextAckMs - 60)) && !signal.aborted) {
       nextAckMs = now + 80
-      void send(ackPacket(id, rx2, rx3, peer, lastTx)).catch(fail)
+      sendKeepaliveAck()
     }
   }
   try {

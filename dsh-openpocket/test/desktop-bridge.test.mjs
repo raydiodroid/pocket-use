@@ -177,7 +177,7 @@ test('delayed BLE control notifications retain original time and epoch; stale RT
 test('Gate anonymous pipe handshake, FFF5 channel, explicit ARM/write ACK and process loss',async()=>{
   const backend=nativeMemory(),child=new EventEmitter(),commands=[]
   child.stdout=new PassThrough();child.stdin=new PassThrough();child.kill=()=>{}
-  const picked={...root,deviceId:'29A3B984-88A5-45CE-B16E-775090FBB244'}
+  const picked={...root,deviceId:'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'}
   const frame=buildCommand({kind:'angle',yawDeg:5,pitchDeg:0},19)
   child.stdin.on('data',bytes=>{
     const cmd=bytes.toString().trim()

@@ -1,8 +1,28 @@
-import { boundedAngle, motionLimits } from './commands.js'
-import type { ApprovedCommand, Attitude, CameraControlCommand, ReadCommand } from './commands.js'
+import { activeLimitAxes, boundedAngle, motionLimits } from './commands.js'
+import type { ApprovedCommand, Attitude, CameraControlCommand, GimbalLimitAxis, ReadCommand } from './commands.js'
 
 export interface Pose extends Attitude { atMs: number }
 export type Motion = Exclude<ApprovedCommand, ReadCommand | CameraControlCommand>
+
+export interface GimbalLimitDetail {
+  axes: readonly GimbalLimitAxis[]
+  yawRelativeDeg: number
+  pitchDeg: number
+  rollDeg: number
+  requested?: { yawDeg: number; pitchDeg: number; rollDeg: number }
+  moved?: { yawDeg: number; pitchDeg: number; rollDeg: number }
+  guidance: string
+}
+
+const round1 = (value: number) => {
+  const rounded = Math.round(value * 10) / 10
+  return rounded === 0 ? 0 : rounded
+}
+
+export function levelPitchDeg(p: Pick<Attitude, 'pitchDeg' | 'i16At20Deg'>): number {
+  const raw = p.i16At20Deg !== undefined ? round1(-p.i16At20Deg) : round1(p.pitchDeg)
+  return raw === 0 ? 0 : raw
+}
 
 const failures = {
   missing: 'Fresh 04/05 telemetry required',
@@ -25,17 +45,75 @@ const failures = {
 export class GimbalFault extends Error {
   readonly code: keyof typeof failures
   readonly status?: number
-  constructor(code: keyof typeof failures, status?: number) {
-    super(failures[code])
+  readonly limitDetail?: GimbalLimitDetail
+  constructor(
+    code: keyof typeof failures,
+    status?: number,
+    detail?: { message?: string; limitDetail?: GimbalLimitDetail },
+  ) {
+    super(detail?.message ?? failures[code])
     this.code = code
     if (typeof status === 'number' && Number.isInteger(status) && status >= 0 && status <= 255) this.status = status
+    if (detail?.limitDetail) this.limitDetail = detail.limitDetail
   }
+}
+
+export function makeLimitFault(
+  p: Pose,
+  requested?: { yawDeg: number; pitchDeg: number; rollDeg: number },
+  origin?: Pose,
+): GimbalFault {
+  const axes = activeLimitAxes(p)
+  const yawRelativeDeg = round1(p.yawRelativeDeg)
+  const pitchDeg = levelPitchDeg(p)
+  const rollDeg = round1(p.rollDeg)
+  const moved = origin
+    ? {
+        yawDeg: round1(angleDifference(p.yawRelativeDeg, origin.yawRelativeDeg)),
+        pitchDeg: round1(pitchDeg - levelPitchDeg(origin)),
+        rollDeg: round1(angleDifference(p.rollDeg, origin.rollDeg)),
+      }
+    : undefined
+  const hints: string[] = []
+  if (axes.includes('yaw')) {
+    hints.push(yawRelativeDeg >= 0
+      ? 'yaw 已到左侧机械限位（可向右退回：pocket_move_gimbal 用正值 +yaw_delta_deg，或设更小的 target_yaw_relative_deg）'
+      : 'yaw 已到右侧机械限位（可向左退回：pocket_move_gimbal 用负值 -yaw_delta_deg，或设更大的 target_yaw_relative_deg）')
+  }
+  if (axes.includes('pitch')) {
+    hints.push(pitchDeg >= 0
+      ? 'pitch 已到上仰机械限位（可向下俯退回：pocket_move_gimbal 用负值 -pitch_delta_deg，或设更小的 target_pitch_deg）'
+      : 'pitch 已到下俯机械限位（可向上仰退回：pocket_move_gimbal 用正值 +pitch_delta_deg，或设更大的 target_pitch_deg）')
+  }
+  if (axes.includes('roll')) {
+    hints.push(rollDeg >= 0
+      ? 'roll 已到正限位（可向负方向 -roll_delta_deg 退回）'
+      : 'roll 已到负限位（可向正方向 +roll_delta_deg 退回）')
+  }
+  const guidance = (hints.length ? hints.join('；') + '。' : '云台已触发机械限位。') +
+    'Pocket 3 已自动停转保护，可向反方向转动、调用 pocket_recenter 或 pocket_look。'
+  const axesLabel = axes.length ? axes.join('+') : 'unspecified'
+  const movedSummary = moved
+    ? ` (moved yaw=${moved.yawDeg}°, pitch=${moved.pitchDeg}°, roll=${moved.rollDeg}°)`
+    : ''
+  return new GimbalFault('limit', undefined, {
+    message: `${failures.limit} [axes=${axesLabel}; pose yawRel=${yawRelativeDeg}°, pitch=${pitchDeg}°, roll=${rollDeg}°${movedSummary}; ${guidance}]`,
+    limitDetail: {
+      axes,
+      yawRelativeDeg,
+      pitchDeg,
+      rollDeg,
+      ...(requested ? { requested } : {}),
+      ...(moved ? { moved } : {}),
+      guidance,
+    },
+  })
 }
 
 /** Operator feedback is built exclusively from registered operations and bounded status bytes. */
 export function manualFailure(error: unknown, command: Motion, route: 'sta'|'ble'): string {
   const channel = route === 'sta' ? 'STA UDP:9004' : 'BLE'
-  const operation = command.kind === 'recenter' ? '04/4C' : '04/14'
+  const operation = command.kind === 'recenter' ? '04/4C' : command.kind === 'gimbalVelocity' ? '04/0C' : '04/14'
   const retry = route === 'ble' ? '可停播后改选 STA UDP:9004 通道重试。' : '请核对发布者地址和相机状态。'
   if (!(error instanceof GimbalFault)) return '云台动作未获确认。请检查控制通道与相机状态。'
   switch (error.code) {
@@ -44,7 +122,14 @@ export function manualFailure(error: unknown, command: Motion, route: 'sta'|'ble
         (route === 'ble' ? 'BLE 通道在直播中可能不推送姿态，请停播后改选 STA UDP:9004 通道重试。' : '请检查相机是否持续通过 STA UDP:9004 上报姿态。')
     case 'motor': return '云台电机未就绪（motor_ready=false）。请检查机身，待电机就绪后重试。'
     case 'blocked': return '04/05 报告云台堵转。请清除阻挡并核对机身状态。'
-    case 'limit': return '04/05 报告云台已到限位，可向反方向转动或点击「回中」恢复。'
+    case 'limit': {
+      const detail = error.limitDetail
+      if (detail) {
+        const axisNames = detail.axes.map(a => a === 'yaw' ? '水平(yaw)' : a === 'pitch' ? '俯仰(pitch)' : '横滚(roll)').join('、')
+        return `04/05 报告${axisNames || '云台'}已到达物理限位（当前 yaw=${detail.yawRelativeDeg}°, pitch=${detail.pitchDeg}°, roll=${detail.rollDeg}°），机身已自动保护停转，可向反方向转动或点击「回中」恢复。`
+      }
+      return '04/05 报告云台已到限位，可向反方向转动或点击「回中」恢复。'
+    }
     case 'reset': return '云台正在复位。请等 04/05 复位标志清除后重试。'
     case 'busy': return '上一次云台动作仍在执行，请等待其完成。'
     case 'throttle': return '云台动作间隔过短，请稍后重试。'
@@ -62,6 +147,20 @@ export function angleDifference(a: number, b: number): number {
   return ((a - b + 540) % 360 + 360) % 360 - 180
 }
 
+/** Pocket 3 physical pan travel relative to handle is [-235°, +58°], with an impassable
+ * mechanical dead-zone across (+58°, +125°). Unwrap angles > +125° into (-235°, -180°]
+ * so targeting -180° from 0.1° travels linearly (-180.1°) instead of wrapping into +58°. */
+export function normalizeYawTravel(deg: number): number {
+  let v = ((deg + 180) % 360 + 360) % 360 - 180
+  if (deg <= -180 && deg >= -235) return deg
+  if (v > 125) v -= 360
+  return v
+}
+
+export function yawDeltaWithinTravel(targetYawRel: number, currentYawRel: number): number {
+  return normalizeYawTravel(targetYawRel) - normalizeYawTravel(currentYawRel)
+}
+
 // On Pocket 3 (01.07.05.01), 04/05 payload[6] bit 1 stays 0 even when actively
 // stabilizing during livestream. Enforce real fault bits (blocked/limit/resetting)
 // plus ACK and post-motion 04/05 displacement verification instead.
@@ -71,7 +170,7 @@ export function unsafePose(p: Pose) {
 
 export function poseFault(p: Pose) {
   if (p.blocked) return new GimbalFault('blocked')
-  if (p.limit) return new GimbalFault('limit')
+  if (p.limit) return makeLimitFault(p)
 }
 
 /** Check whether starting `command` from `p` is blocked or pushing further into an active axis limit.
@@ -80,26 +179,33 @@ export function motionPoseFault(p: Pose, command: Motion): GimbalFault | undefin
   if (p.blocked) return new GimbalFault('blocked')
   if (!p.limit) return undefined
   if (command.kind === 'recenter') return undefined
+  const req = command.kind === 'angle'
+    ? { yawDeg: command.yawDeg, pitchDeg: command.pitchDeg, rollDeg: command.rollDeg ?? 0 }
+    : command.kind === 'gimbalVelocity' && command.enable
+      ? { yawDeg: command.yawDps, pitchDeg: command.pitchDps, rollDeg: command.rollDps ?? 0 }
+      : { yawDeg: 0, pitchDeg: 0, rollDeg: 0 }
+  if (req.yawDeg === 0 && req.pitchDeg === 0 && req.rollDeg === 0) return undefined
   const yawLimit = p.yawLimit ?? p.limit
   const pitchLimit = p.pitchLimit ?? p.limit
   const rollLimit = p.rollLimit ?? false
-  if (rollLimit) return new GimbalFault('limit')
-  // Pocket 3 04/05 wire signs: left limit has yawRelativeDeg > 0 (+wireYaw pushes left);
-  // top pitch limit has i16At20Deg < 0 (-wirePitch pushes up). Same sign => pushing into limit.
-  if (yawLimit && command.yawDeg !== 0) {
-    if (Math.abs(p.yawRelativeDeg) < 15 || command.yawDeg * p.yawRelativeDeg > 0) return new GimbalFault('limit')
+  // Pocket 3 04/05 sign conventions: yawRelativeDeg > 0 at +yaw limit;
+  // levelPitchDeg (-i16@20 when present) > 0 when tilted up; rollDeg follows +roll.
+  if (yawLimit && req.yawDeg !== 0) {
+    if (Math.abs(p.yawRelativeDeg) < 15 || req.yawDeg * p.yawRelativeDeg > 0) return makeLimitFault(p, req)
   }
-  if (pitchLimit && command.pitchDeg !== 0) {
-    if (p.i16At20Deg === undefined || Math.abs(p.i16At20Deg) < 15 || command.pitchDeg * p.i16At20Deg > 0) {
-      return new GimbalFault('limit')
-    }
+  if (pitchLimit && req.pitchDeg !== 0) {
+    const pitch = levelPitchDeg(p)
+    if (Math.abs(pitch) < 15 || req.pitchDeg * pitch > 0) return makeLimitFault(p, req)
+  }
+  if (rollLimit && req.rollDeg !== 0) {
+    if (Math.abs(p.rollDeg) < 5 || req.rollDeg * p.rollDeg > 0) return makeLimitFault(p, req)
   }
   return undefined
 }
 
 export function posesNear(a: Pose, b: Pose) {
   return Math.abs(angleDifference(a.yawRelativeDeg, b.yawRelativeDeg)) <= motionLimits.jitterDeg &&
-    Math.abs(angleDifference(a.pitchDeg, b.pitchDeg)) <= motionLimits.jitterDeg &&
+    Math.abs(angleDifference(levelPitchDeg(a), levelPitchDeg(b))) <= motionLimits.jitterDeg &&
     Math.abs(angleDifference(a.rollDeg, b.rollDeg)) <= motionLimits.jitterDeg
 }
 
@@ -117,52 +223,73 @@ export class MotionWitness {
     this.command = command
     this.lastMs = origin.atMs
     this.earliest = sentAtMs + (command.kind === 'angle'
-      ? 100 * boundedAngle(command.yawDeg, command.pitchDeg, command.maxRateDps).durationTicks : 0)
+      ? 100 * boundedAngle(command.yawDeg, command.pitchDeg, command.maxRateDps, command.rollDeg ?? 0).durationTicks : 0)
   }
 
   observe(p: Pose): boolean {
     if (p.blocked) throw new GimbalFault('blocked')
-    // If we began off-limit and hit a limit mid-move, halt this action cleanly.
+    // If we began off-limit and hit a limit mid-move, halt cleanly with exact axis/pose details.
     // If we began ON a limit and are moving away (recenter or opposite angle), allow the limit flag to clear.
-    if (p.limit && !this.origin.limit) throw new GimbalFault('limit')
+    if (p.limit && !this.origin.limit) {
+      const req = this.command.kind === 'angle'
+        ? { yawDeg: this.command.yawDeg, pitchDeg: this.command.pitchDeg, rollDeg: this.command.rollDeg ?? 0 }
+        : undefined
+      throw makeLimitFault(p, req, this.origin)
+    }
     if (p.atMs <= this.lastMs) return false
     if (p.atMs - this.lastMs > motionLimits.telemetryAgeMs) throw new GimbalFault('stale')
     this.lastMs = p.atMs
     // Don't count samples accrued while the 04/14 trajectory was still scheduled to run.
     if (p.atMs < this.earliest) return false
     const yaw = angleDifference(p.yawRelativeDeg, this.origin.yawRelativeDeg)
-    const pitch = angleDifference(p.pitchDeg, this.origin.pitchDeg)
+    const pitch = angleDifference(levelPitchDeg(p), levelPitchDeg(this.origin))
+    const roll = angleDifference(p.rollDeg, this.origin.rollDeg)
     const command = this.command
     let arrived: boolean
     if (command.kind === 'angle') {
       const matches = (observed: number, requested: number) => requested === 0 ?
         Math.abs(observed) <= 1.5 :
         observed * requested > 0 && Math.abs(observed - requested) <= Math.abs(requested) * 0.25
-      arrived = matches(yaw, command.yawDeg) && matches(pitch, command.pitchDeg)
-    } else {
+      const reqRoll = command.rollDeg ?? 0
+      arrived = matches(yaw, command.yawDeg) && matches(pitch, command.pitchDeg) &&
+        (reqRoll === 0 || matches(roll, reqRoll))
+    } else if (command.kind === 'recenter') {
       // Firmware chooses its own trajectory. Never infer a completed movement from only an ACK.
       const frontDistance = Math.abs(angleDifference(p.yawRelativeDeg, 0))
+      const originYawDist = Math.abs(angleDifference(this.origin.yawRelativeDeg, 0))
+      const flippedPitchFrame = this.origin.i16At20Deg === undefined && Math.abs(this.origin.pitchDeg) > 90
+      const levelRef = flippedPitchFrame ? 180 : 0
+      const levelTolerance = flippedPitchFrame ? 15 : 3
+      const originPitchVal = this.origin.i16At20Deg !== undefined ? levelPitchDeg(this.origin) : this.origin.pitchDeg
+      const currentPitchVal = p.i16At20Deg !== undefined ? levelPitchDeg(p) : p.pitchDeg
+      const originPitchErr = Math.abs(angleDifference(originPitchVal, levelRef))
+      const currentPitchErr = Math.abs(angleDifference(currentPitchVal, levelRef))
+      const approachedCenter = originYawDist - frontDistance >= 2
+      const yawOk = frontDistance <= 3 && (originYawDist <= 3 || approachedCenter)
+      const pitchOk = currentPitchErr <= levelTolerance &&
+        (originPitchErr <= levelTolerance || originPitchErr - currentPitchErr >= 2)
       if (command.mode === 'selfie') {
         // 04/4C FE 09 toggles 180° in both directions (forward <-> selfie).
-        const startedRear = Math.abs(angleDifference(this.origin.yawRelativeDeg, 0)) >= 90
+        const startedRear = originYawDist >= 90
         const snapTarget = startedRear ? 0 : 180
         const relativeTarget = angleDifference(this.origin.yawRelativeDeg + 180, 0)
         const nearTarget = Math.abs(angleDifference(p.yawRelativeDeg, snapTarget)) <= 25 ||
           Math.abs(angleDifference(p.yawRelativeDeg, relativeTarget)) <= 25
         arrived = Math.abs(yaw) >= 120 && nearTarget
+      } else if (command.mode === 'yaw_only') {
+        arrived = yawOk
+      } else if (command.mode === 'pitch_only') {
+        arrived = pitchOk
+      } else if (command.mode === 'roll_only') {
+        const originRollErr = Math.abs(this.origin.rollDeg)
+        const currentRollErr = Math.abs(p.rollDeg)
+        arrived = currentRollErr <= 3 && (originRollErr <= 3 || originRollErr - currentRollErr >= 2)
       } else {
-        // Pocket 3 handheld gimbal reports level pitch near ±180° (inverted relative to drone gimbals at 0°).
-        const flippedPitchFrame = Math.abs(this.origin.pitchDeg) > 90
-        const levelRef = flippedPitchFrame ? 180 : 0
-        const levelTolerance = flippedPitchFrame ? 15 : 3
-        const originPitchErr = Math.abs(angleDifference(this.origin.pitchDeg, levelRef))
-        const currentPitchErr = Math.abs(angleDifference(p.pitchDeg, levelRef))
-        const approachedCenter = Math.abs(angleDifference(this.origin.yawRelativeDeg, 0)) - frontDistance >= 2
-        const leveled = currentPitchErr <= levelTolerance && originPitchErr - currentPitchErr >= 2
-        const startedAtCenter = Math.abs(angleDifference(this.origin.yawRelativeDeg, 0)) <= 3 &&
-          originPitchErr <= levelTolerance
-        arrived = frontDistance <= 3 && (startedAtCenter ? currentPitchErr <= levelTolerance : approachedCenter || leveled)
+        const startedAtCenter = originYawDist <= 3 && originPitchErr <= levelTolerance
+        arrived = frontDistance <= 3 && (startedAtCenter ? currentPitchErr <= levelTolerance : approachedCenter || (currentPitchErr <= levelTolerance && originPitchErr - currentPitchErr >= 2))
       }
+    } else {
+      arrived = true
     }
     if (!arrived || p.resetting) {
       this.stableSince = null

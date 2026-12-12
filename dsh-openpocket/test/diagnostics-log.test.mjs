@@ -10,7 +10,9 @@ import { createPocketHost } from '../lib/host.js'
 import { mockBridge } from '../lib/mock.js'
 import { socketPeer } from './fixtures/sta-peer.mjs'
 import { createMacConsole } from '../lib/mac-console.js'
-import { createDebugLeaseStore, createDiagnosticFileSink, createSavedWifiStore, defaultSavedWifiDir, wifiPassword } from '../native/mac-console.mjs'
+import { listenPocketPanel } from '../lib/ui-server.js'
+import { createDebugLeaseStore, createDiagnosticFileSink, defaultSavedWifiDir, wifiPassword } from '../native/mac-console.mjs'
+import { fakeSavedWifiStore } from './fixtures/saved-wifi.mjs'
 
 const origin = 'http://127.0.0.1:41234'
 const deviceId = '00000000-0000-4000-8000-000000000042'
@@ -24,6 +26,7 @@ test('diagnostic ring buffer strips secret keys/values and caps history cleanly'
     useKeychainPassword: true,
     note: 'Bearer supersecret',
     panelPath: 'http://127.0.0.1:9999/p/' + 'a'.repeat(64) + '/',
+    reason: 'http://127.0.0.1:9999/d/' + 'b'.repeat(64) + '/',
     ssidBytes: 18,
     pwdBytes: 21,
     pwdSource: 'manual',
@@ -31,8 +34,8 @@ test('diagnostic ring buffer strips secret keys/values and caps history cleanly'
   })
   const snap = log.snapshot()
   assert.equal(snap.count, 1)
-  assert.deepEqual(snap.entries[0].fields, { ssidBytes: 18, pwdBytes: 21, pwdSource: 'manual', ok: true })
-  for (const forbidden of ['My Private Hotspot', 'super-secret-password', 'abcdef0123456789', 'useKeychainPassword', 'Bearer', '/p/aaa']) {
+  assert.deepEqual(snap.entries[0].fields, { pwdSource: 'manual', ok: true })
+  for (const forbidden of ['My Private Hotspot', 'super-secret-password', 'abcdef0123456789', 'useKeychainPassword', 'Bearer', '/p/aaa', '/d/bbb']) {
     assert.equal(snap.text.includes(forbidden), false)
   }
   assert.match(snap.text, /v0\.0\.1 \| build=test-build \| pid=4321/)
@@ -42,7 +45,7 @@ test('diagnostic ring buffer strips secret keys/values and caps history cleanly'
   assert.equal(log.snapshot().count, 0)
 })
 
-test('livestream traces 07/47 byte lengths, full 2-byte status, retry decision, and seen DUML coords on status failure', async () => {
+test('livestream hides 07/47 credential lengths but preserves status, retry decision and DUML coords', async () => {
   const log = createDiagnosticLog()
   let notify
   const link = {
@@ -77,8 +80,7 @@ test('livestream traces 07/47 byte lengths, full 2-byte status, retry decision, 
   assert.equal(snap.text.includes(secretPass), false)
   const joinTx = snap.entries.filter(e => e.event === 'duml.tx' && e.fields?.cmd === '07/47')
   assert.equal(joinTx.length, 2)
-  assert.equal(joinTx[0].fields?.ssidBytes, Buffer.byteLength(secretSsid))
-  assert.equal(joinTx[0].fields?.pwdBytes, Buffer.byteLength(secretPass))
+  for (const key of ['ssidBytes','pwdBytes','frameBytes','payloadBytes']) assert.equal(joinTx[0].fields?.[key], undefined)
   const retry = snap.entries.find(e => e.event === 'wifi.retry')
   assert.equal(retry?.fields?.willRetry, true)
   assert.equal(retry?.fields?.status, '0x01')
@@ -170,7 +172,12 @@ test('diagnostic JSONL file sink writes sanitized lines with 0600 permissions', 
   assert.equal(info.mode & 0o777, 0o600)
   const content = await readFile(filePath, 'utf8')
   assert.equal(content.includes('secret-ssid'), false)
-  assert.match(content, /"ssidBytes":11/)
+  assert.doesNotMatch(content, /ssidBytes/)
+  log.record('info', 'wifi', 'pending.before.clear')
+  await log.clear()
+  await new Promise(resolve => setTimeout(resolve, 60))
+  await assert.rejects(stat(filePath), {code: 'ENOENT'})
+  assert.equal(log.snapshot().count, 0)
 })
 
 test('AP networkMode skips 07/47 completely, rejects credentials, and logs wifi.skip_ap', async t => {
@@ -248,10 +255,11 @@ test('AP autoSwitchWifi reads 07/07 & 07/0E over BLE, joins Mac Wi-Fi, updates r
     interfaces: () => [{ name: 'en0', address: '10.10.1.5' }],
     wifiNetworks: async () => [],
     discover: async () => [{ id: deviceId, name: 'OsmoPocket3', rssi: -38 }],
-    joinCameraWifi: async (_helper, ssid, password) => {
+    joinCameraWifi: async (_helper, ssid, password, _signal, {onPrepared}) => {
       assert.equal(ssid, secretApSsid)
       assert.equal(password, secretApPass)
-      return { localAddress: '192.168.2.42', interface: 'en0', method: 'corewlan', joinMs: 420, dhcpMs: 310, addedPreferred: true }
+      onPrepared({ cameraSsid:ssid, restoreSsid:'Original', interface:'en0' })
+      return { localAddress: '192.168.2.42', interface: 'en0', method: 'corewlan', joinMs: 420, dhcpMs: 310 }
     },
     restoreMacWifi: async (_helper, opts) => {
       restored.push(opts)
@@ -305,12 +313,12 @@ test('AP autoSwitchWifi reads 07/07 & 07/0E over BLE, joins Mac Wi-Fi, updates r
   assert.equal(connectRes.status, 503)
   assert.deepEqual(launchedAddresses, ['192.168.2.2', '192.168.2.42'])
   assert.equal(startReceiver, '192.168.2.42')
-  assert.deepEqual(restored, [{ removeSsid: secretApSsid, restoreSsid: 'HotelWiFi' }])
+  assert.deepEqual(restored, [{ cameraSsid:secretApSsid, restoreSsid:'HotelWiFi', interface:'en0' }])
   const diag = await (await panel.handleLoopback(new Request(origin + '/api/diagnostics'))).json()
   assert.equal(diag.text.includes(secretApSsid), false)
   assert.equal(diag.text.includes(secretApPass), false)
-  assert.ok(diag.entries.some(e => e.event === 'ap.creds_ok' && e.fields?.ssidBytes === secretApSsid.length))
-  assert.ok(diag.entries.some(e => e.event === 'wifi.mac_switch_ok' && e.fields?.localAddress === '192.168.2.42'))
+  assert.ok(diag.entries.some(e => e.event === 'ap.creds_ok' && e.fields?.ssidBytes === undefined && e.fields?.pwdBytes === undefined))
+  assert.ok(diag.entries.some(e => e.event === 'wifi.mac_switch_ok' && e.fields?.localAddress === undefined))
   assert.ok(diag.entries.some(e => e.event === 'wifi.mac_restore' && e.fields?.ok === true))
 })
 
@@ -410,115 +418,161 @@ test('AP direct mode opens UDP:9004, sends 02->28 00/88, receives JPEG, mounts S
   assert.equal(peer.closed(), true)
 })
 
-test('opt-in local debug access is off by default, writes 0600 lease without leaking token, enforces guards, expires, and revokes on close', async t => {
+test('real loopback debug leases rotate, close existing SSE on revoke or expiry, and preserve the main console', { timeout: 10000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'openpocket-debug-lease-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  const leaseStore = createDebugLeaseStore(dir)
-  // Store rejects non-loopback or malformed URLs.
-  await assert.rejects(leaseStore.write({
-    url: 'http://192.168.1.5:41234/p/' + 'a'.repeat(64) + '/',
-    sessionId: 's', enabledAt: new Date().toISOString(), expiresAt: new Date().toISOString(),
-  }))
-
-  const token = 'a1b2c3d4'.repeat(8)
-  const panelUrl = `${origin}/p/${token}/`
+  const store = createDebugLeaseStore(dir)
   const host = createPocketHost({})
   const panel = host.panel
+  let ttlMs = 60000
+  let holdWrite
+  let cleared = Promise.resolve()
   const consolePanel = await createMacConsole(host, { sessionId: 'debug-lease-test', localConsole: true }, {
     defaultHelper: () => '/synthetic/helper',
-    createDebugLeaseStore: () => leaseStore,
-    debugLeaseTtlMs: 80,
-    interfaces: () => [],
-    wifiNetworks: async () => [],
-    discover: async () => [],
+    createDebugLeaseStore: () => ({
+      ...store,
+      async write(data) {
+        await store.write(data)
+        if (holdWrite) {
+          holdWrite.started.resolve(data.url)
+          await holdWrite.finish.promise
+        }
+      },
+      clear() { cleared = store.clear(); return cleared },
+    }),
+    get debugLeaseTtlMs() { return ttlMs },
+    interfaces: () => [], discover: async () => [],
     launch: async () => { throw Error('not launched') },
-    listen: async () => ({ url: panelUrl, close: async () => {} }),
+    listen: listenPocketPanel,
   })
-  t.after(async () => { await consolePanel.close(); await host.dispose() })
+  t.after(async () => {
+    await consolePanel.close()
+    await host.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const mainUrl = consolePanel.url
+  const localOrigin = new URL(mainUrl).origin
+  const headers = { Origin: localOrigin, 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' }
+  const toggle = (enabled, options = {}, url = mainUrl) => fetch(url + 'api/debug-access', {
+    method: 'POST', headers, body: JSON.stringify({ enabled, ...options }),
+  })
+  const lease = async () => JSON.parse(await readFile(store.filePath, 'utf8'))
+  async function events(url) {
+    const response = await fetch(url + 'api/events', { signal: t.signal })
+    assert.equal(response.status, 200)
+    const reader = response.body.getReader()
+    // A revoked HTTP socket can close with EOF or a transport error, depending on buffering.
+    const disconnected = reader.closed.then(() => {}, () => {})
+    const nextContains = async text => {
+      let data = ''
+      while (!data.includes(text)) {
+        const { done, value } = await reader.read()
+        assert.equal(done, false, 'SSE ended before the expected update')
+        data += new TextDecoder().decode(value)
+      }
+    }
+    await nextContains('event: view')
+    return { disconnected, nextContains }
+  }
+  async function activeDebugUrl() {
+    const enabled = await toggle(true, { ttlMinutes: 15 })
+    assert.equal(enabled.status, 200)
+    const state = await enabled.json()
+    assert.equal(state.enabled, true)
+    assert.equal(state.ttlMinutes, 15)
+    const data = await lease()
+    assert.equal(data.origin, localOrigin)
+    assert.equal(data.sessionId, 'debug-lease-test')
+    assert.equal(data.expiresAt, state.expiresAt)
+    assert.match(new URL(data.url).pathname, /^\/d\/[0-9a-f]{64}\/$/)
+    assert.notEqual(data.url, mainUrl)
+    assert.equal((await fetch(data.url + 'api/state')).status, 200)
+    return data.url
+  }
+  // The store must reject the main console URL even if it is presented by a local caller.
+  for (const url of [mainUrl, 'http://192.168.1.5:41234/d/' + 'a'.repeat(64) + '/']) {
+    await assert.rejects(store.write({ url, sessionId: 's', enabledAt: '', expiresAt: '' }))
+  }
+  await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
+  assert.equal((await panel.handle(new Request(localOrigin + '/api/debug-access'))).status, 403)
+  assert.equal((await (await panel.handle(new Request(localOrigin + '/api/state'))).json()).debugAccess, undefined)
+  assert.equal((await (await fetch(mainUrl + 'api/state')).json()).debugAccess.enabled, false)
+  assert.equal((await fetch(mainUrl + 'api/debug-access', {
+    method: 'POST', headers: { ...headers, Origin: 'https://unrelated.invalid' }, body: '{"enabled":true}',
+  })).status, 403)
+  assert.equal((await toggle(true, { ttlMinutes: 999 })).status, 400)
 
-  // Off by default: no lease file exists, non-local handle gets 403 and sees no debugAccess field.
-  await assert.rejects(stat(leaseStore.filePath), { code: 'ENOENT' })
-  assert.equal((await panel.handle(new Request(origin + '/api/debug-access'))).status, 403)
-  const publicState = await (await panel.handle(new Request(origin + '/api/state'))).json()
-  assert.equal(publicState.debugAccess, undefined)
+  const mainEvents = await events(mainUrl)
+  const first = await activeDebugUrl()
+  assert.equal((await stat(store.filePath)).mode & 0o777, 0o600)
+  assert.equal((await toggle(true, {}, first)).status, 403)
+  assert.equal((await (await fetch(first + 'api/state')).json()).debugAccess, undefined)
+  const debugEvents = await Promise.all([events(first), events(first)])
+  assert.equal((await toggle(false)).status, 200)
+  await Promise.all(debugEvents.map(stream => stream.disconnected))
+  await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
+  assert.equal((await fetch(first + 'api/events')).status, 404)
+  panel.display.update({ ...panel.snapshot(), subtitle: 'main-after-revoke' })
+  await mainEvents.nextContains('main-after-revoke')
 
-  const localState = await (await panel.handleLoopback(new Request(origin + '/api/state'))).json()
-  assert.equal(localState.debugAccess.enabled, false)
-  assert.equal(localState.debugAccess.expiresAt, null)
+  ttlMs = 400
+  const second = await activeDebugUrl()
+  assert.notEqual(second, first)
+  assert.equal((await fetch(first + 'api/state')).status, 404)
+  const expiring = await events(second)
+  await expiring.disconnected
+  await cleared
+  assert.equal((await fetch(second + 'api/state')).status, 404)
+  assert.equal((await (await fetch(mainUrl + 'api/state')).json()).debugAccess.enabled, false)
+  await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
+  panel.display.update({ ...panel.snapshot(), subtitle: 'main-after-expiry' })
+  await mainEvents.nextContains('main-after-expiry')
 
-  // Origin & payload guards
-  assert.equal((await panel.handleLoopback(new Request(origin + '/api/debug-access', {
-    method: 'POST',
-    headers: { Origin: 'https://evil.invalid', 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
-    body: JSON.stringify({ enabled: true }),
-  }))).status, 403)
-  assert.equal((await panel.handleLoopback(new Request(origin + '/api/debug-access', {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
-    body: JSON.stringify({ enabled: true, ttlMinutes: 999 }),
-  }))).status, 400)
-
-  // Enable debug access explicitly -> atomic 0600 file created with loopback URL; token NEVER appears in diagnostics!
-  const enableRes = await panel.handleLoopback(new Request(origin + '/api/debug-access', {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
-    body: JSON.stringify({ enabled: true, ttlMinutes: 15 }),
-  }))
-  assert.equal(enableRes.status, 200)
-  const enabledBody = await enableRes.json()
-  assert.equal(enabledBody.enabled, true)
-  assert.equal(enabledBody.ttlMinutes, 15)
-  assert.ok(enabledBody.expiresAt)
-
-  const fileStat = await stat(leaseStore.filePath)
-  assert.equal(fileStat.mode & 0o777, 0o600)
-  const leaseJson = JSON.parse(await readFile(leaseStore.filePath, 'utf8'))
-  assert.equal(leaseJson.url, panelUrl)
-  assert.equal(leaseJson.origin, origin)
-  assert.equal(leaseJson.sessionId, 'debug-lease-test')
-
+  ttlMs = 60000
+  const third = await activeDebugUrl()
+  const rotating = await events(third)
+  const fourth = await activeDebugUrl()
+  await rotating.disconnected
+  assert.equal(new Set([first, second, third, fourth]).size, 4)
+  for (const stale of [first, second, third]) assert.equal((await fetch(stale)).status, 404)
   const diag = host.diagnostics.snapshot()
-  assert.equal(diag.text.includes(token), false, 'debug URL token must never leak into diagnostics')
-  assert.ok(diag.entries.some(e => e.event === 'debug_access.enabled' && e.fields?.ttlMinutes === 15))
+  for (const url of [mainUrl, first, second, third, fourth]) {
+    assert.equal(diag.text.includes(new URL(url).pathname.split('/')[2]), false)
+  }
+  assert.ok(diag.entries.some(e => e.event === 'debug_access.enabled' && e.fields.ttlMinutes === 15))
+  assert.ok(diag.entries.some(e => e.event === 'debug_access.expired'))
 
-  // TTL auto-expiry deletes the lease file and resets panel state automatically.
-  await new Promise(resolve => setTimeout(resolve, 130))
-  await assert.rejects(stat(leaseStore.filePath), { code: 'ENOENT' })
-  const expiredState = await (await panel.handleLoopback(new Request(origin + '/api/state'))).json()
-  assert.equal(expiredState.debugAccess.enabled, false)
-  assert.ok(host.diagnostics.snapshot().entries.some(e => e.event === 'debug_access.expired'))
-
-  // Re-enable and verify panel.close() revokes & deletes the lease file immediately.
-  const reEnable = await panel.handleLoopback(new Request(origin + '/api/debug-access', {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
-    body: JSON.stringify({ enabled: true }),
-  }))
-  assert.equal(reEnable.status, 200)
-  await stat(leaseStore.filePath)
+  // A slow acknowledgement of a lease write cannot reinstate a grant revoked in the meantime.
+  holdWrite = { started: Promise.withResolvers(), finish: Promise.withResolvers() }
+  const pending = toggle(true)
+  const pendingUrl = await holdWrite.started.promise
+  assert.equal((await toggle(false)).status, 200)
+  holdWrite.finish.resolve()
+  assert.equal((await (await pending).json()).enabled, false)
+  assert.equal((await fetch(pendingUrl + 'api/state')).status, 404)
+  await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
+  holdWrite = undefined
+  await activeDebugUrl()
   await consolePanel.close()
-  await assert.rejects(stat(leaseStore.filePath), { code: 'ENOENT' })
+  await mainEvents.disconnected
+  await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
 })
 
-test('opt-in cross-platform saved Wi-Fi seals password in plugin data dir (0600), round-trips UTF-8/quotes, reconnects without re-entry, and clears cleanly', async t => {
+test('opt-in Wi-Fi uses only a system vault, round-trips UTF-8/quotes, reconnects without re-entry, and clears cleanly', async t => {
   assert.ok(defaultSavedWifiDir('win32', { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local' }, 'C:\\Users\\demo').endsWith('openpocket'))
   assert.ok(defaultSavedWifiDir('linux', { XDG_DATA_HOME: '/tmp/xdg' }, '/home/demo').endsWith('/tmp/xdg/openpocket'))
   const dir = await mkdtemp(join(tmpdir(), 'openpocket-saved-wifi-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const store = createSavedWifiStore(dir)
+  const store = fakeSavedWifiStore(dir)
 
-  // Round-trip a tricky SSID + UTF-8/quoted password directly in cross-platform store.
+  // The vault stores both the SSID and password. Neither goes into the plugin directory.
   const trickySsid = '客厅 Wi-Fi "5G"'
   const trickyPass = '密码 "P@ss" 987!'
   const saved = await store.save(trickySsid, trickyPass)
   assert.equal(saved.ssid, trickySsid)
   assert.equal(saved.hasPassword, true)
-  const fileStat = await stat(store.filePath)
-  assert.equal(fileStat.mode & 0o777, 0o600)
-  const keyStat = await stat(store.keyPath)
-  assert.equal(keyStat.mode & 0o777, 0o600)
-  const rawFile = await readFile(store.filePath, 'utf8')
-  assert.equal(rawFile.includes(trickyPass), false, 'plaintext password must not be stored directly in JSON')
+  await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
+  await assert.rejects(stat(store.keyPath), { code: 'ENOENT' })
+  await assert.rejects(store.readPassword('different-network'), {code:'WIFI_SAVED_UNAVAILABLE'})
   assert.equal(await store.readPassword(trickySsid), trickyPass)
   await store.clear()
   await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
@@ -596,10 +650,11 @@ test('opt-in cross-platform saved Wi-Fi seals password in plugin data dir (0600)
     { ssid: secretSsid, password: secretPass },
   ])
 
-  // Clear saved Wi-Fi via API removes saved-wifi.json and key file cleanly.
+  // Clearing the saved network also removes the vault item.
   const cleared = await post('saved-wifi', { action: 'clear' })
   assert.equal(cleared.status, 200)
   assert.equal((await cleared.json()).savedWifi, null)
+  assert.equal(await store.loadMeta(), null)
   await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
   await assert.rejects(stat(store.keyPath), { code: 'ENOENT' })
 })

@@ -97,6 +97,7 @@ export class VoicePipeline {
   private text = new Map<string, string>()
   private unsub: () => void
   private active = true
+  private privacyPaused = false
   private pending: Promise<void> = Promise.resolve()
   private queuedTurns = 0
   private bridge: HardwareBridge
@@ -153,12 +154,27 @@ export class VoicePipeline {
     this.revoke('user_mic')
     this.provider = next
   }
+  setPrivacyPaused(paused: boolean) {
+    if (this.privacyPaused === paused) return
+    this.privacyPaused = paused
+    if (paused) {
+      // Invalidate queued turns before aborting STT, including providers already in finish().
+      this.interrupt()
+      this.revoke('camera_mic')
+      this.revoke('user_mic')
+    }
+  }
+  notifyExternalPlayback(playing: boolean, atMs?: number, text?: string) {
+    const stamp = atMs ?? this.bridge.lifecycle.now().atMs
+    this.guard.audible('external-playback', playing ? 'start' : 'end', stamp, text)
+  }
 
   private reset(source: Source) {
     const old = this.lanes.get(source)
     this.lanes.delete(source)
     if (old) {
-      old.abort.abort(); old.stream.cancel()
+      old.abort.abort()
+      try { old.stream.cancel() } catch { /* Continue revoking the other source and queued segments. */ }
       if (!this.lanes.size && !this.speaking && !this.current) this.hooks.onActivity?.('idle')
     }
   }
@@ -175,17 +191,22 @@ export class VoicePipeline {
     for (const seg of this.finalizers.get(source)?.jobs ?? []) seg.abort.abort()
   }
   gap(source: Source) { this.reset(source) }
+  invalidateInput(source: Source) {
+    this.revoke(source)
+    this.last.delete(source)
+  }
 
   // One serial producer per source; the two sources are independent.
   async input(chunk: PcmChunk) {
     const { source, received, channels, sampleRateHz } = chunk
-    if (!this.active || received.epoch !== this.epoch || !Number.isFinite(received.atMs) ||
+    if (!this.active || this.privacyPaused || received.epoch !== this.epoch || !Number.isFinite(received.atMs) ||
       received.atMs <= (this.last.get(source) ?? -Infinity) ||
       (this.mode !== 'both' && source !== this.mode) || ![1, 2].includes(channels)
       || ![16000, 48000].includes(sampleRateHz) || !chunk.pcm.length || chunk.pcm.length % (2 * channels)) return
     this.last.set(source, received.atMs)
+    const owner = this.owners[source].signal
     this.hooks.emit('input', chunk)
-    if (!this.provider) return
+    if (!this.provider || owner.aborted) return
     if ((source === 'camera_mic' || this.route === 'speaker') && this.guard.blocks(received.atMs)) { this.reset(source); return }
     const voiced = pcmRms(chunk) >= 0.018
     let seg = this.lanes.get(source)
@@ -193,7 +214,7 @@ export class VoicePipeline {
     if (!seg && voiced) {
       if (source === 'user_mic' && this.route === 'headphones' && (this.speaking || this.current)) this.interrupt()
       const abort = new AbortController()
-      seg = { abort, owner: this.owners[source].signal, started: received.atMs, lastVoice: received.atMs, rate: sampleRateHz, channels,
+      seg = { abort, owner, started: received.atMs, lastVoice: received.atMs, rate: sampleRateHz, channels,
         stream: this.provider.openSTT(source, { channels, sampleRateHz }, abort.signal) }
       this.lanes.set(source, seg)
       this.hooks.onActivity?.('listening')
@@ -235,7 +256,10 @@ export class VoicePipeline {
         this.current = abort
         const turn = AbortSignal.any([abort.signal, seg.owner])
         this.hooks.onActivity?.('thinking')
-        try { await this.speak(this.hooks.reply(source, transcript, turn), turn) }
+        try {
+          turn.throwIfAborted()
+          await this.speak(this.hooks.reply(source, transcript, turn), turn)
+        }
         finally {
           if (this.current === abort) this.current = undefined
           if (!this.speaking && !this.lanes.size) this.hooks.onActivity?.('idle')
@@ -248,7 +272,7 @@ export class VoicePipeline {
   speak(tokens: AsyncIterable<string>, signal: AbortSignal): Promise<void> {
     const generation = this.generation
     const play = this.output.then(async () => {
-      if (!this.active || signal.aborted || generation !== this.generation) return
+      if (!this.active || this.privacyPaused || signal.aborted || generation !== this.generation) return
       const controller = new AbortController()
       this.speaking = controller
       this.hooks.onActivity?.('speaking')

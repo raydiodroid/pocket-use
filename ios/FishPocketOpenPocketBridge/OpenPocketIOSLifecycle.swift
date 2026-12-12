@@ -21,22 +21,36 @@ final class PocketLifecycle: @unchecked Sendable {
     }
     static func audioRoute() -> (String,String) {
         let current = AVAudioSession.sharedInstance().currentRoute
-        let headphones = current.outputs.contains { [.headphones,.bluetoothHFP].contains($0.portType) }
+        let headphones = current.outputs.contains { [.headphones,.bluetoothHFP,.bluetoothA2DP,.bluetoothLE].contains($0.portType) }
         let headset = current.inputs.contains { [.headsetMic,.bluetoothHFP].contains($0.portType) }
         let handset = current.inputs.contains { $0.portType == .builtInMic }
         return (headphones ? "headphones" : "speaker", headset ? "headset" : handset ? "handset" : "unavailable")
     }
+    static func keepsRunningInBackground() -> Bool {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        guard modes.contains("audio") else { return false }
+        return UserDefaults.standard.object(forKey: "backgroundKeepAlive") as? Bool ?? true
+    }
     #endif
-    init(emit: @escaping ([String:Any])->Void) {
+    init(onBackgroundChange: ((Bool) -> Void)? = nil, onThermalChange: ((String) -> Void)? = nil, emit: @escaping ([String:Any])->Void) {
         let center = NotificationCenter.default
         #if os(iOS)
         DispatchQueue.main.async { [owner] in Self.awake(true, owner:owner) }
-        for (name, data): (Notification.Name,[String:Any]) in [
-            (UIApplication.didEnterBackgroundNotification,["type":"foreground","active":false]),
-            (UIApplication.didBecomeActiveNotification,["type":"foreground","active":true]),
-            (UIApplication.didReceiveMemoryWarningNotification,["type":"memoryPressure"])] {
-            observers.append(center.addObserver(forName:name,object:nil,queue:nil){ _ in emit(data) })
-        }
+        observers.append(center.addObserver(forName:UIApplication.didEnterBackgroundNotification,object:nil,queue:nil){ _ in
+            onBackgroundChange?(true)
+            if !Self.keepsRunningInBackground() {
+                emit(["type":"foreground","active":false])
+            }
+        })
+        observers.append(center.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:nil){ _ in
+            onBackgroundChange?(false)
+            emit(["type":"foreground","active":true])
+        })
+        observers.append(center.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,object:nil,queue:nil){ _ in
+            emit(["type":"memoryPressure"])
+        })
+        #else
+        _ = onBackgroundChange
         #endif
         observers.append(center.addObserver(forName:ProcessInfo.thermalStateDidChangeNotification,object:nil,queue:nil){ _ in
             let level: String
@@ -46,6 +60,7 @@ final class PocketLifecycle: @unchecked Sendable {
             case .fair, .nominal: level = "normal"
             @unknown default: level = "unknown"
             }
+            onThermalChange?(level)
             emit(["type":"thermal","level":level])
         })
     }

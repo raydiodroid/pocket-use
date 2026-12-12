@@ -10,16 +10,25 @@ func privateV4(_ host:String) -> IPv4Address? {
     return ip
 }
 
+/// Restricts wildcard hotspot listeners (e.g. iOS lazy bridge100 172.20.10.1) to peers on the same /24 subnet.
+func samePrivateSubnet(_ local:String, _ candidate:String) -> Bool {
+    guard let lip = privateV4(local), let cip = privateV4(candidate), local != candidate else { return false }
+    let lb = Array(lip.rawValue), cb = Array(cip.rawValue)
+    return lb[0] == cb[0] && lb[1] == cb[1] && lb[2] == cb[2]
+}
+
 func matchesPublisher(_ candidate:String, selected:String?) -> Bool {
     guard let selected, privateV4(candidate) != nil else { return false }
     return candidate == selected
 }
 
-/// A GUI confirmation can only name the active peer previously admitted by the private desktop pipe.
+/// A GUI confirmation (either desktop pipe or native NWListener on iOS with no pre-configured peer)
+/// can only name the active publisher previously admitted on the live RTMP listener.
 func permitsStaPeer(_ actual: String, configured: String?, confirmed: String?, piped: Bool, publishing: Bool) -> Bool {
     guard publishing else { return false }
     if let confirmed {
-        return piped && configured == nil && matchesPublisher(actual,selected:confirmed)
+        let _ = piped
+        return configured == nil && matchesPublisher(actual,selected:confirmed)
     }
     return matchesPublisher(actual,selected:configured)
 }
@@ -32,14 +41,35 @@ final class PocketMedia: @unchecked Sendable {
     private var used = false, lastFrame = -Double.infinity, outstanding = 0
     private var pipeOutput = Data(), piped = false
     private var apMode = false, apStartedAt = 0.0, lastMediaAckEmit = -Double.infinity
+    private var backgrounded = false, thermalThrottled = false, wildcardHotspotBind = false
+    private var hostPreviewVisible = true
+    private var udpReceiveErrors = 0
+    #if os(iOS)
+    private let previewOwner: UUID
+    private var hostVisibilityToken: UUID?
+    #endif
     private var apReassembler = PocketUDPMediaReassembler()
     private lazy var ci = CIContext(options:[.cacheIntermediates:false])
+    private lazy var softwareCI = CIContext(options:[.cacheIntermediates:false, .useSoftwareRenderer:true])
     private lazy var video = VideoDecoder { [weak self] image,pts in self?.picture(image,pts:pts) }
     private lazy var audio = AudioDecoder { [weak self] data,rate,channels in
         self?.emit("camera",["pcm":data.base64EncodedString(),"sampleRateHz":rate,"channels":channels])
     }
-    init(address:String, expectedPeer:String?, maximumDelayMs:Double?, emit:@escaping NativeEmit) {
+    init(address:String, expectedPeer:String?, maximumDelayMs:Double?, previewOwner:UUID, emit:@escaping NativeEmit) {
         self.address = address; self.expectedPeer = expectedPeer; self.maximumDelayMs = maximumDelayMs; self.emit = emit
+        #if os(iOS)
+        self.previewOwner = previewOwner
+        self.hostVisibilityToken = PocketNativePreviewBus.shared.observeHostVisibility { [weak self] visible in
+            self?.setHostPreviewVisible(visible)
+        }
+        #endif
+    }
+    deinit {
+        #if os(iOS)
+        if let token = hostVisibilityToken {
+            PocketNativePreviewBus.shared.removeHostVisibilityObserver(token)
+        }
+        #endif
     }
     func handle(_ op:String,_ args:[String:Any],reply:@escaping NativeReply) {
         q.async { [self] in
@@ -70,10 +100,30 @@ final class PocketMedia: @unchecked Sendable {
                     pipeOutput.removeAll(keepingCapacity:true); reply(.success(result))
                 #endif
                 case "rtmp.listen":
-                    guard self.expectedPeer != nil,!self.used,let ip = privateV4(self.address),args["localAddress"] as? String == self.address,
+                    guard !self.used,let ip = privateV4(self.address),args["localAddress"] as? String == self.address,
                           args["port"] as? Int == 1935,args["app"] as? String == "live",args["streamKey"] as? String == "pocket" else { throw BridgeFault.rejected }
                     self.used = true
                     let params = NWParameters.tcp
+                    #if os(iOS)
+                    // iOS creates bridge100 (172.20.10.1) lazily only after the first Wi-Fi hotspot client joins.
+                    if self.address == "172.20.10.1" {
+                        params.allowLocalEndpointReuse = true
+                        self.wildcardHotspotBind = true
+                        let listener = try NWListener(using:params, on:1935)
+                        self.server = listener; self.starting = reply
+                        listener.stateUpdateHandler = { [weak self,weak listener] state in
+                            guard let s = self,let listener,s.server === listener else { return }
+                            switch state {
+                            case .ready: let cb = s.starting; s.starting = nil; cb?(.success(true))
+                            case .failed: s.end(.bind)
+                            default: break
+                            }
+                        }
+                        listener.newConnectionHandler = { [weak self] c in self?.accept(c) }
+                        listener.start(queue:self.q)
+                        return
+                    }
+                    #endif
                     params.requiredLocalEndpoint = .hostPort(host:.ipv4(ip),port:1935)
                     let listener = try NWListener(using:params)
                     self.server = listener; self.starting = reply
@@ -90,7 +140,7 @@ final class PocketMedia: @unchecked Sendable {
                 case "rtmp.stop": self.end(); reply(.success(true))
                 case "sta.open", "rtmp.pipeOpenSta":
                     let confirmed = args["peer"] as? String
-                    guard op == "sta.open" ? args.isEmpty : (args.count == 1 && confirmed != nil),
+                    guard (op == "sta.open" ? (args.isEmpty || (args.count == 1 && confirmed != nil)) : (args.count == 1 && confirmed != nil)),
                           case let .ipv4(ip)? = self.peer, self.udp == nil,
                           permitsStaPeer(ip.rawValue.map(String.init).joined(separator:"."),
                                         configured:self.expectedPeer,confirmed:confirmed,piped:self.piped,
@@ -105,7 +155,7 @@ final class PocketMedia: @unchecked Sendable {
                         guard let s = self,let socket,s.udp === socket else { return }
                         switch state {
                         case .ready: let cb = s.openingUDP; s.openingUDP = nil; cb?(.success(true)); s.readDatagram(socket)
-                        case .failed: s.endUDP()
+                        case .failed: s.endUDP(reason: "udp_failed")
                         default: break
                         }
                     }
@@ -130,7 +180,7 @@ final class PocketMedia: @unchecked Sendable {
                         guard let s = self, let socket, s.udp === socket else { return }
                         switch state {
                         case .ready: let cb = s.openingUDP; s.openingUDP = nil; cb?(.success(true)); s.readDatagram(socket)
-                        case .failed: s.endUDP()
+                        case .failed: s.endUDP(reason: "ap_udp_failed")
                         default: break
                         }
                     }
@@ -142,12 +192,22 @@ final class PocketMedia: @unchecked Sendable {
             catch { reply(.failure(op == "rtmp.listen" ? PocketRtmpFailure.bind as Error : BridgeFault.unavailable)) }
         }
     }
+    private var peerIPv4: String? {
+        guard case let .ipv4(ip)? = peer else { return nil }
+        return ip.rawValue.map(String.init).joined(separator: ".")
+    }
     private func accept(_ c:NWConnection) {
         guard server != nil, tcp == nil, case let .hostPort(.ipv4(ip),_) = c.endpoint else { c.cancel(); return }
         let actual = ip.rawValue.map(String.init).joined(separator:".")
-        guard matchesPublisher(actual,selected:expectedPeer) else { c.cancel(); return }
+        if let expected = expectedPeer {
+            guard matchesPublisher(actual,selected:expected) else { c.cancel(); return }
+        } else if wildcardHotspotBind {
+            guard samePrivateSubnet(address, actual) else { c.cancel(); return }
+        } else {
+            guard privateV4(actual) != nil else { c.cancel(); return }
+        }
         tcp = c; peer = .ipv4(ip); server?.cancel(); server = nil
-        emit("lifecycle",["type":"rtmpPhase","phase":"tcp"])
+        emit("lifecycle",["type":"rtmpPhase","phase":"tcp","peer":actual])
         startPublisher { [weak self,weak c] d in
             guard let s = self,let c,s.tcp === c else { return }
             guard s.outstanding+d.count <= 262144 else { s.end(.media); return }
@@ -164,7 +224,10 @@ final class PocketMedia: @unchecked Sendable {
     }
     private func startPublisher(send:@escaping (Data)->Void) {
         publisher = RTMPPublisher(send:send, didPublish:{ [weak self] in
-            self?.emit("lifecycle",["type":"rtmpPhase","phase":"published"])
+            guard let s = self else { return }
+            var info: [String: Any] = ["type": "rtmpPhase", "phase": "published"]
+            if let addr = s.peerIPv4 { info["peer"] = addr }
+            s.emit("lifecycle", info)
         }, media:{ [weak self] kind,stamp,bytes in
             guard let s=self else { return }
             if kind == 8 { try s.audio.process(bytes,stamp) } else { try s.video.process(bytes,stamp) }
@@ -186,7 +249,19 @@ final class PocketMedia: @unchecked Sendable {
     private func readDatagram(_ c:NWConnection) {
         c.receiveMessage { [weak self,weak c] data,_,_,error in
             guard let s = self,let c,s.udp === c else { return }
-            guard error == nil else { s.endUDP(); return }
+            if error != nil {
+                s.udpReceiveErrors += 1
+                if s.udpReceiveErrors >= 5 {
+                    s.endUDP(reason: "udp_rx_error")
+                    return
+                }
+                s.q.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak s, weak c] in
+                    guard let s, let c, s.udp === c else { return }
+                    s.readDatagram(c)
+                }
+                return
+            }
+            s.udpReceiveErrors = 0
             if let d = data, (8...16383).contains(d.count) {
                 if s.apMode, d.count >= 20 {
                     let bytes = [UInt8](d)
@@ -214,28 +289,80 @@ final class PocketMedia: @unchecked Sendable {
     }
     private func picture(_ image:CVPixelBuffer,pts:Int) {
         let now = PocketClock.now()
-        guard now-lastFrame >= 100,let sample=pocketThumbnail(image,context:ci) else { return }
+        // iOS terminates backgrounded apps that submit Metal GPU work; fall back to throttled CPU rendering off-screen.
+        // When the iOS host renders live 30 fps CVPixelBuffers directly via AVSampleBufferDisplayLayer,
+        // keep JPEG/Node IPC at 1 fps solely for VLM tools (pocket_look / pocket_compare_frames).
+        #if os(iOS)
+        if !backgrounded && hostPreviewVisible {
+            PocketNativePreviewBus.shared.publish(image, ptsMs:pts, owner:previewOwner,
+                                                  earliestMs:now - (maximumDelayMs ?? 0))
+        }
+        let nativePreview = PocketNativePreviewBus.shared.hasNativePreview
+        let minInterval = backgrounded ? 1500.0 : (!hostPreviewVisible ? 1500.0 : (thermalThrottled ? 1200.0 : (nativePreview ? 1000.0 : 250.0)))
+        let maxEdge: CGFloat = thermalThrottled ? 640 : 720
+        let jpegQuality: CGFloat = thermalThrottled ? 0.65 : 0.72
+        #else
+        let minInterval = backgrounded ? 1500.0 : (thermalThrottled ? 500.0 : 100.0)
+        let maxEdge: CGFloat = 960
+        let jpegQuality: CGFloat = 0.8
+        #endif
+        let renderContext = backgrounded ? softwareCI : ci
+        guard now-lastFrame >= minInterval,
+              let sample=pocketThumbnail(image,context:renderContext,maxEdge:maxEdge,quality:jpegQuality) else { return }
         lastFrame = now
         let earliest:Any = maximumDelayMs.map { (now-$0) as Any } ?? NSNull()
-        emit("frame",["ptsMs":pts,"captureEarliestMs":earliest,"jpeg":sample.jpeg.base64EncodedString(),"lumaGrid":sample.grid.base64EncodedString()])
+        emit("frame",["sourceAtMs":now,"ptsMs":pts,"captureEarliestMs":earliest,"jpeg":sample.jpeg.base64EncodedString(),"lumaGrid":sample.grid.base64EncodedString()])
     }
-    private func endUDP() {
+    func setPreviewEnabled(_ enabled:Bool, now:Double) {
+        #if os(iOS)
+        PocketNativePreviewBus.shared.setPublishing(enabled, owner:previewOwner, now:now)
+        #endif
+    }
+    func setBackgrounded(_ value:Bool) {
+        q.async {
+            self.backgrounded = value
+            #if os(iOS)
+            self.video.keyframesOnly = self.backgrounded || !self.hostPreviewVisible
+            #endif
+        }
+    }
+    func setHostPreviewVisible(_ value:Bool) {
+        q.async {
+            self.hostPreviewVisible = value
+            #if os(iOS)
+            self.video.keyframesOnly = self.backgrounded || !self.hostPreviewVisible
+            #endif
+        }
+    }
+    func setThermalThrottled(_ value:Bool) {
+        q.async { self.thermalThrottled = value }
+    }
+    private func endUDP(reason: String? = nil) {
         let was = udp != nil; let wasAp = apMode
-        udp?.cancel(); udp = nil; apMode = false; apReassembler.reset()
+        udp?.cancel(); udp = nil; apMode = false; udpReceiveErrors = 0; apReassembler.reset()
         let cb = openingUDP; openingUDP = nil; cb?(.failure(BridgeFault.closed))
         if was {
-            emit("lifecycle",["type":"link","link":"sta","connected":false])
+            var ev: [String: Any] = ["type":"link","link":"sta","connected":false]
+            if let reason { ev["error"] = ["code": reason] }
+            emit("lifecycle", ev)
             if wasAp { emit("lifecycle",["type":"link","link":"rtmp","connected":false]) }
         }
     }
     private func end(_ reason:PocketRtmpFailure? = nil) {
+        setPreviewEnabled(false, now:PocketClock.now())
         let was = tcp != nil || piped
         if let reason { emit("lifecycle",["type":"rtmpPhase","phase":"failed","code":reason.wireCode]) }
         piped=false;pipeOutput=Data()
-        endUDP(); timer?.cancel(); timer = nil; server?.cancel(); server = nil
+        timer?.cancel(); timer = nil; server?.cancel(); server = nil
         tcp?.cancel(); tcp = nil; publisher = nil; peer = nil; outstanding = 0
         let cb = starting; starting = nil; cb?(.failure(reason as Error? ?? BridgeFault.closed))
-        if was { emit("lifecycle",["type":"link","link":"rtmp","connected":false]) }
+        // Emit RTMP disconnect BEFORE tearing down STA UDP so RTMP failures are never misattributed to STA.
+        if was {
+            var ev: [String: Any] = ["type":"link","link":"rtmp","connected":false]
+            if let reason { ev["error"] = ["code": reason.wireCode] }
+            emit("lifecycle", ev)
+        }
+        endUDP()
     }
     func close() { q.async { self.end() } }
 }
@@ -249,7 +376,7 @@ func pocketLuma(_ pixels: UnsafePointer<UInt8>, width: Int, height: Int, stride:
 }
 
 /// JPEG and brightness grid share the same decoded picture. No media is written to storage.
-func pocketThumbnail(_ image:CVPixelBuffer,context ci:CIContext)->(jpeg:Data,grid:Data)? {
+func pocketThumbnail(_ image:CVPixelBuffer,context ci:CIContext,maxEdge:CGFloat = 960,quality:CGFloat = 0.8)->(jpeg:Data,grid:Data)? {
     guard CVPixelBufferGetPlaneCount(image)>0, CVPixelBufferLockBaseAddress(image,.readOnly) == kCVReturnSuccess else {return nil}
     var grid = [UInt8]()
     if let ptr = CVPixelBufferGetBaseAddressOfPlane(image,0) {
@@ -261,9 +388,10 @@ func pocketThumbnail(_ image:CVPixelBuffer,context ci:CIContext)->(jpeg:Data,gri
     }
     CVPixelBufferUnlockBaseAddress(image,.readOnly)
     guard !grid.isEmpty else { return nil }
-    let ciImage = CIImage(cvPixelBuffer:image), scale = min(1,960/max(ciImage.extent.width,ciImage.extent.height))
+    let ciImage = CIImage(cvPixelBuffer:image), scale = min(1,maxEdge/max(ciImage.extent.width,ciImage.extent.height))
     let scaled = ciImage.transformed(by:.init(scaleX:scale,y:scale))
-    guard let jpeg = ci.jpegRepresentation(of:scaled,colorSpace:CGColorSpaceCreateDeviceRGB(),options:[:]),jpeg.count <= 1048576 else { return nil }
+    let opts: [CIImageRepresentationOption: Any] = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
+    guard let jpeg = ci.jpegRepresentation(of:scaled,colorSpace:CGColorSpaceCreateDeviceRGB(),options:opts),jpeg.count <= 1048576 else { return nil }
     return (jpeg,Data(grid))
 }
 

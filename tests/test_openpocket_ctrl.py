@@ -39,19 +39,16 @@ class GimbalPayloads(unittest.TestCase):
         self.assertEqual((yaw, roll, pitch, flags, dur), (0, 0, 50, 0x01, 15))
 
     def test_speed_payload_matches_djimimo_040c_layout(self):
-        pl = C.build_gimbal_speed_payload(yaw_dps=20.0, pitch_dps=-5.0, roll_dps=0.0, enable=True)
+        pl = C.build_gimbal_speed_payload(yaw_dps=20.0, pitch_dps=-5.0, roll_dps=10.0, enable=True)
         self.assertEqual(len(pl), 8)
-        ax0, ax1, pitch, ctrl, res = struct.unpack("<hhhBB", pl)
-        self.assertEqual((ax0, ax1, pitch, ctrl, res), (0, 200, -50, 0xC1, 0))
+        yaw, roll, pitch, ctrl, res = struct.unpack("<hhhBB", pl)
+        self.assertEqual((yaw, roll, pitch, ctrl, res), (200, 100, -50, 0xC1, 0))
         pl_stop = C.build_gimbal_speed_payload(0.0, 0.0, 0.0, enable=False)
         self.assertEqual(pl_stop, b"\x00" * 8)
 
-    def test_parse_real_pocket3_0405_telemetry(self):
-        # Real Pocket 3 04/05 payload captured over RNDIS UDP:9004 (2026-11-29)
-        sample = bytes.fromhex(
-            "31f91100f2ff40007e0300014fb90c0100000000eaf87303"
-            "5665a93cd207f8bdc41033bedf157a3f000000000000000000"
-        )
+    def test_parse_synthetic_0405_telemetry(self):
+        sample = struct.pack("<hhhBbhBB12x4f", -1743, 17, -14, 0x40, 0, 894, 0, 1,
+                             0.0, 0.0, 0.6, 0.8)
         pos = C.parse_gimbal_position(sample)
         self.assertEqual(pos["pitch_deg"], -174.3)
         self.assertEqual(pos["roll_deg"], 1.7)

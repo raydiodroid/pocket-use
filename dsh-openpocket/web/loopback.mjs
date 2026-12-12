@@ -4,21 +4,34 @@ import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 
 // Testing this handler with memory request/response streams exercises admission without binding a port.
-export function loopbackHandler(handle, getOrigin, prefix) {
+export function loopbackHandler(handle, getOrigin, prefix, matchDebugUrl) {
   return async (req, res) => {
     const origin=getOrigin()
     function stop(status) {
       res.writeHead(status, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
       res.end()
     }
-    if (!origin || req.headers.host !== origin.slice(7) || !req.url?.startsWith(prefix)) return stop(404)
+    const sameOriginFetch = req.headers['sec-fetch-site'] === 'same-origin'
+    if (!origin || req.headers.host !== origin.slice(7) || !req.url) return stop(404)
+    const main = req.url.startsWith(prefix)
+    const lease = main ? undefined : matchDebugUrl?.(req.url)
+    if (!main && !lease) return stop(404)
     if ((req.headers.origin && req.headers.origin !== origin) ||
-        (req.method === 'POST' && req.headers.origin !== origin)) return stop(403)
+        (req.method === 'POST' && !req.headers.origin && !sameOriginFetch)) return stop(403)
     if (req.method !== 'GET' && req.method !== 'POST') return stop(405)
-    const suffix = req.url.slice(prefix.length)
+    const suffix = req.url.slice((lease?.prefix ?? prefix).length)
     if (!/^(?:[a-zA-Z0-9./_-]*)(?:\?[^#]*)?$/.test(suffix) || suffix.includes('..') || suffix.includes('//')) return stop(404)
     const abort = new AbortController()
-    res.once('close', () => abort.abort())
+    res.once('close', () => {
+      abort.abort()
+      lease?.signal.removeEventListener('abort', revoke)
+    })
+    function revoke() {
+      abort.abort()
+      res.destroy()
+    }
+    // The lease owns active responses, including SSE, partial uploads and backpressured streams.
+    lease?.signal.addEventListener('abort', revoke, { once: true })
     let reader
     try {
       let body
@@ -27,26 +40,32 @@ export function loopbackHandler(handle, getOrigin, prefix) {
         let size = 0
         for await (const chunk of req) {
           size += chunk.length
-          const limit = suffix === 'api/connect' ? 2048 : suffix === 'api/local-stream' ? 512 : 256
+          const limit = suffix === 'api/connect' ? 2048 : (suffix === 'api/local-stream' || suffix === 'api/device-control') ? 512 : 256
           if (size > limit) return stop(413)
           chunks.push(chunk)
         }
         body = Buffer.concat(chunks)
       }
+      if (abort.signal.aborted) return
       const request = new Request(origin + '/' + suffix, {
         method: req.method, body, signal: abort.signal, headers: {
           Origin: req.headers.origin || '',
+          'Sec-Fetch-Site': req.headers['sec-fetch-site'] || '',
           'Content-Type': req.headers['content-type'] || '',
           'X-OpenPocket-Action': req.headers['x-openpocket-action'] || '',
         },
       })
-      const out = await handle(request)
+      const out = await handle(request, Boolean(lease))
+      if (abort.signal.aborted) {
+        await out.body?.cancel().catch(() => {})
+        return
+      }
       res.writeHead(out.status, Object.fromEntries(out.headers))
       if (out.body) {
         reader = out.body.getReader()
         while (!abort.signal.aborted) {
           const { value, done } = await reader.read()
-          if (done) break
+          if (done || abort.signal.aborted) break
           if (!res.write(value)) await once(res, 'drain', { signal: abort.signal })
         }
       }
@@ -55,15 +74,16 @@ export function loopbackHandler(handle, getOrigin, prefix) {
       if (!res.headersSent && !abort.signal.aborted) stop(500)
       else res.destroy()
     } finally {
+      lease?.signal.removeEventListener('abort', revoke)
       if (reader) await reader.cancel().catch(() => {})
     }
   }
 }
-export async function listen(handle, port) {
+export async function listen(handle, port, matchDebugUrl) {
   const prefix = '/p/' + randomBytes(32).toString('hex') + '/'
   const host = '127.0.0.1'
   let origin
-  const server = createServer(loopbackHandler(handle,()=>origin,prefix))
+  const server = createServer(loopbackHandler(handle,()=>origin,prefix,matchDebugUrl))
   server.headersTimeout = 10000
   server.requestTimeout = 15000
   const ready = once(server, 'listening')

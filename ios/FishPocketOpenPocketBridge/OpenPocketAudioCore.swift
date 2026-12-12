@@ -124,6 +124,9 @@ final class PocketAudio: @unchecked Sendable {
         cv.primeMethod = .none; micGeneration += 1; let gen = micGeneration, drops = Drops()
         input.installTap(onBus:0,bufferSize:1024,format:src) { [weak self] b,_ in
             guard let s = self, b.frameLength > 0, b.frameLength <= 16384 else { return }
+            // A conversion queued before a pause may finish after resuming.
+            // Runtime accounts for PCM duration using this end timestamp.
+            let capturedAt = PocketClock.now()
             guard s.slots.wait(timeout:.now()) == .success else { drops.add(); return }
             guard let copy = AVAudioPCMBuffer(pcmFormat:src,frameCapacity:b.frameLength) else { s.slots.signal();drops.add();return }
             copy.frameLength = b.frameLength
@@ -143,7 +146,7 @@ final class PocketAudio: @unchecked Sendable {
                 }
                 guard st != .error,err == nil else { cv.reset();drops.add();return }
                 if out.frameLength > 0,let p = out.audioBufferList.pointee.mBuffers.mData {
-                    s.emit("mic",["sampleRateHz":16000,"channels":1,"pcm":Data(bytes:p,count:Int(out.frameLength)*2).base64EncodedString()])
+                    s.emit("mic",["sourceAtMs":capturedAt,"sampleRateHz":16000,"channels":1,"pcm":Data(bytes:p,count:Int(out.frameLength)*2).base64EncodedString()])
                 }
             }
         }; tap = true; try run()
@@ -152,17 +155,20 @@ final class PocketAudio: @unchecked Sendable {
     private func activate(microphone:Bool) throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        if microphone { try session.setCategory(.playAndRecord,mode:.default,options:[.defaultToSpeaker,.allowBluetoothHFP,.allowBluetoothA2DP]) }
-        else { try session.setCategory(.playback,mode:.default) }
+        if microphone {
+            try session.setCategory(.playAndRecord,mode:.voiceChat,options:[.defaultToSpeaker,.allowBluetoothHFP])
+            #if !targetEnvironment(simulator)
+            try? engine.inputNode.setVoiceProcessingEnabled(true)
+            #endif
+        } else {
+            try session.setCategory(.playback,mode:.default,options:[.mixWithOthers])
+        }
         try session.setActive(true)
         #endif
     }
     private func idle() {
         guard watching, utterance == nil, !mic else { return }
         if engine.isRunning { engine.stop() }
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
-        #endif
     }
     private func observe() {
         guard !watching else { return }; watching = true
@@ -181,7 +187,10 @@ final class PocketAudio: @unchecked Sendable {
     private func resetGraph() {
         let hadMic = mic
         removeMic(); cancel()
-        if hadMic { emit("lifecycle",["type":"mediaGap","stream":"user_mic","dropped":1]) }
+        if hadMic {
+            emit("lifecycle",["type":"mediaGap","stream":"user_mic","dropped":1])
+            emit("lifecycle",["type":"micInvalidated"])
+        }
         emit("lifecycle",["type":"audioRoute","output":"speaker","userMic":"unavailable"])
     }
     private func publishRoute() {

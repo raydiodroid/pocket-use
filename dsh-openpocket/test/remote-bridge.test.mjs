@@ -40,7 +40,7 @@ test('old generation events, unmatched expiry and disconnected callers cannot al
 })
 
 
-import {remoteEnvelopeWire,remoteAddress,serveRemoteBridge,connectRemoteBridge} from 'dsh-openpocket/remote-bridge'
+import {remoteEnvelopeWire,remoteAddress,serveRemoteBridge,connectRemoteBridge,acceptRemoteBridge} from 'dsh-openpocket/remote-bridge'
 
 const picked={enable:true,deviceId:'fixture',localAddress:'192.168.8.1'}
 const secret='private-fixture-'.repeat(3)
@@ -189,4 +189,32 @@ test('public WebSocket client resolves the host credential and sends canonical a
   assert.deepEqual(refs,['test-ref']);assert.deepEqual(requests,['ble.scan'])
   assert.equal(sent[0].find(m=>m.kind==='call').primitive,'ble')
   await d.close()
+})
+
+test('acceptRemoteBridge accepts outbound remote camera connection over pre-established Wire', async()=>{
+  const {wires,sent}=pair(),requests=[]
+  serveRemoteBridge(remoteEnvelopeWire(wires[1]),{now:()=>100,request:async m=>{requests.push(m);return []},
+    onEvent:()=>()=>{},close(){}},{...picked,token:secret,secure:true})
+  const signal=new AbortController().signal
+  const d=await acceptRemoteBridge(wires[0],{...picked,credentialRef:'test-ref',
+    authenticatePeer:async (wire,id)=>wire===wires[0] && id===picked.deviceId,
+    resolveCredential:()=>({Authorization:'Bearer '+secret})},signal)
+  assert.deepEqual(await d.bridge.ble.scan(signal),[])
+  assert.deepEqual(requests,['ble.scan'])
+  assert.equal(sent[0].find(m=>m.kind==='call').primitive,'ble')
+  await d.close()
+})
+
+
+test('reverse bridge rejects unauthenticated, rejected, failed or cancelled peers before credential lookup', async()=>{
+  for (const authenticatePeer of [undefined, () => false, () => 'true', () => {throw Error(secret)}, () => new Promise(()=>{})]) {
+    let closed=0, sent=0, resolved=0
+    const client={close(){closed++},send(){sent++},receive(){throw Error('unexpected handshake')}}
+    const abort=new AbortController()
+    const accepted=acceptRemoteBridge(client,{...picked,credentialRef:'test-ref',authenticatePeer,
+      resolveCredential(){resolved++; return {Authorization:'Bearer '+secret}}},abort.signal)
+    setImmediate(()=>abort.abort())
+    await assert.rejects(accepted,e=>e.message==='Bridge session unavailable')
+    assert.deepEqual({closed,sent,resolved},{closed:1,sent:0,resolved:0})
+  }
 })

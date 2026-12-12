@@ -1,6 +1,7 @@
 // One private byte stream or TLS WebSocket per operator lease. Never re-open a closed lease.
 import {nativeFailure, StartupError} from './startup-diagnostics.js'
 import {checkEdgeCall} from './edge-policy.js'
+import {untilAbort} from './transaction.js'
 import {checkSelection, nativeMethods, createDesktopBridge} from './desktop-bridge.js'
 import type {NativePort, NativeMethod, NativeEvent, Fields, BridgeSelection} from './desktop-bridge.js'
 
@@ -272,10 +273,13 @@ export async function connectBridgeWire(wire:Wire,token:string,signal:AbortSigna
   }
   await handshake
   if(closed)throw fail()
-  if(heartbeat) pulse=setInterval(()=>{
-    if(Date.now()-lastPong>15000){close();return}
-    try{send(wire,{kind:'ping',epoch,expires:Date.now()+ttl})}catch{close()}
-  },4000)
+  if(heartbeat) {
+    pulse=setInterval(()=>{
+      if(Date.now()-lastPong>15000){close();return}
+      try{send(wire,{kind:'ping',epoch,expires:Date.now()+ttl})}catch{close()}
+    },4000)
+    ;(pulse as { unref?: () => void }).unref?.()
+  }
   return { epoch,now:()=>performance.now()+bounds.upper,
     controlNow:()=>performance.now()+bounds.lower,close,
     onClose(fn){if(closed)fn();else ends.add(fn);return ()=>{ends.delete(fn)}},
@@ -318,6 +322,35 @@ export function remoteAddress(url:string, loopbackTest = false) {
   if ((!local && addr.protocol !== 'wss:') || addr.username || addr.password || addr.search || addr.hash) throw fail()
   return addr
 }
+async function openRemoteWire(rawWire: Wire, token: string, options: RemoteSelection, signal: AbortSignal) {
+  return createDesktopBridge(await connectBridgeWire(remoteEnvelopeWire(rawWire), token, signal, true), options)
+}
+
+/** The accepting transport must authenticate this exact TLS connection against the
+ * selected edge (for example, via a pinned client certificate) before credential lookup.
+ * A server-side TLS handshake alone does not identify the caller. */
+export type IncomingRemoteSelection = RemoteSelection & {
+  authenticatePeer(wire: Wire, deviceId: string, signal: AbortSignal): boolean | Promise<boolean>
+}
+export async function acceptRemoteBridge(rawWire: Wire, options: IncomingRemoteSelection, signal: AbortSignal) {
+  let token: string
+  try {
+    checkSelection(options)
+    const limit = AbortSignal.any([signal, AbortSignal.timeout(5000)])
+    limit.throwIfAborted()
+    if (typeof options.authenticatePeer !== 'function' ||
+        await untilAbort(Promise.resolve(options.authenticatePeer(rawWire, options.deviceId, limit)), limit) !== true)
+      throw fail()
+    limit.throwIfAborted()
+    token = await untilAbort(remoteToken(options), limit)
+    limit.throwIfAborted()
+  } catch {
+    try { rawWire.close() } catch {}
+    throw fail()
+  }
+  return openRemoteWire(rawWire, token, options, signal)
+}
+
 export async function connectRemoteBridge(url:string,options:RemoteSelection,signal:AbortSignal){
   checkSelection(options);signal.throwIfAborted()
   const address = remoteAddress(url, options.loopbackTest)
@@ -331,7 +364,7 @@ export async function connectRemoteBridge(url:string,options:RemoteSelection,sig
     socket.addEventListener('open',open);socket.addEventListener('error',error);socket.addEventListener('close',error)
     waiting.addEventListener('abort',error,{once:true});if(waiting.aborted)error()
   })
-  return createDesktopBridge(await connectBridgeWire(remoteEnvelopeWire(webSocketWire(socket)),token,signal,true),options)
+  return openRemoteWire(webSocketWire(socket), token, options, signal)
 }
 
 

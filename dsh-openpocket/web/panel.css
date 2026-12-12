@@ -497,7 +497,8 @@ main {
 .alarm-pill b { font-weight: 600; }
 .meter { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 .meter label { color: var(--label-secondary); font-weight: 600; }
-.meter meter { width: 68px; height: 10px; }
+.mic-select { min-height: 22px; padding: 1px 6px; font-size: 11px; background: var(--bg-input); border-radius: 6px; }
+.meter meter { width: 64px; height: 10px; }
 .meter output { font-family: var(--dsw-font-mono); font-variant-numeric: tabular-nums; color: var(--label-secondary); min-width: 5.2em; text-align: right; }
 
 /* 4. Unified Gimbal + Camera Control Card */

@@ -11,7 +11,9 @@ const captureModeText = {
 let latest, connected = false, previousProfile
 let selected, scannedGeneration, previousStage, shownFailure, interfacesRequested = false, scanRequest, submitPending
 let localStreamBusy = false, deviceCtrlBusy = false, debugAccessBusy = false, savedWifiBusy = false
+let privacyBusy = false, controlSequence = 0, confirmingPublisher = false
 let savedWifiMeta = null, savedWifiHydrated = false, userEditedSsid = false
+let isIosHost = false, keychainAvailable = true, autoWifiAvailable = true
 const RATE_MIN = 5, RATE_MAX = 90, RATE_DEFAULT = 30
 let desiredRateDps = RATE_DEFAULT, rateDragging = false, lastSyncedRateEpoch = null
 let desiredCurve = 'progressive', lastSyncedCurveEpoch = null
@@ -22,7 +24,7 @@ const previewFrame = byId('preview-frame'), trackToggle = byId('track-toggle'), 
 const trackOverlay = byId('track-overlay'), trackBoxLive = byId('track-box-live'), trackBoxDraft = byId('track-box-draft')
 const privacyToggle = byId('privacy-toggle')
 const privacyVeil = byId('privacy-veil'), privacyResumeBtn = byId('privacy-resume-btn')
-const gimbalBrake = byId('gimbal-brake'), cameraAdvanced = byId('camera-advanced')
+const gimbalBrake = byId('gimbal-brake'), cameraAdvanced = byId('camera-advanced'), micSource = byId('mic-source')
 const presetPatrol = byId('preset-patrol'), cameraSyncBtn = byId('camera-sync-params')
 const btnAeLock = byId('btn-ae-lock'), btnShowcase = byId('btn-showcase')
 const joystickPad = byId('gimbal-joystick'), joystickThumb = byId('joystick-thumb'), joystickReadout = byId('joystick-readout')
@@ -55,12 +57,12 @@ function renderCurveControls(curve) {
 }
 const wizard = byId('wizard'), wizardNotice = byId('wizard-notice')
 const networkMode = byId('network-mode'), staWifiFields = byId('sta-wifi-fields'), apModeFields = byId('ap-mode-fields')
-const autoSwitchWifi = byId('auto-switch-wifi'), restoreWifiSelect = byId('restore-wifi-select'), restoreWifiPrompt = restoreWifiSelect?.firstElementChild
+const autoSwitchWifi = byId('auto-switch-wifi'), confirmPublisher = byId('confirm-publisher')
 const wifiSelect = byId('wifi-select'), wifiPrompt = wifiSelect.firstElementChild
 const wifiHint = byId('wifi-hint'), defaultWifiHint = wifiHint.textContent
 const wifiPassword = byId('wifi-password'), useKeychain = byId('use-keychain-password')
 const rememberWifi = byId('remember-wifi'), clearSavedWifi = byId('clear-saved-wifi')
-const usingSavedWifi = () => !isApMode() && !useKeychain.checked && !!savedWifiMeta &&
+const usingSavedWifi = () => !isApMode() && !useKeychain.checked && !!savedWifiMeta && !savedWifiMeta.legacy &&
   byId('ssid')?.value === savedWifiMeta.ssid && wifiPassword?.value === ''
 const diagDrawer = byId('diagnostics'), diagLog = byId('diagnostics-log'), diagCount = byId('diagnostics-count')
 const runtimeBadge = byId('runtime-badge'), diagStatus = byId('diagnostics-status')
@@ -136,15 +138,24 @@ function permissions() {
       localAddrField.placeholder = '选择或输入私有 IPv4'
     }
   }
-  if (restoreWifiSelect) restoreWifiSelect.disabled = fieldsLocked || !apAuto
+  if (confirmPublisher) confirmPublisher.disabled = !connected || !connection?.pendingPublisher || confirmingPublisher
   const controlRouteField = byId('control-route')
   if (controlRouteField && ap) {
     controlRouteField.value = 'sta'
     controlRouteField.disabled = true
   }
-  if (ap) { useKeychain.checked = false; wifiPassword.value = '' }
-  useKeychain.disabled = fieldsLocked || ap
-  if (rememberWifi) rememberWifi.disabled = fieldsLocked || ap
+  const adaptiveEl = byId('stream-bitrate-adaptive')
+  const copy2SdEl = byId('stream-copy2sd')
+  if (adaptiveEl) { if (ap) adaptiveEl.checked = false; adaptiveEl.disabled = fieldsLocked || ap }
+  if (copy2SdEl) { if (ap) copy2SdEl.checked = false; copy2SdEl.disabled = fieldsLocked || ap }
+  if (ap || !keychainAvailable) { useKeychain.checked = false; if (ap) wifiPassword.value = '' }
+  useKeychain.disabled = fieldsLocked || ap || !keychainAvailable
+  const keychainRow = useKeychain?.closest?.('label')
+  if (keychainRow) keychainRow.hidden = !keychainAvailable
+  const apAutoRow = autoSwitchWifi?.closest?.('label')
+  if (apAutoRow) apAutoRow.hidden = !autoWifiAvailable
+  if (!autoWifiAvailable && autoSwitchWifi) autoSwitchWifi.checked = false
+  if (rememberWifi) rememberWifi.disabled = fieldsLocked || ap || latest?.audience === 'paired' || savedWifiMeta?.legacy === true
   if (clearSavedWifi) clearSavedWifi.disabled = fieldsLocked || ap || savedWifiBusy || !savedWifiMeta
   wifiPassword.disabled = fieldsLocked || ap || useKeychain.checked
   wifiPassword.placeholder = useKeychain.checked
@@ -157,7 +168,8 @@ function permissions() {
   if (streamToggle) streamToggle.disabled = !connected || !connection?.available || localStreamBusy
   if (streamPort) streamPort.disabled = !connected || !connection?.available || localStreamBusy || latest?.localStream?.enabled === true
   if (debugAccessToggle) debugAccessToggle.disabled = !connected || !connection?.available || debugAccessBusy
-  const canDevCtrl = connected && !!latest?.interactive && !deviceCtrlBusy
+  const canInterrupt = connected && !!latest?.interactive
+  const canDevCtrl = canInterrupt && !deviceCtrlBusy
   const savedPresets = new Set(latest?.telemetry?.device?.presets || [])
   for (const el of document.querySelectorAll('button[data-dev-scope], button[data-preset-action], #camera-controls button, #camera-controls select, #ctrl-follow-speed') || []) {
     if (el.dataset?.presetAction === 'goto') {
@@ -174,20 +186,22 @@ function permissions() {
       el.disabled = !canDevCtrl
     }
   }
-  if (gimbalBrake) gimbalBrake.disabled = !canDevCtrl
+  if (gimbalBrake) gimbalBrake.disabled = !canInterrupt
   if (presetPatrol) presetPatrol.disabled = !canDevCtrl || savedPresets.size < 2
   if (cameraSyncBtn) cameraSyncBtn.disabled = !canDevCtrl
   if (btnShowcase) btnShowcase.disabled = !canDevCtrl
   if (btnAeLock) btnAeLock.disabled = !canDevCtrl
+  if (micSource) micSource.disabled = !canDevCtrl || latest?.audience === 'debug'
   if (byId('ctrl-follow-speed')) byId('ctrl-follow-speed').disabled = !canDevCtrl
   if (joystickPad?.dataset) joystickPad.dataset.disabled = String(!connected || !latest?.interactive)
-  const paused = latest?.view?.privacyPaused === true || latest?.telemetry?.device?.privacyPaused === true
+  const paused = latest?.view?.privacyPaused === true
+  const canResume = canInterrupt && !privacyBusy && latest?.audience !== 'debug'
   if (privacyToggle) {
-    privacyToggle.disabled = !canDevCtrl
+    privacyToggle.disabled = paused ? !canResume : !canInterrupt || privacyBusy
     privacyToggle.setAttribute('aria-pressed', String(paused))
-    privacyToggle.textContent = paused ? '恢复画面' : '隐私暂停'
+    privacyToggle.textContent = paused ? '恢复宿主音视频' : '宿主隐私暂停'
   }
-  if (privacyResumeBtn) privacyResumeBtn.disabled = !canDevCtrl
+  if (privacyResumeBtn) privacyResumeBtn.disabled = !canResume
   const rateBar = byId('gimbal-speed-bar')
   if (rateBar) {
     const lockRate = connected && !!latest?.interactive && deviceCtrlBusy
@@ -284,6 +298,14 @@ function render(state) {
   }
   lastGimbalNotice = nextGimbalNotice
   latest = state
+  const scope = byId('session-scope')
+  if (scope) {
+    scope.hidden = !state.sessionScope
+    scope.textContent = (state.sessionScope === 'shared'
+      ? '同一宿主的各会话可取景和控制设备。'
+      : '仅绑定会话可通过工具取景和控制设备。') +
+      (state.handedOff ? '当前只接管面板，模型、对话和主动观察画面仍归原会话。' : '')
+  }
   const view = state.view
   const paused = view.privacyPaused === true
   main.dataset.collapsed = String(!view.previewVisible)
@@ -303,6 +325,12 @@ function render(state) {
     else pill.dataset.state = val === 'connected' ? 'ok' : 'off'
   }
   if (latest.interactive && view.profile !== previousProfile) byId('resolution').value = view.profile
+  if (micSource && typeof view.inputMode === 'string') {
+    const micMissing = ['user_mic','both'].includes(view.inputMode) &&
+      Array.isArray(view.activeInputs) && !view.activeInputs.includes('user_mic')
+    micSource.value = micMissing ? '' : view.inputMode
+    if (byId('mic-retry')) byId('mic-retry').hidden = !micMissing || !state.interactive
+  }
   previousProfile = view.profile
   renderConnection(state)
   refreshPreview()
@@ -339,6 +367,52 @@ function renderCandidateList(candidates, scanGen, stillScanning = false) {
   }
 }
 
+const cameraSelects = {
+  shutterSpeed: 'ctrl-shutter', iso: 'ctrl-iso', isoMax: 'ctrl-iso-max',
+  exposureMode: 'ctrl-exposure-mode', ev: 'ctrl-ev', whiteBalance: 'ctrl-wb',
+}
+const paramLabels = {
+  shutterSpeed:'快门', iso:'ISO', isoMax:'ISO 上限', aeLock:'AE 锁', productShowcase:'产品展示',
+  exposureMode:'曝光模式', ev:'EV', whiteBalance:'白平衡', zoom:'变焦', focusMode:'对焦', antiFlicker:'抗频闪',
+}
+const initialSelectValues = new Map([...Object.values(cameraSelects), 'ctrl-follow-speed'].map(id => [id, byId(id)?.value]))
+let confirmedFollowSpeed = initialSelectValues.get('ctrl-follow-speed')
+function renderParameters(params = {}) {
+  for (const [key, id] of Object.entries(cameraSelects)) {
+    const field = byId(id)
+    if (!field) continue
+    const value = String(params[key] ?? initialSelectValues.get(id) ?? '')
+    if (params[key] != null && field.options && !Array.from(field.options).some(o => o.value === value)) {
+      const option = document.createElement('option')
+      option.value = value
+      option.textContent = value
+      field.append(option)
+    }
+    field.value = value
+  }
+  for (const [key, button] of [['aeLock', btnAeLock], ['productShowcase', btnShowcase]]) {
+    if (!button) continue
+    const pressed = params[key] === true
+    button.classList?.toggle('saved', pressed)
+    button.setAttribute('aria-pressed', String(pressed))
+  }
+  for (const button of document.querySelectorAll('button[data-dev-scope="camera"]')) {
+    const value = params[button.dataset.devKey]
+    button.setAttribute('aria-pressed', String(value != null && String(value) === button.dataset.devVal))
+  }
+  const summary = byId('camera-sync-state')
+  if (summary) {
+    const synced = new Set(params.hardwareSyncedKeys || [])
+    const labels = Object.keys(paramLabels).filter(key => params[key] != null)
+    const read = labels.filter(key => synced.has(key)).map(key => paramLabels[key])
+    const cached = labels.filter(key => !synced.has(key)).map(key => paramLabels[key])
+    summary.textContent = [
+      read.length ? '机身已读 ' + read.join('、') : '暂无机身回读值。',
+      cached.length ? '仅写入确认，未经本次回读 ' + cached.join('、') : '',
+    ].filter(Boolean).join(' · ')
+  }
+}
+
 function renderConnection(state) {
   const { available, stage, generation, scanGeneration, error, candidates: liveCandidates } = state.connection
   if (scanRequest && generation > scanRequest.generation && (inactive(stage) || stage === 'connecting')) scanRequest.waiting = false
@@ -353,6 +427,11 @@ function renderConnection(state) {
   // SSE can confirm completion even when the original POST response was lost.
   if (submitPending && generation > submitPending.generation && (inactive(stage) || stage === 'connected')) submitPending = false
   wizard.hidden = !available
+  if (byId('wifi-save-warning')) byId('wifi-save-warning').hidden = !state.wifiSaveWarning
+  if (byId('wifi-restore-warning')) byId('wifi-restore-warning').hidden = !state.wifiRestoreWarning
+  const publisher = state.connection.pendingPublisher
+  if (byId('publisher-check')) byId('publisher-check').hidden = !publisher
+  if (byId('publisher-address')) byId('publisher-address').textContent = publisher || ''
   byId('stream-stop').hidden = !available
   if (shownFailure && generation > shownFailure.generation) {
     shownFailure = undefined; wizardNotice.textContent = ''
@@ -362,17 +441,25 @@ function renderConnection(state) {
   if (available && !interfacesRequested) {
     interfacesRequested = true
     void loadInterfaces()
-    void loadWifiNetworks()
+    if (state.audience === 'paired') {
+      keychainAvailable = autoWifiAvailable = false
+      wifiSelect.closest?.('label')?.setAttribute('hidden', '')
+      byId('saved-wifi-row')?.setAttribute('hidden', '')
+      wifiHint.textContent = '配对面板仅支持手动输入。需让宿主保存或读取密码时，请在本机控制台操作。'
+      byId('ap-mode-hint').textContent = '请先在宿主系统手动连接相机热点，再返回此处配对。'
+    } else void loadWifiNetworks()
   }
   if (stage !== previousStage) {
     if (stage === 'connected') { wizard.open = false; wifiPassword.value = '' }
     else if (inactive(stage) || stage === 'pairing') wizard.open = true
     previousStage = stage
   }
+  if (publisher) wizard.open = true
   renderLocalStream(state.localStream, available)
   renderSavedWifi(state.savedWifi, available)
   renderDebugAccess(state.debugAccess, available)
-  renderDiagnosticsMeta(state.diagnostics, available)
+  renderDiagnosticsMeta(state.diagnostics, available || state.audience === 'debug')
+  if (byId('clear-diagnostics')) byId('clear-diagnostics').hidden = state.audience === 'debug'
   const telemetry = state.telemetry, level = telemetry.dbfs, pose = telemetry.attitude
   byId('camera-level').value = level ?? -96
   byId('level-value').textContent = level === null ? '— dBFS' : level.toFixed(1) + ' dBFS'
@@ -408,10 +495,9 @@ function renderConnection(state) {
     }
   }
   if (camEl) {
-    if (dev?.recording) camEl.textContent = '录卡中'
-    else if (dev?.playback) camEl.textContent = '回放中'
-    else if (dev?.captureMode) camEl.textContent = captureModeText[dev.captureMode] || dev.captureMode
-    else camEl.textContent = '—'
+    const mode = dev?.playback ? '回放中' : (captureModeText[dev?.captureMode] || dev?.captureMode)
+    const sdRecording = dev?.recording === true ? 'SD 卡录制中' : dev?.recording === false ? 'SD 卡未录制' : ''
+    camEl.textContent = [mode, sdRecording].filter(Boolean).join(' · ') || '—'
     camEl.dataset.alarm = String(dev?.recording === true)
   }
   if (sdChip && sdFreeEl) {
@@ -419,30 +505,15 @@ function renderConnection(state) {
     sdChip.hidden = !hasSd
     if (hasSd) sdFreeEl.textContent = (dev.sdFreeMb / 1024).toFixed(1) + 'G'
   }
-  const camParams = dev?.cameraParams
-  if (camParams) {
-    if (camParams.shutterSpeed && byId('ctrl-shutter')) byId('ctrl-shutter').value = String(camParams.shutterSpeed)
-    if (camParams.iso !== undefined && camParams.iso !== null && byId('ctrl-iso')) byId('ctrl-iso').value = String(camParams.iso)
-    if (camParams.isoMax && byId('ctrl-iso-max')) byId('ctrl-iso-max').value = String(camParams.isoMax)
-    if (camParams.antiFlicker && byId('ctrl-anti-flicker')) byId('ctrl-anti-flicker').value = String(camParams.antiFlicker)
-    if (camParams.photoCountdown !== undefined && camParams.photoCountdown !== null && byId('ctrl-countdown')) {
-      byId('ctrl-countdown').value = String(camParams.photoCountdown)
-    }
-    if (btnAeLock && typeof camParams.aeLock === 'boolean') {
-      btnAeLock.classList?.toggle('saved', camParams.aeLock)
-      btnAeLock.setAttribute('aria-pressed', String(camParams.aeLock))
-    }
-    if (btnShowcase && typeof camParams.productShowcase === 'boolean') {
-      btnShowcase.classList?.toggle('saved', camParams.productShowcase)
-      btnShowcase.setAttribute('aria-pressed', String(camParams.productShowcase))
-    }
-  }
+  if (!deviceCtrlBusy) renderParameters(dev?.cameraParams ?? {})
   const ctrlStatus = byId('device-ctrl-status')
   if (ctrlStatus && !deviceCtrlBusy && ctrlStatus.dataset?.pinned !== '1') {
     setCtrlStatus(latest?.interactive ? '已就绪' : '待连接', false)
   }
   if (!connected || !latest?.interactive) {
     lastSyncedParamsEpoch = null
+    confirmedFollowSpeed = initialSelectValues.get('ctrl-follow-speed')
+    if (byId('ctrl-follow-speed')) byId('ctrl-follow-speed').value = confirmedFollowSpeed
   }
   if (connected && latest?.interactive) {
     if (lastSyncedRateEpoch !== latest.epoch) {
@@ -567,14 +638,18 @@ streamToggle?.addEventListener('click', async () => {
 })
 
 function renderSavedWifi(meta, available) {
-  savedWifiMeta = available && meta && typeof meta.ssid === 'string' && meta.ssid ? meta : null
+  savedWifiMeta = available && meta && typeof meta.ssid === 'string' && (meta.ssid || meta.legacy) ? meta : null
   if (clearSavedWifi) clearSavedWifi.hidden = !savedWifiMeta
+  if (byId('legacy-wifi-note')) byId('legacy-wifi-note').hidden = !savedWifiMeta?.legacy
+  if (savedWifiMeta?.legacy) {
+    if (rememberWifi) rememberWifi.checked = false
+    return
+  }
   if (savedWifiMeta && !savedWifiHydrated) {
     savedWifiHydrated = true
     const ssidInput = byId('ssid')
     if (ssidInput && !userEditedSsid && !ssidInput.value) {
       ssidInput.value = savedWifiMeta.ssid
-      if (rememberWifi) rememberWifi.checked = true
       if (wifiSelect && [...(wifiSelect.options || [])].some(opt => opt.value === savedWifiMeta.ssid)) {
         wifiSelect.value = savedWifiMeta.ssid
       }
@@ -672,13 +747,16 @@ function renderDiagnosticsMeta(meta, available) {
   if (diagDrawer.open && meta.revision !== diagLoadedRevision && !diagPending) void loadDiagnostics()
 }
 
+let diagGeneration = 0
 async function loadDiagnostics() {
   if (diagPending) return null
+  const ticket = diagGeneration
   diagPending = true
   try {
     const reply = await fetch('api/diagnostics', { cache: 'no-store', credentials: 'same-origin' })
     if (!reply.ok) return null
     const data = await reply.json()
+    if (ticket !== diagGeneration) return null
     diagLoadedRevision = data.revision ?? -1
     diagText = typeof data.text === 'string' ? data.text : ''
     if (diagLog) {
@@ -706,6 +784,9 @@ byId('copy-diagnostics')?.addEventListener('click', async () => {
 byId('clear-diagnostics')?.addEventListener('click', async () => {
   try {
     await localPost('diagnostics/clear', {})
+    diagGeneration++
+    diagText = ''
+    if (diagLog) diagLog.textContent = '暂无诊断事件。'
     diagLoadedRevision = -1
     diagStatus.textContent = '已清空。'
     if (diagDrawer?.open) void loadDiagnostics()
@@ -731,6 +812,7 @@ async function loadInterfaces() {
 }
 
 async function loadWifiNetworks(refresh = false) {
+  if (latest?.audience === 'paired' || latest?.audience === 'debug') return
   if (wifiPending || wifiLoaded && !refresh) return
   wifiPending = true
   try {
@@ -747,22 +829,32 @@ async function loadWifiNetworks(refresh = false) {
     }
     const wantedSsid = previous || byId('ssid')?.value || ''
     wifiSelect.value = rows.some(row => row.ssid === wantedSsid) ? wantedSsid : ''
-    if (restoreWifiSelect) {
-      const prevRestore = restoreWifiSelect.value
-      restoreWifiSelect.replaceChildren(...(restoreWifiPrompt ? [restoreWifiPrompt] : []))
-      for (const { ssid, current } of rows) {
-        const option = document.createElement('option')
-        option.value = ssid
-        option.textContent = current ? ssid + '（当前连接）' : ssid
-        restoreWifiSelect.append(option)
-      }
-      restoreWifiSelect.value = rows.some(row => row.ssid === prevRestore) ? prevRestore : ''
+    const platformHdr = reply.headers.get('X-OpenPocket-Platform') || ''
+    isIosHost = platformHdr === 'ios'
+    keychainAvailable = reply.headers.get('X-OpenPocket-Keychain-Available') !== '0' && !isIosHost
+    autoWifiAvailable = reply.headers.get('X-OpenPocket-Auto-Wifi-Available') !== '0' && !isIosHost
+    const wifiSelectRow = wifiSelect?.closest?.('label')
+    if (wifiSelectRow) wifiSelectRow.hidden = isIosHost && rows.length === 0
+    const iosNote = byId('ios-hotspot-note')
+    if (iosNote) iosNote.hidden = !isIosHost
+    if (isIosHost) {
+      const ssidEl = byId('ssid')
+      if (ssidEl) ssidEl.placeholder = '输入本机个人热点或路由器名称'
+      const hotspotAction = byId('iphone-hotspot-action')
+      if (hotspotAction) hotspotAction.textContent = '使用本机个人热点时，请在「设置 → 个人热点」开启「允许其他人加入」与「最大兼容性」，先切到该页亮屏触发广播，再返回点击「配对并起播」。'
     }
-    wifiHint.textContent = reply.headers.get('X-OpenPocket-Wifi-Current-Hidden') === '1'
-      ? 'macOS 未提供当前网络名称（可能已隐藏或尚未连接）。列表仅显示已保存的网络，请核对热点名称的拼写和空格，也可手填。' + defaultWifiHint
-      : defaultWifiHint
+    if (!autoWifiAvailable) {
+      const apHint = byId('ap-mode-hint')
+      if (apHint) apHint.textContent = '请先在系统「设置 → 无线局域网」手动连上 Pocket 3 热点，再返回点击「配对并起播」（纯视频无 Mic）。'
+    }
+    wifiHint.textContent = isIosHost
+      ? 'iOS 需首次手动输入个人热点名称与密码。仅勾选「记住此次 Wi-Fi」后才保存到系统钥匙串。'
+      : reply.headers.get('X-OpenPocket-Wifi-Current-Hidden') === '1'
+        ? 'macOS 未提供当前网络名称（可能已隐藏或尚未连接）。列表仅显示已保存的网络，请核对热点名称的拼写和空格，也可手填。' + defaultWifiHint
+        : defaultWifiHint
     byId('wifi-security-warning').hidden = reply.headers.get('X-OpenPocket-Wifi-Security') !== 'wpa3'
     wifiLoaded = true
+    permissions()
   } catch { /* Manual entry and the last successful picker stay available. */ }
   finally { wifiPending = false }
 }
@@ -779,6 +871,7 @@ wifiSelect.addEventListener('change', () => {
 byId('ssid').addEventListener('input', () => { userEditedSsid = true; wifiSelect.value = ''; permissions() })
 wifiPassword.addEventListener('input', permissions)
 useKeychain.addEventListener('change', permissions)
+rememberWifi?.addEventListener('change', permissions)
 networkMode?.addEventListener('change', () => {
   permissions()
   void loadInterfaces()
@@ -838,7 +931,6 @@ byId('connection-form').addEventListener('submit', async event => {
   event.preventDefault()
   if (byId('pair').disabled) return
   const ssid = byId('ssid'), publisher = byId('publisher').value.trim(), ap = isApMode(), apAuto = ap && !!autoSwitchWifi?.checked
-  const restoreSsid = apAuto ? (restoreWifiSelect?.value || '') : ''
   // Keep the locally entered name for a manual retry if macOS declines this lookup.
   const keychainSsid = !ap && useKeychain.checked ? ssid.value : undefined
   const delay = byId('maximum-delay').value
@@ -850,10 +942,12 @@ byId('connection-form').addEventListener('submit', async event => {
   const bitrateRaw = byId('stream-bitrate')?.value
   const fpsVal = fpsRaw === '25' || fpsRaw === '30' ? Number(fpsRaw) : undefined
   const bitrateVal = bitrateRaw && Number.isInteger(Number(bitrateRaw)) ? Number(bitrateRaw) : undefined
+  const adaptiveOn = !ap && !!byId('stream-bitrate-adaptive')?.checked
+  const copy2SdOn = !ap && !!byId('stream-copy2sd')?.checked
   const fields = {
     generation: requestGeneration, scanGeneration: scannedGeneration, deviceId: selected,
     localAddress: apAuto ? '' : byId('local-address').value.trim(),
-    ...(ap ? { networkMode: 'ap', autoSwitchWifi: apAuto, ...(restoreSsid ? { restoreSsid } : {}) } : {}),
+    ...(ap ? { networkMode: 'ap', autoSwitchWifi: apAuto } : {}),
     ssid: ap ? '' : ssid.value, password: ap || useKeychain.checked || useSaved ? '' : wifiPassword.value,
     ...(!ap && useKeychain.checked ? { useKeychainPassword: true } : {}),
     ...(!ap && useSaved ? { useSavedWifi: true } : {}),
@@ -861,6 +955,8 @@ byId('connection-form').addEventListener('submit', async event => {
     resolution: resolutionVal,
     ...(!ap && bitrateVal !== undefined ? { bitrateKbps: bitrateVal } : {}),
     ...(!ap && fpsVal !== undefined ? { fps: fpsVal } : {}),
+    ...(adaptiveOn ? { bitrateAdaptive: true } : {}),
+    ...(copy2SdOn ? { copy2Sd: true } : {}),
     controlRoute: byId('control-route').value,
     requireNewPairing: byId('require-new-pairing').checked,
     ...(publisher ? { publisher } : {}), ...(delay ? { maximumDelayMs: Number(delay) } : {}),
@@ -873,6 +969,7 @@ byId('connection-form').addEventListener('submit', async event => {
     fields.ssid = ''; fields.password = ''
     await request
     wifiPassword.value = ''
+    if (rememberWifi) rememberWifi.checked = false
   } catch (reply) {
     if (reply?.status === 409 || submitPending !== attempt) return
     const generation = reply?.status === 400 ? requestGeneration : requestGeneration + 1
@@ -883,6 +980,16 @@ byId('connection-form').addEventListener('submit', async event => {
     else if (!shownFailure) wizardNotice.textContent = '控制台未收到启动结果，请检查本机面板连接。'
   }
   finally { if (submitPending === attempt) submitPending = false; permissions(); void syncState() }
+})
+
+confirmPublisher?.addEventListener('click', async () => {
+  const { pendingPublisher: address, generation } = latest?.connection || {}
+  if (!address || confirmingPublisher || !connected) return
+  confirmingPublisher = true
+  permissions()
+  try { await localPost('confirm-publisher', {address, generation}) }
+  catch { wizardNotice.textContent = '推流来源确认失败，请重新核对。' }
+  finally { confirmingPublisher = false; permissions(); void syncState() }
 })
 
 byId('stream-stop').addEventListener('click', async () => {
@@ -1051,23 +1158,74 @@ document.addEventListener?.('visibilitychange', () => {
 })
 
 async function sendDeviceControl(payload, summaryLabel) {
-  if (!latest || deviceCtrlBusy) return
-  deviceCtrlBusy = true
+  const privacy = payload.scope === 'privacy'
+  const brake = payload.action === 'stop_gimbal'
+  const ordinary = !brake && !privacy
+  if (!latest || (ordinary && deviceCtrlBusy) || (privacy && privacyBusy)) return
+  const ticket = ++controlSequence, epoch = latest.epoch
+  if (ordinary) deviceCtrlBusy = true
+  if (privacy) privacyBusy = true
   setCtrlStatus('发送中…', true)
   permissions()
   try {
-    const reply = await localPost('device-control', { epoch: latest.epoch, ...payload })
+    const reply = await localPost('device-control', { epoch, ...payload })
     const body = await reply.json()
-    const applied = Array.isArray(body?.applied) && body.applied.length ? body.applied.join(', ') : summaryLabel
-    setCtrlStatus('已应用：' + applied, true)
+    if (latest.epoch !== epoch) return
+    const status = body?.status ?? {}
+    if (payload.scope === 'camera' && status.cameraParams) renderParameters(status.cameraParams)
+    if (payload.speed) confirmedFollowSpeed = payload.speed
+    if (payload.mode) {
+      for (const button of document.querySelectorAll('button[data-dev-scope="gimbal"][data-dev-key="mode"]')) {
+        button.setAttribute('aria-pressed', String(button.dataset.devVal === payload.mode))
+      }
+    }
+    if (typeof status.rotationSpeedDegPerSec === 'number' && !rateDragging) {
+      desiredRateDps = clampRate(status.rotationSpeedDegPerSec)
+      renderRateControls(desiredRateDps)
+    }
+    if (status.steerCurve) {
+      desiredCurve = status.steerCurve
+      renderCurveControls(desiredCurve)
+    }
+    if (ticket !== controlSequence) return
+    const applied = Array.isArray(body?.applied) ? body.applied : []
+    const missed = applied.find(item => item.startsWith('sync_failed='))
+    if (brake) {
+      const state = applied.find(item => item.startsWith('brake='))?.slice(6)
+      const label = {acked:'制动指令已确认', sent:'制动指令已发送', rejected:'机身拒绝制动', unconfirmed:'制动未确认'}[state]
+      setCtrlStatus((label || (applied.includes('gimbal=idle') ? '暂无运行中的动作' : '已请求刹停')) + '，请核对机身', true)
+    } else if (missed) {
+      const failed = missed.slice('sync_failed='.length).split(',').map(k => paramLabels[k] || '音频参数')
+      setCtrlStatus('部分读取失败 ' + failed.join('、'), true)
+    } else if (payload.syncParams) {
+      setCtrlStatus('已读取机身参数', true)
+    } else {
+      setCtrlStatus('已应用 ' + (applied.join(', ') || summaryLabel), true)
+    }
     if (notice.textContent && !trackArmed) notice.textContent = ''
   } catch (reply) {
     let msg = '设备控制未获相机确认。'
     try { const body = await reply.json(); if (typeof body?.message === 'string') msg = body.message } catch {}
-    setCtrlStatus('未确认', true)
+    if (latest.epoch !== epoch) return
+    const dev = latest.telemetry?.device
+    if (payload.scope === 'camera') {
+      if (payload.syncParams) lastSyncedParamsEpoch = null
+      const cached = {...dev?.cameraParams}
+      if (payload.syncParams) {
+        for (const key of cached.hardwareSyncedKeys ?? []) delete cached[key]
+        delete cached.hardwareSyncedKeys
+      }
+      renderParameters(cached)
+    }
+    if (payload.speed && byId('ctrl-follow-speed')) byId('ctrl-follow-speed').value = confirmedFollowSpeed
+    if (payload.steerCurve) renderCurveControls(desiredCurve = dev?.steerCurve || 'progressive')
+    if (payload.rotationSpeedDegPerSec) renderRateControls(desiredRateDps = dev?.rotationSpeedDegPerSec || RATE_DEFAULT)
+    if (ticket !== controlSequence) return
+    setCtrlStatus(payload.syncParams ? '读取失败' : '未确认', true)
     notice.textContent = msg
   } finally {
-    deviceCtrlBusy = false
+    if (ordinary) deviceCtrlBusy = false
+    if (privacy) { privacyBusy = false; void syncState() }
     permissions()
   }
 }
@@ -1112,18 +1270,22 @@ byId('resolution')?.addEventListener('change', event => {
 byId('ctrl-follow-speed')?.addEventListener('change', event => {
   void sendDeviceControl({ scope: 'gimbal', speed: event.target.value }, '跟随速度')
 })
+micSource?.addEventListener('change', event => {
+  const val = event.target?.value
+  if (!['camera_mic', 'user_mic', 'both'].includes(val)) return
+  const action = val === 'user_mic' ? 'inputUser' : val === 'both' ? 'inputBoth' : 'inputCamera'
+  const label = val === 'user_mic' ? '本机/耳机麦' : val === 'both' ? '双路并行' : 'Pocket 3 麦'
+  setCtrlStatus('请求切换至' + label, false)
+  void send(action).finally(syncState)
+})
 btnShowcase?.addEventListener('click', () => {
   if (btnShowcase.disabled) return
   const next = btnShowcase.getAttribute('aria-pressed') !== 'true'
-  btnShowcase.setAttribute('aria-pressed', String(next))
-  btnShowcase.classList?.toggle('saved', next)
   void sendDeviceControl({ scope: 'camera', productShowcase: next }, next ? '产品展示 开' : '产品展示 关')
 })
 btnAeLock?.addEventListener('click', () => {
   if (btnAeLock.disabled) return
   const next = btnAeLock.getAttribute('aria-pressed') !== 'true'
-  btnAeLock.setAttribute('aria-pressed', String(next))
-  btnAeLock.classList?.toggle('saved', next)
   void sendDeviceControl({ scope: 'camera', aeLock: next }, next ? 'AE 锁定' : 'AE 解锁')
 })
 cameraSyncBtn?.addEventListener('click', () => {
@@ -1177,10 +1339,12 @@ function applyCurveSelection(nextCurve) {
   }
 }
 function togglePrivacy(forcePaused) {
-  if (!connected || !latest?.interactive || deviceCtrlBusy) return
-  const currentPaused = latest?.view?.privacyPaused === true || latest?.telemetry?.device?.privacyPaused === true
+  if (!connected || !latest?.interactive || privacyBusy) return
+  const currentPaused = latest?.view?.privacyPaused === true
   const nextPaused = typeof forcePaused === 'boolean' ? forcePaused : !currentPaused
-  void sendDeviceControl({ scope: 'privacy', paused: nextPaused }, nextPaused ? '隐私暂停' : '恢复画面')
+  if (!nextPaused && latest.audience === 'debug') return
+  if (nextPaused) { endSteering(false); endJoystick(false) }
+  void sendDeviceControl({ scope: 'privacy', paused: nextPaused }, nextPaused ? '宿主隐私暂停' : '恢复宿主音视频')
 }
 privacyToggle?.addEventListener('click', () => togglePrivacy())
 privacyResumeBtn?.addEventListener('click', () => togglePrivacy(false))
@@ -1305,9 +1469,6 @@ main.addEventListener('click', async event => {
   const devBtn = event.target?.closest?.('button[data-dev-scope]')
   if (devBtn && !devBtn.disabled) {
     const scope = devBtn.dataset.devScope, key = devBtn.dataset.devKey, rawVal = devBtn.dataset.devVal
-    for (const sib of document.querySelectorAll(`button[data-dev-scope="${scope}"][data-dev-key="${key}"]`) || []) {
-      sib.setAttribute('aria-pressed', String(sib === devBtn))
-    }
     let value = rawVal
     if (key === 'zoom') value = Number(rawVal)
     else if (['medTele', 'productShowcase', 'aeLock'].includes(key)) value = rawVal === 'true'
@@ -1320,6 +1481,18 @@ main.addEventListener('click', async event => {
     void send(button.dataset.action)
   }
 })
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('message', ev => {
+    if (!ev?.data || ev.data.type !== 'openpocket:nativePreview') return
+    try {
+      const originHost = ev.origin ? new URL(ev.origin).hostname : ''
+      if (originHost && originHost !== '127.0.0.1' && originHost !== 'localhost') return
+    } catch { return }
+    const frameEl = byId('preview-frame')
+    if (frameEl) frameEl.hidden = ev.data.active === true
+  })
+}
 
 renderRateControls(desiredRateDps, true)
 renderCurveControls(desiredCurve)

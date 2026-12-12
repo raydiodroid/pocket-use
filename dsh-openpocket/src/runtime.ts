@@ -1,6 +1,7 @@
 import type { BleLink, CropRegion, HardwareBridge, InputMode, MediaListener, PcmChunk, Source, Stamp, VideoFrame, ViewState } from './bridge.js'
 import type { DiagnosticRecord } from './diagnostic-log.js'
-import type { CameraControlInput, FrameCompareInput, GimbalPathInput, GimbalSettingsInput, Observation, Status, StopGimbalInput, TrackSubjectInput } from './index.js'
+import type { AbsoluteGimbalTarget, CameraControlInput, FrameCompareInput, GimbalPathInput, GimbalSettingsInput, MoveGimbalOptions, Observation, Status, StopGimbalInput, TrackSubjectInput, VelocityGimbalInput } from './index.js'
+import type { RecenterMode } from './commands.js'
 import type { WatchOptions } from './observation.js'
 import { ObservationGate } from './observation.js'
 import { EchoGuard, VoicePipeline } from './speech.js'
@@ -18,6 +19,9 @@ export interface Services extends SpeechHooks {
   image(view: 'stable' | 'recent', afterMs: number | null, signal: AbortSignal): Promise<Observation>
   zoomImage?(region: CropRegion, afterMs: number | null, signal: AbortSignal): Promise<Observation>
   latestLumaGrid?(): { grid: Uint8Array; atMs: number } | null
+  /** One subscription owns all frame consumers, including the local preview and host extensions. */
+  videoFrame?(frame: VideoFrame): void
+  stopping?(): void
   isPrivacyPaused?(): boolean
   setPrivacyPaused?(paused: boolean): void
   status(): Status
@@ -48,6 +52,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   const inputMode = options.input ?? 'camera_mic'
   if (!['camera_mic', 'user_mic', 'both'].includes(inputMode)) throw new Error('Unknown microphone selection.')
   const abort = new AbortController()
+  const transport = new AbortController()
+  let awaitingBrake = false
   options.signal?.throwIfAborted()
   const route = options.controlRoute ?? 'ble'
   let sta: Awaited<ReturnType<typeof openDatalink>> | undefined
@@ -61,6 +67,9 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     ble: options.apDirect ? 'disconnected' : 'connected', rtmp: 'streaming', sta: options.existingSta ? 'connected' : 'disconnected',
     dsh: options.localConsole ? 'disconnected' : 'connected', model: 'unknown', activeInputs: inputMode === 'both' ? ['camera_mic', 'user_mic'] : [inputMode],
     privacyPaused: services.isPrivacyPaused?.() === true }
+  let resumeAfter = -Infinity
+  let operatorPaused = view.privacyPaused === true
+  let pausedBy: string | undefined
   const voice = new VoicePipeline(bridge, provider, {
     emit: (event, payload) => services.emit(event, payload),
     reply: (source, text, signal) => services.reply(source, text, signal),
@@ -90,12 +99,17 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     image: (v: 'stable' | 'recent', after: number | null, signal: AbortSignal) => services.image(v, after, signal),
     ...(services.zoomImage ? { zoomImage: (r: CropRegion, after: number | null, signal: AbortSignal) => services.zoomImage!(r, after, signal) } : {}),
     ...(services.latestLumaGrid ? { latestLumaGrid: () => services.latestLumaGrid!() } : {}),
-    ...(services.isPrivacyPaused ? { isPrivacyPaused: () => services.isPrivacyPaused!() } : {}),
-    ...(services.setPrivacyPaused ? { setPrivacyPaused: (paused: boolean) => services.setPrivacyPaused!(paused) } : {}),
+    isPrivacyPaused: () => view.privacyPaused === true,
+    setPrivacyPaused: changePrivacy,
     ...(options.frameDelayMs !== undefined ? { frameDelayMs: options.frameDelayMs } : {}),
   }, { execute: options.execute, riskConfirmed: options.confirmRisk })
-  function motionSignal(s: AbortSignal) {
-    if (!active || (ticket !== null && !gate.reserveTurn(ticket))) throw new Error('Autonomous motion budget exhausted or closed.')
+  function reserveTurn(owner: number | null) {
+    if (!active || (owner !== null && (owner !== ticket || !gate.reserveTurn(owner))))
+      throw new Error('Autonomous motion budget exhausted or closed.')
+  }
+  function motionSignal(s: AbortSignal, reserve = true) {
+    s.throwIfAborted()
+    if (reserve) reserveTurn(ticket)
     return ticket !== null && wakeAbort ? AbortSignal.any([s, wakeAbort.signal, abort.signal]) : AbortSignal.any([s, abort.signal])
   }
   const session = {
@@ -103,34 +117,51 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       const state = raw.status()
       return active ? { ...state, activeInputs: view.activeInputs } : { ...state, ble: 'disconnected', rtmp: 'stopped', control: 'none',
         attitude: null, activeInputs: [], batteryPercent: null, temperatureC: null, overheat: null }
-    }, look: raw.look.bind(raw),
-    zoom: raw.zoom ? raw.zoom.bind(raw) : undefined,
-    // Pocket 3 04/14 wire signs are inverted relative to operator/camera-frame right (+yaw) and up (+pitch)
-    // (confirmed live on 01.07.05.01: wire -yaw turns right, wire -pitch tilts up).
-    move(y: number, p: number, s: AbortSignal, speedDegPerSec?: number) {
-      return raw.move(-y, -p, motionSignal(s), speedDegPerSec)
     },
-    recenter(m: 'center' | 'selfie', s: AbortSignal) { return raw.recenter(m, motionSignal(s)) },
+    look: (v: 'stable'|'recent', s: AbortSignal) => raw.look(v, AbortSignal.any([s, abort.signal])),
+    zoom: (r: CropRegion, s: AbortSignal) => raw.zoom!(r, AbortSignal.any([s, abort.signal])),
+    // Tool API convention: +yaw_delta_deg pans RIGHT (-dYawRel), +pitch_delta_deg tilts UP (+dLevelPitch).
+    // tools.ts uses pose-aligned signs (+yaw = +dYawRel left, +pitch = +dLevelPitch up) and applies wire-sign compensation internally.
+    move(y: number, p: number, s: AbortSignal, speedDegPerSec?: number, options?: MoveGimbalOptions) {
+      return raw.move(-y, p, motionSignal(s), speedDegPerSec, options)
+    },
+    moveAbsolute(target: AbsoluteGimbalTarget, s: AbortSignal) {
+      return raw.moveAbsolute!(target, motionSignal(s))
+    },
+    moveVelocity(input: VelocityGimbalInput, s: AbortSignal) {
+      return raw.moveVelocity!({
+        ...input,
+        ...(input.yawDps !== undefined ? { yawDps: -input.yawDps } : {}),
+      }, motionSignal(s))
+    },
+    recenter(m: RecenterMode, s: AbortSignal) { return raw.recenter(m, motionSignal(s)) },
     gimbalSettings(input: GimbalSettingsInput, s: AbortSignal) {
-      return raw.gimbalSettings!(input, AbortSignal.any([s, abort.signal]))
+      return raw.gimbalSettings!(input, input.preset?.action === 'goto' ? motionSignal(s) : AbortSignal.any([s, abort.signal]))
     },
     cameraControl(input: CameraControlInput, s: AbortSignal) {
       return raw.cameraControl!(input, AbortSignal.any([s, abort.signal]))
     },
     trackSubject(input: TrackSubjectInput, s: AbortSignal) {
-      return raw.trackSubject!(input, AbortSignal.any([s, abort.signal]))
+      return raw.trackSubject!(input, input.action === 'start' ? motionSignal(s) : AbortSignal.any([s, abort.signal]))
     },
     compareFrames(input: FrameCompareInput, s: AbortSignal) {
       return raw.compareFrames!(input, AbortSignal.any([s, abort.signal]))
     },
-    setPrivacyPause(paused: boolean, s: AbortSignal) {
-      return raw.setPrivacyPause!(paused, AbortSignal.any([s, abort.signal]))
+    async setPrivacyPause(paused: boolean, s: AbortSignal, requester?: string) {
+      s.throwIfAborted()
+      abort.signal.throwIfAborted()
+      if (!paused && view.privacyPaused && (operatorPaused || pausedBy !== requester))
+        throw new Error('隐私暂停只能由发起暂停的会话或操作者在控制台恢复。')
+      if (paused && !view.privacyPaused) pausedBy = requester
+      changePrivacy(paused)
+      return {paused, status: session.status()}
     },
     stopGimbal(input: StopGimbalInput, s: AbortSignal) {
       return raw.stopGimbal!(input, AbortSignal.any([s, abort.signal]))
     },
     runGimbalPath(input: GimbalPathInput, s: AbortSignal) {
-      return raw.runGimbalPath!(input, AbortSignal.any([s, abort.signal]))
+      const owner = ticket
+      return raw.runGimbalPath!(input, motionSignal(s, false), () => reserveTurn(owner))
     },
   }
   function render() {
@@ -143,12 +174,34 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     bridge.display.update({ ...view })
   }
   function watch(on: boolean) {
+    if (on === watching || (!active && on)) return
     watching = on; view.watching = on; gate.enable(on && !view.privacyPaused)
-    if (!on) { wakeAbort?.abort() }
+    if (!on) wakeAbort?.abort()
+    if (active) render()
   }
   function setPrivacyPaused(paused: boolean) {
     if (!active) return
+    if (paused) operatorPaused = true
+    changePrivacy(paused)
+    if (!paused) operatorPaused = false
+  }
+  function changePrivacy(paused: boolean) {
+    if (!active || view.privacyPaused === paused) return
+    if (!paused) {
+      const now = bridge.lifecycle.now()
+      if (now.epoch !== epoch || !Number.isFinite(now.atMs)) throw Error('Media clock unavailable.')
+      resumeAfter = now.atMs
+      pausedBy = undefined
+    }
     view.privacyPaused = paused
+    try {
+      services.setPrivacyPaused?.(paused)
+      voice.setPrivacyPaused(paused)
+    } catch {
+      // A broken sink must not leave a partial pause or reopen the other sinks.
+      void stop(true)
+      throw new Error('Media pause could not be synchronized. Session stopped.')
+    }
     gate.enable(watching && !paused)
     if (paused) {
       wakeAbort?.abort()
@@ -160,12 +213,25 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   let closing: Promise<void> | undefined
   function stop(requestCameraStop = false): Promise<void> {
     if (!active) return closing ?? Promise.resolve()
-    active = false; watch(false); abort.abort()
-    raw.stop(); raw.dispose(); voice.stop()
-    for (const off of unsubscribe.splice(0)) off()
+    active = false
+    try { services.stopping?.() } catch { /* Continue braking and closing all transports. */ }
+    awaitingBrake = true
+    const brake = raw.brakeBeforeClose()
+    watch(false); abort.abort()
+    voice.stop()
+    for (const lane of jobs.values()) lane.chunks.length = 0
     // Keep the RTMP TCP:1935 listener open until the camera cleanly acknowledges
     // 02/8E (stop) + 02/E1 (exit); closing RTMP first triggers "直播已中断" on Pocket 3.
     closing = (async () => {
+      if (brake) {
+        const result = await brake.catch(() => 'unconfirmed')
+        services.trace?.({ level: result === 'acked' ? 'info' : 'warn', category: 'gimbal',
+          event: 'gimbal.shutdown_brake', fields: { result } })
+      }
+      awaitingBrake = false
+      raw.stop(); raw.dispose()
+      for (const off of unsubscribe.splice(0)) off()
+      transport.abort()
       try {
         if (requestCameraStop && !options.apDirect) {
           if (services.stopCameraStream) await services.stopCameraStream(AbortSignal.timeout(75000))
@@ -178,7 +244,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         services.closed?.()
       }
     })()
-    view.watching = false; view.ble = 'disconnected'; view.rtmp = 'stopped'; view.sta = 'disconnected'; view.previewId = null; view.activeInputs = []
+    view.privacyPaused = true; view.watching = false; view.ble = 'disconnected'; view.rtmp = 'stopped'; view.sta = 'disconnected'; view.previewId = null; view.activeInputs = []
     render()
     return closing
   }
@@ -186,6 +252,9 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   const jobs = new Map<Source, { running: boolean; chunks: PcmChunk[] }>()
   function input(chunk: PcmChunk) {
     if (!active || view.privacyPaused || chunk.received.epoch !== epoch) return
+    const duration = 1000 * chunk.pcm.byteLength / (2 * chunk.channels * chunk.sampleRateHz)
+    const delay = chunk.source === 'camera_mic' ? (options.frameDelayMs ?? 0) : 0
+    if (chunk.received.atMs - duration - delay <= resumeAfter) return
     let lane = jobs.get(chunk.source)
     if (!lane) { lane = { running: false, chunks: [] }; jobs.set(chunk.source, lane) }
     if (lane.chunks.length >= 32) { lane.chunks.length = 0; voice.gap(chunk.source); services.report('audio input gap') }
@@ -195,20 +264,44 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     const queue = lane
     void (async () => {
       try { while (active && queue.chunks.length) await voice.input(queue.chunks.shift()!) }
-      catch { voice.gap(chunk.source); services.report('STT unavailable') }
+      catch {
+        if (active && jobs.get(chunk.source) === queue) {
+          voice.gap(chunk.source)
+          services.report('STT unavailable')
+        }
+      }
       finally { queue.running = false }
     })()
   }
   let sourceChange = 0
   let micOff: (() => void) | undefined
+  let micGeneration = 0
+  function invalidateMic() {
+    ++micGeneration
+    const off = micOff
+    micOff = undefined
+    off?.()
+    const queue = jobs.get('user_mic')
+    if (queue) queue.chunks.length = 0
+    jobs.delete('user_mic')
+    voice.invalidateInput('user_mic')
+  }
   async function selectInput(mode: InputMode) {
     const generation = ++sourceChange
     if (mode !== 'camera_mic' && !micOff) {
-      const off = await bridge.lifecycle.openUserMic(input, abort.signal)
-      if (!active || generation !== sourceChange) { off(); return }
-      micOff = off
+      try {
+        const owned = ++micGeneration
+        const off = await bridge.lifecycle.openUserMic(chunk => {
+          if (owned === micGeneration && micOff) input(chunk)
+        }, abort.signal)
+        if (!active || generation !== sourceChange) { off(); return }
+        micOff = off
+      } catch (err) {
+        if (active && generation === sourceChange) services.report('本机/耳机麦克风不可用，已保持当前音频输入。')
+        throw err
+      }
     }
-    if (mode === 'camera_mic') { micOff?.(); micOff = undefined }
+    if (mode === 'camera_mic' && micOff) invalidateMic()
     for (const [source, lane] of jobs) if (mode !== 'both' && source !== mode) lane.chunks.length = 0
     voice.setInputs(mode)
     view.inputMode = mode
@@ -221,15 +314,63 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   unsubscribe.push(() => options.signal?.removeEventListener('abort', externalStop))
   try {
     unsubscribe.push(bridge.lifecycle.onEvent(e => {
-      if (e.epoch !== epoch || (e.type === 'link' && !e.connected && (e.link === 'rtmp' || e.link === route)) || (e.type === 'foreground' && !e.active)
-        || (e.type === 'thermal' && (e.level === 'critical' || e.level === 'serious')) || e.type === 'memoryPressure') {
-        void stop(e.epoch === epoch && e.type !== 'link')
+      if (!active) return
+      if (e.epoch !== epoch) {
+        services.trace?.({ level: 'warn', category: 'lifecycle', event: 'lifecycle.stop', fields: { reason: 'epoch_mismatch', type: e.type } })
+        void stop(false)
+        return
+      }
+      if (e.type === 'rtmpPhase' && e.phase === 'failed') {
+        services.trace?.({ level: 'warn', category: 'lifecycle', event: 'lifecycle.rtmp_failed', fields: { code: e.code } })
+        return
+      }
+      if (e.type === 'link' && !e.connected && (e.link === 'rtmp' || e.link === route)) {
+        services.trace?.({
+          level: 'warn', category: 'lifecycle', event: 'lifecycle.stop',
+          fields: { reason: 'link_lost', link: e.link, ...(e.error?.code ? { code: e.error.code } : {}) },
+        })
+        void stop(false)
+        return
+      }
+      if (e.type === 'foreground' && !e.active) {
+        services.trace?.({ level: 'info', category: 'lifecycle', event: 'lifecycle.stop', fields: { reason: 'backgrounded' } })
+        void stop(true)
+        return
+      }
+      if (e.type === 'thermal') {
+        services.trace?.({ level: e.level === 'critical' ? 'error' : 'warn', category: 'lifecycle', event: 'lifecycle.thermal', fields: { level: e.level } })
+        if (e.level === 'critical') {
+          services.trace?.({ level: 'error', category: 'lifecycle', event: 'lifecycle.stop', fields: { reason: 'thermal_critical' } })
+          void stop(true)
+          return
+        }
+        if (e.level === 'serious') {
+          services.report('手机温度偏高，已自动降帧保活（不断流）')
+        }
+        return
+      }
+      if (e.type === 'memoryPressure') {
+        services.trace?.({ level: 'warn', category: 'lifecycle', event: 'lifecycle.memory_pressure' })
+        for (const lane of jobs.values()) lane.chunks.length = 0
+        services.report('系统内存紧张，已清理缓冲并保留相机连接')
+        return
+      }
+      if (e.type === 'micInvalidated') {
+        ++sourceChange
+        invalidateMic()
+        view.activeInputs = view.activeInputs.filter(source => source !== 'user_mic')
+        render()
+        services.report('本机麦克风已中断，恢复后请重新选择音源。')
         return
       }
       if (e.type === 'audioRoute') voice.setRoute(e.output, e.atMs)
       if (e.type === 'mediaGap' && e.stream !== 'video') voice.gap(e.stream)
     }), bridge.display.onAction(action => {
-      if (action === 'emergencyStop') { stop(true); return }
+      if (action === 'emergencyStop') {
+        services.trace?.({ level: 'info', category: 'lifecycle', event: 'lifecycle.stop', fields: { reason: 'emergency_stop' } })
+        stop(true)
+        return
+      }
     }))
     if (route !== 'sta' && route !== 'ble') throw new Error('Invalid control route')
     if (services.status().rtmp !== 'streaming') throw new Error('Confirmed RTMP publisher required')
@@ -237,7 +378,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       services.staControlOpened?.()
       if (options.existingSta) {
         sta = options.existingSta
-        sta.setReceiver((bytes, received) => { if (active) for (const tap of taps) tap(bytes, undefined, received) })
+        sta.setReceiver((bytes, received) => { if (active || awaitingBrake) for (const tap of taps) tap(bytes, undefined, received) })
         services.trace?.({level:'info', category:'sta', event:'sta.attached'})
         if (options.apDirect) {
           let presenceSeq = 0x7a10
@@ -254,8 +395,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         const staStart = performance.now()
         services.trace?.({level:'info', category:'sta', event:'sta.open'})
         const socket = await media.openStaControl(abort.signal)
-        const control = await openDatalink(socket, options, abort.signal, (bytes,received) => {
-          if (active) for (const tap of taps) tap(bytes,undefined,received)
+        const control = await openDatalink(socket, options, transport.signal, (bytes,received) => {
+          if (active || awaitingBrake) for (const tap of taps) tap(bytes,undefined,received)
         }, () => stop(), services.trace)
         if (!active) { await control.close(); abort.signal.throwIfAborted() }
         sta = control
@@ -263,18 +404,27 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         unsubscribe.push(() => { void sta?.close().catch(() => services.report('STA close unconfirmed')); sta = undefined })
       }
     } else {
+      if (media.verifyPublisher) await media.verifyPublisher(abort.signal)
+      abort.signal.throwIfAborted()
       services.trace?.({level:'info', category:'ble', event:'control.ble_ready'})
       const endNotifications = await link.subscribeNotifications((channel, bytes, received) => {
-        if (active) for (const tap of taps) tap(bytes, channel, received)
+        if (active || awaitingBrake) for (const tap of taps) tap(bytes, channel, received)
       })
       if (!active) { endNotifications(); abort.signal.throwIfAborted() }
       unsubscribe.push(endNotifications)
       await link.armNotifications(abort.signal)
     }
     abort.signal.throwIfAborted()
-    watch(watching)
+    gate.enable(watching && !view.privacyPaused)
     unsubscribe.push(media.onFrame(frame => {
       if (!active || view.privacyPaused || frame.received.epoch !== epoch) return
+      // The bridge stamps arrival before its asynchronous dispatch queues. A calibrated
+      // lower bound also excludes pictures that were in transit during the pause.
+      const earliest = frame.captureEarliestMs ?? frame.received.atMs
+      if (!Number.isFinite(frame.received.atMs) || !Number.isFinite(earliest) ||
+        earliest > frame.received.atMs || earliest <= resumeAfter) return
+      services.videoFrame?.(frame)
+      if (!active || view.privacyPaused || earliest <= resumeAfter) return
       const next = gate.sample(frame, services.quiet())
       if (next === null) return
       ticket = next
@@ -289,30 +439,31 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         gate.finish(next, 'FAILED')
         if (active && !controller.signal.aborted) services.report('Visual observation unavailable')
       })
-        .finally(() => { if (ticket === next) ticket = null })
+        .finally(() => {
+          controller.abort()
+          if (ticket === next) { ticket = null; wakeAbort = undefined }
+        })
     }))
     unsubscribe.push(media.onCameraPcm(input))
     await selectInput(inputMode)
     abort.signal.throwIfAborted()
     unsubscribe.push(bridge.display.onAction(action => {
-      if (action === 'emergencyStop') return
+      if (!active || action === 'emergencyStop') return
       if (action === 'interrupt') voice.interrupt()
       if (action === 'mute') { voice.setMuted(!voice.muted); view.muted = voice.muted }
       if (action === 'startWatch' || action === 'stopWatch') {
         if (options.localConsole) services.report('请在 DSH 对话中打开面板以使用主动观察。')
-        else watch(action === 'startWatch' || !watching)
+        else if (watching !== (action === 'startWatch')) watch(action === 'startWatch')
       }
       if (action === 'toggleLayout') view.layout = view.layout === 'embodied' ? 'viewfinder' : 'embodied'
       if (action === 'togglePreview') view.previewVisible = !view.previewVisible
       if (action === 'togglePrivacy') {
-        const nextPaused = !(services.isPrivacyPaused?.() ?? view.privacyPaused === true)
-        if (services.setPrivacyPaused) services.setPrivacyPaused(nextPaused)
-        else setPrivacyPaused(nextPaused)
+        setPrivacyPaused(!view.privacyPaused)
         return
       }
-      // Pocket 3 04/14 wire signs (live-verified on 01.07.05.01): +yaw turns left, -yaw turns right; -pitch tilts up, +pitch tilts down.
-      const nudge = { nudgeLeft: [5, 0], nudgeRight: [-5, 0], nudgeUp: [0, -5], nudgeDown: [0, 5] }
-      const steer = { steerLeft: [1, 0], steerRight: [-1, 0], steerUp: [0, -1], steerDown: [0, 1] }
+      // tools.ts pose-aligned signs (+yaw = +dYawRel left, +pitch = +dLevelPitch up); wire signs are handled in tools.ts.
+      const nudge = { nudgeLeft: [5, 0], nudgeRight: [-5, 0], nudgeUp: [0, 5], nudgeDown: [0, -5] }
+      const steer = { steerLeft: [1, 0], steerRight: [-1, 0], steerUp: [0, 1], steerDown: [0, -1] }
       const source = action === 'inputCamera' ? 'camera_mic' : action === 'inputUser' ? 'user_mic' : action === 'inputBoth' ? 'both' : undefined
       if (source) { void selectInput(source).catch(() => services.report('Microphone selection unavailable')); return }
       if (action === 'profile480' || action === 'profile720') {
@@ -326,7 +477,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         render()
         services.report(notice, 'gimbal')
       }
-      const manual = async (command: Motion) => {
+      const manual = async (command: Extract<Motion, { kind: 'angle' | 'recenter' }>) => {
         let notice: string
         const started = performance.now()
         const cmdMeta = command.kind === 'recenter'
@@ -376,15 +527,19 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     }))
     render()
     return {
-      session, stop, voice, gate, setPrivacyPaused,
+      session, stop, voice, gate, setPrivacyPaused, watch, selectInput,
+      // Operator controls are independent of a concurrent model wake's turn budget.
+      manualTracking: (input: TrackSubjectInput, s: AbortSignal) => raw.trackSubject!(input, AbortSignal.any([s, abort.signal])),
+      manualPath: (input: GimbalPathInput, s: AbortSignal) => raw.runGimbalPath!(input, AbortSignal.any([s, abort.signal])),
+      manualSettings: (input: GimbalSettingsInput, s: AbortSignal) => raw.gimbalSettings!(input, AbortSignal.any([s, abort.signal])),
       manualJoystick(x: number, y: number) {
         if (!active) return false
         if (Math.hypot(x, y) < 0.05) {
           raw.stopSteer()
           return false
         }
-        // UI joystick: +x right, +y up; Pocket 3 04/14 wire signs: -yaw right, -pitch up.
-        raw.manualSteer(-x, -y)
+        // UI joystick: +x right (-dYawRel), +y up (+dLevelPitch); tools.ts handles wire-sign compensation.
+        raw.manualSteer(-x, y)
         return true
       },
       present(update: Partial<Pick<ViewState, 'subtitle' | 'expressionImage' | 'cardImage'>>) {

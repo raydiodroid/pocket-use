@@ -29,6 +29,7 @@ export interface PluginConfig {
   controlRoute?: 'ble'|'sta'
   input?: InputMode
   profile?: '480p'|'720p'|'1080p'
+  sessionScope?: 'bound'|'shared'
   delayMs?: number
   jitterMs?: number
   watchOptions?: Partial<WatchOptions>
@@ -48,7 +49,7 @@ export interface HostPlatform {
 }
 export interface HostContext extends CordisSessionContext {
   openpocketPlatform?: HostPlatform
-  attachments?: {saveImage(input: {mediaType: 'image/jpeg'; data: Uint8Array}): Promise<Observation['attachment']>}
+  attachments?: {saveImage(input: {mediaType: 'image/jpeg'; data: Uint8Array}, options?: {signal: AbortSignal}): Promise<Observation['attachment']>}
   emit?(event: string, payload: object): unknown
 }
 type Activate = DeviceConsent & {sessionId: string; signal?: AbortSignal}
@@ -60,10 +61,17 @@ export interface ConnectionHooks {
   progress(stage: PanelProgress): void
   closed(): void
   onVideoFrame?(jpeg: Uint8Array): void
-  onCameraAudio?(chunk: PcmChunk & { source: 'camera_mic' }): void
+  onCameraAudio?(chunk: PcmChunk): void
   onPrivacyPauseChanged?(paused: boolean): void
 }
 type Mounted = Awaited<ReturnType<typeof mountPocket>>
+interface DeviceRun {
+  abort: AbortController
+  id: string
+  ready: Promise<void>
+  stopUnconfirmed: boolean
+  mounted?: Mounted
+}
 
 function fields(value: unknown, allowed: readonly string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -71,12 +79,13 @@ function fields(value: unknown, allowed: readonly string[]) {
 }
 function required(value: unknown) { return typeof value === 'string' && value.trim().length > 0 }
 export function validatePluginConfig(config: PluginConfig) {
-  fields(config, ['helperPath','speech','vision','controlRoute','input','profile','delayMs','jitterMs','watchOptions'])
+  fields(config, ['helperPath','speech','vision','controlRoute','input','profile','sessionScope','delayMs','jitterMs','watchOptions'])
   if (config.helperPath !== undefined && (typeof config.helperPath !== 'string' ||
       !config.helperPath.startsWith('/') || config.helperPath.includes('\0'))) throw Error('Expected an absolute Mac helper path.')
   if (!['ble','sta'].includes(config.controlRoute ?? 'ble') || !['camera_mic','user_mic','both'].includes(config.input ?? 'camera_mic')
-    || !['480p','720p','1080p'].includes(config.profile ?? '480p') ||
-    ![config.delayMs ?? 2000,config.jitterMs ?? 300].every(x => Number.isFinite(x) && x >= 0 && x <= 60000))
+    || !['480p','720p','1080p'].includes(config.profile ?? '480p')
+    || !['bound','shared'].includes(config.sessionScope ?? 'bound')
+    || ![config.delayMs ?? 2000,config.jitterMs ?? 300].every(x => Number.isFinite(x) && x >= 0 && x <= 60000))
     throw new Error('Invalid device or timing configuration.')
   if (config.watchOptions !== undefined) {
     fields(config.watchOptions, ['threshold','cooldownMs','maxPerMinute'])
@@ -140,21 +149,25 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
     readImage: (ref, signal) => ctx.openpocketPlatform?.readImage?.(ref,signal) ?? Promise.resolve(null),
   })
   let profile = config.profile ?? '480p'
-  let run: { abort: AbortController; id: string; ready: Promise<void>; stopUnconfirmed: boolean; mounted?: Mounted } | undefined
+  let sessionScope: 'bound' | 'shared' = config.sessionScope ?? 'bound'
+  panel.setSessionScope(sessionScope)
+  const videoListeners = new Set<(jpeg: Uint8Array) => void>()
+  let run: DeviceRun | undefined
   let disposed = false
 
   async function activate(opts: Activate, device: StartOptions | {link: BleLink; media: MediaListener}, supplied?: HostPlatform, gui?: ConnectionHooks) {
     if (disposed || run || opts.execute !== true || opts.confirmRisk !== true || !required(opts.sessionId))
       throw new Error('Select one main session and explicitly confirm device operation.')
-    const platform = supplied ?? ctx.openpocketPlatform
+    const platform: HostPlatform | undefined = supplied
+      ? { ...ctx.openpocketPlatform, ...supplied }
+      : ctx.openpocketPlatform
     if (!platform || (!gui?.localConsole && !ctx.attachments)) throw new Error('DSH attachments and OpenPocket platform bridge required.')
     const store = ctx.attachments
     const bridge = platform.bridge
     const transport: ProviderTransport = {resolveCredential: ref => platform.resolveCredential(ref), fetch:platform.fetch}
     const speech = platform.speechProvider ?? (config.speech ? createOpenAICompatibleSpeech(config.speech, transport) : undefined)
-    if (!speech && !gui) throw new Error('Configure a speech provider before starting.')
     const vision = config.vision ? { endpoint: config.vision, caption: createOpenAICompatibleCaption(config.vision.baseUrl, transport) } : undefined
-    const owner: NonNullable<typeof run> = {id:opts.sessionId, abort:new AbortController(), ready: Promise.resolve(), stopUnconfirmed:false, mounted:undefined}
+    const owner: DeviceRun = {id:opts.sessionId, abort:new AbortController(), ready: Promise.resolve(), stopUnconfirmed:false}
     const signal = opts.signal ? AbortSignal.any([opts.signal,owner.abort.signal]) : owner.abort.signal
     signal.throwIfAborted()
     const consent = {execute:true,confirmRisk:true}
@@ -169,19 +182,22 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
       let ownedByRuntime = false, cleaned = false
       let mounted: Mounted | undefined
       let privacyPaused = false
+      let privacyEpoch = 0
+      let privacyAbort = new AbortController()
       const pictures = new Pictures(bridge.lifecycle.now().epoch, config.watchOptions)
       const applyPrivacyPause = (paused: boolean) => {
         const next = paused === true
         if (privacyPaused === next) return
         privacyPaused = next
-        diagnostics.record('info', 'session', 'session.privacy_pause', { paused: next })
         if (next) {
+          privacyEpoch++
+          privacyAbort.abort()
           pictures.clear()
           panel.clearPreview()
           if (gui) panel.telemetry({ dbfs: null })
-        }
+        } else privacyAbort = new AbortController()
         gui?.onPrivacyPauseChanged?.(next)
-        mounted?.setPrivacyPaused(next)
+        diagnostics.record('info', 'session', 'session.privacy_pause', { paused: next })
       }
       const clear = () => {
         if (cleaned) return
@@ -189,7 +205,6 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         for (const fn of off.splice(0).reverse()) fn()
         panel.clearPreview()
         if (gui) {
-          gui.onPrivacyPauseChanged?.(false)
           panel.telemetry({attitude:null,dbfs:null,device:null})
         }
         if (run === owner) run = undefined
@@ -208,7 +223,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         let actualProfile = profile
         if ('deviceId' in device) {
           const cfg = {receiver:device.receiver,networkMode:device.networkMode,ssid:device.ssid,password:device.password,resolution:device.resolution ?? profile,
-            bitrateKbps:device.bitrateKbps,fps:device.fps,requireNewPair:device.requireNewPair}
+            bitrateKbps:device.bitrateKbps,fps:device.fps,bitrateAdaptive:device.bitrateAdaptive,copy2Sd:device.copy2Sd,requireNewPair:device.requireNewPair}
           validateStreamConfig(cfg)
           if (!required(device.deviceId)) throw new Error('Select a Pocket 3 first.')
           actualProfile = cfg.resolution
@@ -233,9 +248,15 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             const socket = await media.openStaControl!(signal)
             signal.throwIfAborted()
             gui?.progress('starting')
-            existingSta = await openDatalink(socket, consent, signal, () => {}, () => {
-              if (!ownedByRuntime) owner.abort.abort()
-            }, entry => diagnostics.trace(entry))
+            // Hand the live socket to the runtime after startup. A subsequent stop must
+            // leave it available for the final bounded brake, even when the caller aborts.
+            const opening = new AbortController()
+            const cancelOpening = () => opening.abort()
+            signal.addEventListener('abort', cancelOpening, {once:true})
+            try {
+              existingSta = await openDatalink(socket, consent, opening.signal, () => {},
+                () => owner.abort.abort(), entry => diagnostics.trace(entry))
+            } finally { signal.removeEventListener('abort', cancelOpening) }
             diagnostics.record('info', 'sta', 'ap.datalink_ok', { ms: Math.round(performance.now() - apOpenStart) })
             signal.throwIfAborted()
             const epoch = bridge.lifecycle.now().epoch
@@ -305,19 +326,24 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             const bleStart = performance.now()
             diagnostics.record('info', 'ble', 'ble.connect_start')
             const bleTask = bridge.ble.connect(device.deviceId, signal).then(l => {
-              link = l
               diagnostics.record('info', 'ble', 'ble.connect_ok', {ms:Math.round(performance.now()-bleStart)})
               return l
             })
             const rtmpStart = performance.now()
             const rtmpTask = bridge.rtmp.listen({localAddress:cfg.receiver,port:1935,app:'live',streamKey:'pocket'},signal).then(m => {
-              media = m
               diagnostics.record('info', 'rtmp', 'rtmp.listen_ok', {port:1935, ms:Math.round(performance.now()-rtmpStart)})
               return m
             })
             const [bleRes, rtmpRes] = await Promise.allSettled([bleTask, rtmpTask])
-            if (bleRes.status === 'rejected') { failureCode = 'BLE_CONNECT_FAILED'; throw bleRes.reason }
+            // Keep a successful listener available to rollback even when BLE failed.
+            if (bleRes.status === 'rejected') {
+              if (rtmpRes.status === 'fulfilled') media = rtmpRes.value
+              failureCode = 'BLE_CONNECT_FAILED'
+              throw bleRes.reason
+            }
+            link = bleRes.value
             if (rtmpRes.status === 'rejected') { failureCode = 'RTMP_BIND'; throw rtmpRes.reason }
+            media = rtmpRes.value
             signal.throwIfAborted()
             const epoch = bridge.lifecycle.now().epoch
             let confirmedAt:number|undefined, ready!:()=>void
@@ -365,14 +391,6 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         signal.throwIfAborted()
         const epoch = bridge.lifecycle.now().epoch
         const previewId = media.previewId
-        off.push(media.onFrame(f => {
-          if (privacyPaused) return
-          if (f.received.epoch === epoch) {
-            pictures.add(f)
-            panel.setPreview(previewId, f.jpeg)
-            gui?.onVideoFrame?.(f.jpeg)
-          }
-        }))
         const display: HardwareBridge['display'] = {
           update(v) {panel.display.update(v);bridge.display.update(v)},
           onAction(fn) {
@@ -382,13 +400,25 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         }
         let ble: Status['ble'] = apDirect ? 'disconnected' : 'connected'
         off.push(bridge.lifecycle.onEvent(e=>{if(e.epoch===epoch && e.type==='link' && e.link==='ble') ble=e.connected?'connected':'disconnected'}))
-        const attach = async (bytes: Uint8Array, s: AbortSignal) => {
-          s.throwIfAborted()
-          if (!store) throw Error('DSH image attachments unavailable in the standalone console.')
-          const ref = await untilAbort(store.saveImage({mediaType:'image/jpeg',data:bytes}),s)
-          if (!ref.attachmentId || ref.mediaType!=='image/jpeg' || ![ref.width,ref.height,ref.bytes].every(n=>Number.isSafeInteger(n)&&n>0))
-            throw new Error('DSH returned an invalid JPEG reference.')
-          return ref
+        function beginImageOperation(caller: AbortSignal) {
+          const startEpoch = privacyEpoch
+          const signal = AbortSignal.any([caller, privacyAbort.signal])
+          function check() {
+            if (privacyPaused || startEpoch !== privacyEpoch)
+              throw new Error('宿主隐私暂停已取消本次画面请求。')
+            signal.throwIfAborted()
+          }
+          check()
+          async function attach(bytes: Uint8Array) {
+            check()
+            if (!store) throw Error('DSH image attachments unavailable in the standalone console.')
+            const ref = await untilAbort(store.saveImage({mediaType:'image/jpeg',data:bytes}, {signal}),signal)
+            check()
+            if (!ref.attachmentId || ref.mediaType!=='image/jpeg' || ![ref.width,ref.height,ref.bytes].every(n=>Number.isSafeInteger(n)&&n>0))
+              throw new Error('DSH returned an invalid JPEG reference.')
+            return ref
+          }
+          return {signal, check, attach}
         }
         const route = apDirect ? 'sta' : (gui?.controlRoute ?? config.controlRoute ?? 'ble')
         const prepare = async (frames: readonly VideoFrame[],s:AbortSignal) => {
@@ -399,37 +429,44 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         const stream = live
         let meterAt=-Infinity
         let poseTimer: ReturnType<typeof setTimeout> | undefined, meterTimer: ReturnType<typeof setTimeout> | undefined
-        if (gui) {
-          off.push(media.onCameraPcm(chunk=>{
-            if (privacyPaused) return
-            if(chunk.source!=='camera_mic' || chunk.received.epoch!==epoch) return
-            gui.onCameraAudio?.(chunk)
-            if(chunk.received.atMs-meterAt<100) return
-            meterAt=chunk.received.atMs
-            const rms=pcmRms(chunk)
-            panel.telemetry({dbfs:rms>0 ? Math.max(-96,20*Math.log10(rms)) : -96})
-            clearTimeout(meterTimer)
-            meterTimer=setTimeout(()=>panel.telemetry({dbfs:null}),1000)
-          }),()=>{clearTimeout(meterTimer);clearTimeout(poseTimer)})
+        if (gui) off.push(() => { clearTimeout(meterTimer); clearTimeout(poseTimer) })
+        const handleGuiAudio = (chunk: PcmChunk) => {
+          if (!gui || privacyPaused || chunk.received.epoch !== epoch) return
+          gui.onCameraAudio?.(chunk)
+          if (chunk.received.atMs - meterAt < 100) return
+          meterAt = chunk.received.atMs
+          const rms = pcmRms(chunk)
+          panel.telemetry({ dbfs: rms > 0 ? Math.max(-96, 20 * Math.log10(rms)) : -96 })
+          clearTimeout(meterTimer)
+          meterTimer = setTimeout(() => panel.telemetry({ dbfs: null }), 1000)
         }
         failureCode=route==='sta'?'STA_CONTROL':'SESSION_START'
         ownedByRuntime=true
         mounted=await mountPocket({...bridge,display},link,media,{
-          emit(type,value) { ctx.emit?.('openpocket/audio-'+type,value) },
+          emit(type,value) {
+            if (type === 'input' && value && typeof value === 'object' && 'pcm' in value) {
+              handleGuiAudio(value as PcmChunk)
+            }
+            ctx.emit?.('openpocket/audio-'+type,value)
+          },
           reply(source,transcript,s) { return conversation.reply([{type:'text',text:'['+source+'] '+transcript}],s) },
-          async wake(frames,s) {
+          async wake(frames,caller) {
+            const {signal, check, attach} = beginImageOperation(caller)
             const selected=selectVisionFrames(frames,bridge.lifecycle.now(),null,'recent',5000)
-            const result=await prepare(selected,s)
+            const result=await prepare(selected,signal)
             const parts:MainPart[]=[{type:'text',text:'Observed scene change. Reply briefly when helpful, or reply NO_OP.'}]
             if(result.kind==='vl-fallback') parts.push({type:'text',text:result.text})
-            else for(const f of result.frames) parts.push({type:'text',text:'PTS '+f.ptsMs+' ms'},{type:'image',attachment:await attach(f.jpeg,s)})
-            return conversation.wake(parts,s)
+            else for(const f of result.frames) parts.push({type:'text',text:'PTS '+f.ptsMs+' ms'},{type:'image',attachment:await attach(f.jpeg)})
+            check()
+            const decision = await conversation.wake(parts,signal)
+            check()
+            return decision
           },
           reclaim: count=>conversation.reclaim(count),
-          async image(view,after,s) {
-            if (privacyPaused) throw new Error('相机当前处于隐私暂停状态，请先恢复后再获取画面。')
-            const selected=await pictures.select(view,after,bridge.lifecycle,s)
-            const result=await prepare(selected,s)
+          async image(view,after,caller) {
+            const {signal, check, attach} = beginImageOperation(caller)
+            const selected=await pictures.select(view,after,bridge.lifecycle,signal)
+            const result=await prepare(selected,signal)
             let jpeg=selected[selected.length-1].jpeg
             let sequence: Observation['sequence']
             if (selected.length > 1 && result.kind === 'image') {
@@ -437,31 +474,49 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
               const fitsWire = selected.reduce((n,f)=>n+4*Math.ceil(f.jpeg.length/3),0) <= 1500000
               let composed = false
               if (compose && (platform.composeMontage || fitsWire)) {
-                try { jpeg = await compose(selected,s); composed = true } catch { s.throwIfAborted() }
+                try { jpeg = await untilAbort(compose(selected,signal),signal); composed = true } catch { check() }
               }
-              if (!composed) sequence = await Promise.all(selected.map(async f => ({ptsMs:f.ptsMs, attachment:await attach(f.jpeg,s)})))
+              if (!composed) sequence = await Promise.all(selected.map(async f => ({ptsMs:f.ptsMs, attachment:await attach(f.jpeg)})))
             }
             const latest=selected[selected.length-1]
-            return {epoch,receivedAtMs:latest.received.atMs,captureEarliestMs:latest.captureEarliestMs,attachment:sequence?.at(-1)?.attachment ?? await attach(jpeg,s), ...(sequence ? {sequence} : {}),
+            const attachment = sequence?.at(-1)?.attachment ?? await attach(jpeg)
+            check()
+            return {epoch,receivedAtMs:latest.received.atMs,captureEarliestMs:latest.captureEarliestMs,attachment, ...(sequence ? {sequence} : {}),
               ...(result.kind==='vl-fallback'?{visionText:result.text}:{})}
           },
-          async zoomImage(region,after,s) {
-            if (privacyPaused) throw new Error('相机当前处于隐私暂停状态，请先恢复后再获取画面。')
+          async zoomImage(region,after,caller) {
+            const {signal, check, attach} = beginImageOperation(caller)
             const crop = platform.cropImage ?? bridge.display.cropImage
             if (!crop) throw new Error('当前平台桥不支持局部放大裁剪。')
-            const selected=await pictures.select('stable',after,bridge.lifecycle,s)
+            const selected=await pictures.select('stable',after,bridge.lifecycle,signal)
             const latest=selected[selected.length-1]
-            const croppedBytes = await crop(latest.jpeg, region, s)
-            s.throwIfAborted()
+            check()
+            const croppedBytes = await untilAbort(crop(latest.jpeg, region, signal), signal)
+            check()
             const croppedFrame: VideoFrame = { ...latest, jpeg: croppedBytes }
-            const result = await prepare([croppedFrame], s)
+            const result = await prepare([croppedFrame], signal)
+            const attachment = await attach(croppedBytes)
+            check()
             return {
               epoch, receivedAtMs: latest.received.atMs, captureEarliestMs: latest.captureEarliestMs, region,
-              attachment: await attach(croppedBytes, s),
+              attachment,
               ...(result.kind === 'vl-fallback' ? { visionText: result.text } : {}),
             }
           },
           latestLumaGrid: () => privacyPaused ? null : pictures.latestLumaGrid(),
+          videoFrame(f) {
+            if (privacyPaused || signal.aborted) return
+            const current = privacyEpoch
+            pictures.add(f)
+            panel.setPreview(previewId, f.jpeg)
+            if (current !== privacyEpoch) return
+            gui?.onVideoFrame?.(f.jpeg)
+            for (const fn of videoListeners) {
+              if (current !== privacyEpoch) break
+              try { fn(f.jpeg) } catch {}
+            }
+          },
+          stopping: () => applyPrivacyPause(true),
           isPrivacyPaused: () => privacyPaused,
           setPrivacyPaused: applyPrivacyPause,
           status:()=>({ble,rtmp:'streaming',control:route,activeInputs:[],dsh:'registered',modelLink:platform.modelLink?.(owner.id)??'unknown',
@@ -489,25 +544,27 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         if (gui) {
           off.push(panel.bindDeviceControl(async (req, s) => {
             if (req.scope === 'privacy') {
-              const res = await mounted!.session.setPrivacyPause!(req.paused, s)
-              return { applied: [res.paused ? 'privacy=paused' : 'privacy=resumed'], status: res.status }
+              s.throwIfAborted()
+              signal.throwIfAborted()
+              mounted!.setPrivacyPaused(req.paused)
+              return { applied: [req.paused ? 'privacy=paused' : 'privacy=resumed'], status: mounted!.session.status() }
             }
             if (req.scope === 'gimbal') {
-              if ('action' in req && req.action === 'stop_gimbal') {
+              if ('action' in req) {
                 const res = await mounted!.session.stopGimbal!({ stopTracking: req.stopTracking }, s)
                 return { applied: res.applied, status: res.status }
               }
-              if ('path' in req && req.path) {
-                const res = await mounted!.session.runGimbalPath!(req.path, s)
+              if ('path' in req) {
+                const res = await mounted!.manualPath(req.path, s)
                 return { applied: res.applied, status: res.status }
               }
-              if ('joystick' in req && req.joystick) {
+              if ('joystick' in req) {
                 const moving = mounted!.manualJoystick(req.joystick.x, req.joystick.y)
                 return { applied: [moving ? 'joystick=steer' : 'joystick=stop'], status: mounted!.session.status() }
               }
-              return mounted!.session.gimbalSettings!(req.input, s)
+              return mounted!.manualSettings(req.input, s)
             }
-            if (req.scope === 'tracking') return mounted!.session.trackSubject!(req.input, s)
+            if (req.scope === 'tracking') return mounted!.manualTracking(req.input, s)
             return mounted!.session.cameraControl!(req.input, s)
           }))
         }
@@ -552,8 +609,41 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
     start:(opts:StartOptions)=>activate(opts,opts),
     // The caller has already witnessed both media tracks when handing over a live session.
     attach:(opts:Activate & {link:BleLink;media:MediaListener})=>activate(opts,opts),
-    session:(id?:string)=>run?.id===id ? run?.mounted?.session : undefined,
+    session(id?:string) {
+      const session = run?.mounted?.session
+      if (!session || (sessionScope !== 'shared' && id !== run?.id)) return undefined
+      return {
+        ...session,
+        // Bind to the caller resolved by the host. A tool cannot claim another
+        // conversation's pause by supplying an id in its arguments.
+        async setPrivacyPause(paused:boolean, s:AbortSignal) {
+          if (!paused && !id && session.status().privacyPaused)
+            throw new Error('请在控制台恢复匿名会话的隐私暂停。')
+          return session.setPrivacyPause(paused, s, id)
+        },
+      }
+    },
+    activeSessionId:()=>run?.id,
+    getSessionScope:()=>sessionScope,
+    setSessionScope:(next:'bound'|'shared')=>{
+      if (next !== 'bound' && next !== 'shared') throw new Error('Invalid sessionScope')
+      sessionScope = next
+      panel.setSessionScope(next)
+    },
+    setSpeechProvider:(provider:SpeechProvider | undefined)=>{ run?.mounted?.voice.setProvider(provider) },
+    setInputMode:async (mode:InputMode)=>{
+      if (!run?.mounted) throw new Error('No active session')
+      await run.mounted.selectInput(mode)
+    },
+    setWatch:(on:boolean)=>{ run?.mounted?.watch(on) },
+    notifyExternalPlayback:(playing:boolean, atMs?:number, text?:string)=>{
+      run?.mounted?.voice.notifyExternalPlayback(playing, atMs, text)
+    },
+    onVideoFrame:(fn:(jpeg:Uint8Array)=>void)=>{
+      videoListeners.add(fn)
+      return () => { videoListeners.delete(fn) }
+    },
     present:(update:Parameters<Mounted['present']>[0])=>run?.mounted?.present(update),
-    stop, async dispose(){disposed=true;await stop();panel.close()}
+    stop, async dispose(){disposed=true;videoListeners.clear();await stop();panel.close()}
   }
 }

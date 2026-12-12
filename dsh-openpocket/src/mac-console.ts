@@ -10,7 +10,6 @@ import {launchDesktopBridge} from './desktop-bridge.js'
 import {readCameraApCredentials, validateStreamConfig} from './livestream.js'
 import {untilAbort} from './transaction.js'
 
-const utf8 = new TextEncoder()
 type Host = ReturnType<typeof createPocketHost>
 type Candidate = {id:string;name:string;rssi:number|null}
 interface ConsoleOptions {
@@ -28,7 +27,7 @@ interface LocalAvBridge {
   disable(): Promise<LocalStreamStatus>
   setPaused?(paused: boolean): LocalStreamStatus
   pushFrame(jpeg: Uint8Array): void
-  pushAudio(chunk: PcmChunk & { source: 'camera_mic' }): void
+  pushAudio(chunk: PcmChunk): void
   stopStream(): Promise<void>
 }
 interface DebugLeaseStore {
@@ -43,19 +42,20 @@ interface SavedWifiStore {
   readPassword(ssid: string, signal?: AbortSignal): Promise<string>
   clear(): Promise<void>
 }
+interface WifiRollback { cameraSsid:string; restoreSsid:string; interface:string }
 interface MacIO {
   defaultHelper():string
   runtimeInfo?(helperPath:string):Promise<Partial<DiagnosticRuntime>>
-  diagnosticSink?():(entry?:DiagnosticEntry)=>void
+  diagnosticSink?():((entry?:DiagnosticEntry)=>void) & {clear?:()=>Promise<void>;flush?:()=>Promise<void>}
   createDebugLeaseStore?(): DebugLeaseStore
-  createSavedWifiStore?(): SavedWifiStore
+  createSavedWifiStore?(helperPath:string): SavedWifiStore
   debugLeaseTtlMs?: number
   createLocalAvBridge?(opts?: { defaultPort?: number; onChange?: (status: LocalStreamStatus) => void }): LocalAvBridge
   interfaces():{name:string;address:string}[]
   wifiNetworks?():Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
   wifiPassword?(ssid:string,signal:AbortSignal,options?:{onOutcome?:(info:{ok:boolean;cancelled?:boolean;exitCode?:number;timedOut?:boolean})=>void}):Promise<string>
-  joinCameraWifi?(helperPath:string,ssid:string,password:string,signal:AbortSignal,options?:{onOutcome?:(info:Record<string,unknown>)=>void}):Promise<{localAddress:string;interface:string;method:string;joinMs:number;dhcpMs:number;addedPreferred:boolean}>
-  restoreMacWifi?(helperPath:string,options:{removeSsid?:string;restoreSsid?:string},signal?:AbortSignal):Promise<{ok:boolean;method:string;ms:number}>
+  joinCameraWifi?(helperPath:string,ssid:string,password:string,signal:AbortSignal,options:{onPrepared:(plan:WifiRollback)=>void;onOutcome?:(info:Record<string,unknown>)=>void}):Promise<{localAddress:string;interface:string;method:string;joinMs:number;dhcpMs:number}>
+  restoreMacWifi?(helperPath:string,options:WifiRollback,signal?:AbortSignal):Promise<{ok:boolean;method:string;ms:number}>
   discover(path:string,signal:AbortSignal,onCandidate?:(row:Candidate)=>void):Promise<Candidate[]>
   launch(path:string,choice:Parameters<typeof launchDesktopBridge>[1],signal:AbortSignal):Promise<Lease>
   listen:typeof listenPocketPanel
@@ -63,9 +63,22 @@ interface MacIO {
 async function systemIO():Promise<MacIO> {
   const platform='../native/mac-console.mjs', native='../native/local.mjs', streams='../native/local-streams.mjs'
   const os=await import(platform), apple=await import(native), av=await import(streams)
+  if (typeof apple.hasEmbeddedIosBridge === 'function' && apple.hasEmbeddedIosBridge()) {
+    return {
+      defaultHelper:os.defaultHelper, runtimeInfo:os.runtimeInfo, diagnosticSink:os.createDiagnosticFileSink,
+      createDebugLeaseStore:os.createDebugLeaseStore,
+      createSavedWifiStore:os.createSystemSavedWifiStore,
+      createLocalAvBridge:av.createLocalAvBridge,
+      interfaces:os.privateInterfaces,
+      wifiNetworks:async()=>({networks:[],security:'unknown',currentHidden:false,keychainAvailable:false,autoWifiAvailable:false}),
+      discover:(_path,signal,onCandidate)=>apple.discoverEmbedded(signal,onCandidate),
+      launch:(_path,choice,signal)=>apple.launchEmbedded(choice,signal),
+      listen:listenPocketPanel,
+    }
+  }
   return {defaultHelper:os.defaultHelper,runtimeInfo:os.runtimeInfo,diagnosticSink:os.createDiagnosticFileSink,
     createDebugLeaseStore:os.createDebugLeaseStore,
-    createSavedWifiStore:os.createSavedWifiStore,
+    createSavedWifiStore:os.createSystemSavedWifiStore,
     createLocalAvBridge:av.createLocalAvBridge,
     interfaces:os.privateInterfaces,wifiNetworks:os.wifiPicker,wifiPassword:os.wifiPassword,
     joinCameraWifi:os.joinCameraWifi,restoreMacWifi:os.restoreMacWifi,discover:apple.discoverDesktop,
@@ -78,7 +91,8 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
   if(!options.sessionId.trim() || !path.startsWith('/') || path.includes('\0')) throw Error('Invalid Mac console configuration')
   const panel=host.panel
   const diagnostics=panel.diagnostics
-  const offSink=io.diagnosticSink ? diagnostics.onRecord(io.diagnosticSink()) : undefined
+  const diagnosticSink=io.diagnosticSink?.()
+  const offSink=diagnosticSink ? diagnostics.onRecord(diagnosticSink) : undefined
   if (io.runtimeInfo) {
     try {
       const info = await io.runtimeInfo(path)
@@ -91,7 +105,8 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
   })
   if (avBridge) panel.setLocalStream(avBridge.status())
   const debugStore = io.createDebugLeaseStore?.()
-  let listenerUrl: string | undefined
+  let panelListener: Awaited<ReturnType<typeof listenPocketPanel>> | undefined
+  let debugGeneration = 0
   let debugEnabled = false
   let debugExpiresAt: string | null = null
   let debugTtlMinutes = 30
@@ -105,18 +120,20 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
     }
   }
   async function revokeDebugAccess(reason: 'disabled' | 'expired' | 'closed') {
+    debugGeneration++
+    if (debugStore) panelListener?.revokeDebugAccess()
     if (debugTimer) { clearTimeout(debugTimer); debugTimer = undefined }
     const wasEnabled = debugEnabled
     debugEnabled = false
     debugExpiresAt = null
-    if (debugStore) await debugStore.clear().catch(() => {})
     if (!closed && debugStore) panel.setDebugAccess(debugStatus())
     if (wasEnabled && reason !== 'closed') {
       diagnostics.record('info', 'runtime', reason === 'expired' ? 'debug_access.expired' : 'debug_access.disabled')
     }
+    if (debugStore) await debugStore.clear().catch(() => {})
   }
   if (debugStore) panel.setDebugAccess(debugStatus())
-  const savedWifiStore = io.createSavedWifiStore?.()
+  const savedWifiStore = io.createSavedWifiStore?.(path)
   let savedWifiMeta: SavedWifiMeta | null = null
   if (savedWifiStore) {
     savedWifiMeta = await savedWifiStore.loadMeta().catch(() => null)
@@ -126,7 +143,7 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
   let scan:{abort:AbortController; done:Promise<Candidate[]>}|undefined
   let closed=false
   let candidates=new Set<string>()
-  type Owner={work:AbortController; io:AbortController; lease?:Lease; start?:Promise<void>; release?:Promise<void>; stopping:boolean; switchedWifi?:{removeSsid:string; restoreSsid:string}}
+  type Owner={work:AbortController; io:AbortController; lease?:Lease; start?:Promise<void>; release?:Promise<void>; stopping:boolean; switchedWifi?:WifiRollback}
   let current:Owner|undefined
   let stopping:Promise<void>|undefined
   function release(owner:Owner) {
@@ -138,11 +155,16 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
         if (owner.switchedWifi && io.restoreMacWifi) {
           const restore = owner.switchedWifi
           owner.switchedWifi = undefined
+          let confirmed = false
           try {
             const res = await io.restoreMacWifi(path, restore, AbortSignal.timeout(20000))
+            confirmed = res.ok
             diagnostics.record(res.ok ? 'info' : 'warn', 'wifi', 'wifi.mac_restore', {ok:res.ok, method:res.method, ms:res.ms})
           } catch {
             diagnostics.record('warn', 'wifi', 'wifi.mac_restore', {ok:false, method:'error'})
+          }
+          if (!confirmed && !closed && current === owner) {
+            panel.setWifiRestoreWarning(true)
           }
         }
         if(current===owner)current=undefined
@@ -189,24 +211,24 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
     const useSavedWifi = networkMode === 'sta' && input.useSavedWifi === true
     const rememberWifi = networkMode === 'sta' && input.rememberWifi === true
     const pwdSource = networkMode === 'ap' ? 'none' : useSavedWifi ? 'saved' : input.useKeychainPassword === true ? 'keychain' : 'manual'
-    const ssidBytes = utf8.encode(input.ssid).length
-    let pwdBytes = utf8.encode(input.password).length
     let receiverAddress = input.localAddress
     diagnostics.record('info', 'session', 'connect.start', {
       networkMode, autoSwitchWifi, resolution:input.resolution, controlRoute:input.controlRoute, requireNewPairing:input.requireNewPairing,
-      ssidBytes, pwdBytes, pwdSource, rememberWifi, hasPublisher:!!input.publisher, hasMaxDelay:input.maximumDelayMs !== undefined,
+      pwdSource, rememberWifi, hasPublisher:!!input.publisher, hasMaxDelay:input.maximumDelayMs !== undefined,
     })
     const device={sessionId:options.sessionId,deviceId:input.deviceId,receiver:receiverAddress,networkMode,
       ssid:input.ssid,password:input.password,resolution:input.resolution,
       ...(input.bitrateKbps!==undefined ? {bitrateKbps:input.bitrateKbps} : {}),
       ...(input.fps!==undefined ? {fps:input.fps} : {}),
+      ...(input.bitrateAdaptive!==undefined ? {bitrateAdaptive:input.bitrateAdaptive} : {}),
+      ...(input.copy2Sd!==undefined ? {copy2Sd:input.copy2Sd} : {}),
       requireNewPair:input.requireNewPairing,
       execute:true,confirmRisk:true,signal}
     input.ssid='';input.password=''
     try {
       signal.throwIfAborted()
       if (autoSwitchWifi) {
-        if (!io.joinCameraWifi) throw new StartupError('MAC_WIFI_SWITCH_FAILED')
+        if (!io.joinCameraWifi || !io.restoreMacWifi) throw new StartupError('MAC_WIFI_SWITCH_FAILED')
         // Resolve model modalities while the Mac still has internet before joining the camera AP.
         await options.prepareSession?.(signal)
         signal.throwIfAborted()
@@ -229,8 +251,6 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
           } finally { await prepLink.disconnect().catch(() => {}) }
         } finally { await prepLease.close().catch(() => {}) }
         diagnostics.record('info', 'wifi', 'ap.creds_ok', {
-          ssidBytes: utf8.encode(apCreds.ssid).length,
-          pwdBytes: utf8.encode(apCreds.password).length,
           ms: Math.round(performance.now() - apPrepStart),
         })
         signal.throwIfAborted()
@@ -239,18 +259,17 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
         let switchMeta: Record<string, unknown> | undefined
         try {
           const joined = await io.joinCameraWifi(path, apCreds.ssid, apCreds.password, signal, {
+            onPrepared(plan) { owner.switchedWifi = plan },
             onOutcome(info) { switchMeta = info },
           })
-          owner.switchedWifi = { removeSsid: joined.addedPreferred ? apCreds.ssid : '', restoreSsid }
+          signal.throwIfAborted()
+          if (restoreSsid && owner.switchedWifi) owner.switchedWifi.restoreSsid = restoreSsid
           receiverAddress = joined.localAddress
           device.receiver = joined.localAddress
           diagnostics.record('info', 'wifi', 'wifi.mac_switch_ok', {
-            interface: joined.interface, method: joined.method, joinMs: joined.joinMs, dhcpMs: joined.dhcpMs, localAddress: joined.localAddress,
+            method: joined.method, joinMs: joined.joinMs, dhcpMs: joined.dhcpMs,
           })
         } catch (error) {
-          if (switchMeta?.code === 'MAC_WIFI_DHCP_TIMEOUT') {
-            owner.switchedWifi = { removeSsid: switchMeta.addedPreferred === true ? apCreds.ssid : '', restoreSsid }
-          }
           diagnostics.record('error', 'wifi', 'wifi.mac_switch_fail', switchMeta ?? { ok: false })
           throw error
         } finally { apCreds.ssid = ''; apCreds.password = '' }
@@ -264,8 +283,7 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
           if(!savedWifiStore) throw new Error()
           device.password = await untilAbort(savedWifiStore.readPassword(device.ssid, signal), signal)
           validateStreamConfig(device)
-          pwdBytes = utf8.encode(device.password).length
-          diagnostics.record('info', 'wifi', 'wifi.saved_load', { ok: true, pwdBytes, ms: Math.round(performance.now() - savedStart) })
+          diagnostics.record('info', 'wifi', 'wifi.saved_load', { ok: true, ms: Math.round(performance.now() - savedStart) })
         } catch (err) {
           const code = signal.aborted || (err instanceof StartupError && err.code === 'START_CANCELLED')
             ? 'START_CANCELLED' : 'WIFI_SAVED_UNAVAILABLE'
@@ -284,8 +302,7 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
           device.password=await untilAbort(io.wifiPassword(device.ssid,signal,{onOutcome(info){outcome=info}}),signal)
           if(!device.password) throw new Error()
           validateStreamConfig(device)
-          pwdBytes = utf8.encode(device.password).length
-          diagnostics.record('info', 'keychain', 'keychain.lookup', {ok:true, pwdBytes, ms:Math.round(performance.now()-kcStart)})
+          diagnostics.record('info', 'keychain', 'keychain.lookup', {ok:true, ms:Math.round(performance.now()-kcStart)})
         } catch {
           const code = signal.aborted ? 'START_CANCELLED' : 'WIFI_KEYCHAIN_UNAVAILABLE'
           diagnostics.record('warn', 'keychain', 'keychain.lookup', {
@@ -302,12 +319,17 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
       signal.throwIfAborted()
       fallback='HELPER_START'
       const launchStart = performance.now()
-      const effectiveMaxDelayMs = input.maximumDelayMs ?? 2500
+      const effectiveMaxDelayMs = input.maximumDelayMs
       owner.lease=await io.launch(path,{enable:true,deviceId:input.deviceId,localAddress:receiverAddress,
         publisher:input.publisher, maximumDelayMs:effectiveMaxDelayMs,
         trace:entry=>diagnostics.trace(entry),
-        confirmPublisher:input.controlRoute==='sta' && !input.publisher
-          ? async () => true : undefined},owner.io.signal)
+        confirmPublisher:networkMode==='sta' && !input.publisher
+          ? async (address, permission) => {
+            const approval = AbortSignal.any([signal, permission, AbortSignal.timeout(60000)])
+            await panel.confirmPublisher(address, approval)
+            approval.throwIfAborted()
+            return current === owner && !closed && !owner.stopping
+          } : undefined},owner.io.signal)
       diagnostics.record('info', 'runtime', 'helper.ready', {ms:Math.round(performance.now()-launchStart)})
       signal.throwIfAborted()
       const platform:HostPlatform={bridge:owner.lease.bridge,
@@ -337,6 +359,7 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
           if (!closed) panel.setSavedWifi(savedWifiMeta)
           diagnostics.record('info', 'wifi', 'wifi.saved_store', { ok: true, hasPassword: savedWifiMeta.hasPassword })
         } catch {
+          if (!closed && current === owner) panel.setWifiSaveWarning(true)
           diagnostics.record('warn', 'wifi', 'wifi.saved_store', { ok: false })
         }
       }
@@ -405,6 +428,8 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
       validateStreamConfig({receiver:receiverToCheck,networkMode:input.networkMode,ssid:input.ssid,password:input.password,resolution:input.resolution})
       if(!['ble','sta'].includes(input.controlRoute))throw Error('Invalid control route')
       const owner:Owner={work:new AbortController(),io:new AbortController(),stopping:false}
+      panel.setWifiRestoreWarning(false)
+      panel.setWifiSaveWarning(false)
       current=owner
       owner.start=Promise.resolve().then(()=>start(owner,input)).catch(async error=>{
         await release(owner).catch(()=>{})
@@ -439,23 +464,30 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
           await revokeDebugAccess('disabled')
           return debugStatus()
         }
-        if (!listenerUrl) throw Error('本机控制台尚未就绪。')
+        if (!panelListener) throw Error('本机控制台尚未就绪。')
         const ttlMin = opts.ttlMinutes ?? 30
         const ttlMs = io.debugLeaseTtlMs !== undefined ? io.debugLeaseTtlMs : ttlMin * 60 * 1000
         const now = Date.now()
-        const enabledAt = new Date(now).toISOString()
-        const expiresAt = new Date(now + ttlMs).toISOString()
+        const expiresAtMs = now + ttlMs
+        const expiresAt = new Date(expiresAtMs).toISOString()
+        const url = panelListener.issueDebugUrl(expiresAtMs)
+        const generation = ++debugGeneration
         if (debugTimer) { clearTimeout(debugTimer); debugTimer = undefined }
-        await debugStore.write({ url: listenerUrl, sessionId: options.sessionId, enabledAt, expiresAt })
-        if (closed) {
-          await debugStore.clear().catch(() => {})
-          return debugStatus()
+        debugTimer = setTimeout(() => {
+          if (generation === debugGeneration) void revokeDebugAccess('expired')
+        }, ttlMs)
+        const timer: unknown = debugTimer
+        if (timer && typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') timer.unref()
+        try {
+          await debugStore.write({ url, sessionId: options.sessionId, enabledAt: new Date(now).toISOString(), expiresAt })
+        } catch (error) {
+          if (generation === debugGeneration) await revokeDebugAccess('disabled')
+          throw error
         }
+        if (generation !== debugGeneration) return debugStatus()
         debugEnabled = true
         debugTtlMinutes = ttlMin
         debugExpiresAt = expiresAt
-        debugTimer = setTimeout(() => { void revokeDebugAccess('expired') }, ttlMs)
-        debugTimer.unref?.()
         diagnostics.record('info', 'runtime', 'debug_access.enabled', { ttlMinutes: ttlMin })
         const next = debugStatus()
         panel.setDebugAccess(next)
@@ -465,15 +497,17 @@ export async function createMacConsole(host:Host, options:ConsoleOptions, inject
   })
   try {
     const listener=await io.listen(panel,{enable:true})
-    listenerUrl=listener.url
+    panelListener=listener
     let closing:Promise<void>|undefined
     return {url:listener.url,close(){
       if(!closing) {
         closed=true;unbind();offSink?.()
+        const revoked = revokeDebugAccess('closed')
         closing=(async()=>{
           try{await stop()}
           finally{
-            await revokeDebugAccess('closed')
+            await revoked
+            await diagnosticSink?.flush?.().catch(()=>{})
             await avBridge?.stopStream().catch(()=>{})
             await listener.close()
           }

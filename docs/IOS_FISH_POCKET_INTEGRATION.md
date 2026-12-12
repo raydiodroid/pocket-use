@@ -1,12 +1,12 @@
 # 将 OpenPocket 接入单个 Fish Pocket App
 
-本轮交付可加入 Fish Pocket app target 的 Swift/C 源码和预构建插件。已在本机编译共享 Apple 后端，检查了 Mac Catalyst 的 iOS 条件分支。当前工作区没有上游 Fish Pocket 工程、iPhoneOS SDK 或签名配置。下列 Xcode 步骤由具备这些条件的构建机执行，设备与热点步骤在 Gate 0 现场授权后执行。[原生源码](../ios/FishPocketOpenPocketBridge/)。完整仓库中的现场步骤见 docs/GATE0_RUNBOOK.md。
+将[原生源码](../ios/FishPocketOpenPocketBridge/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
 
 ## 1. 加入 app target
 
 先在具备上游访问权限的开发机从 imsai-sh/fish-pocket 建立自己的 Fork，记录选用的上游提交，在本地检出该提交的工作分支。按项目 MIT 许可保留 LICENSE、版权与许可声明；嵌入框架遵循各自许可证。个人侧载可使用自己的签名团队。[Fish Pocket 上游](https://github.com/imsai-sh/fish-pocket)
 
-1. 在本地已准备的 Fish Pocket checkout 中打开实际的 Xcode workspace 或 project，将 FishPocketOpenPocketBridge 目录中所有 Swift 文件和 OpenPocketBinding.c 加入主 app target 的 Compile Sources。依赖系统 Foundation、Network、CoreBluetooth、CoreMedia、CoreVideo、VideoToolbox、AudioToolbox、AVFoundation、CoreImage、CoreText、ImageIO 与 UIKit。开发基线为 Swift 5 语言模式、iOS 17+。保留 Fish Pocket 现有的 nodejs-mobile 与架构/签名设置。
+1. 在本地已准备的 Fish Pocket checkout 中打开实际的 Xcode workspace 或 project，将 FishPocketOpenPocketBridge 目录中所有 Swift 文件和 OpenPocketBinding.c 加入主 app target 的 Compile Sources。依赖系统 Foundation、Network、CoreBluetooth、CoreMedia、CoreVideo、VideoToolbox、AudioToolbox、AVFoundation、CoreImage、CoreText、ImageIO、Security 与 UIKit。开发基线为 Swift 5 语言模式、iOS 17+。保留 Fish Pocket 现有的 nodejs-mobile 与架构/签名设置。
 2. 让 C 文件使用嵌入的 Node 24 自带的 node_api.h。向 Fish Pocket **现有、静态链接**的 Apple N-API 模块初始化函数加入以下注册。模块的实际导入名取自该 checkout 原有的 JS 调用点。注册只提供领取设备连接的函数，加载时没有扫描或监听副作用。
 
 ~~~c
@@ -25,7 +25,7 @@ npm pack --offline --ignore-scripts --pack-destination /tmp
 
 ## 2. 传递本次设备选择
 
-在设置页添加“选择 Pocket 3”操作。按钮调用 FishPocketSelection.shared.candidates，把回调中的 name/id 候选显示给用户。每次选定只打开一代连接。receiverAddress 取手机当前热点接口实际使用的私网 IPv4。接收器启动前由操作者根据热点或路由器租约核对相机 STA 地址并传 expectedPeer。首次独立配网可以先按 Gate 0 手册确认租约；随后为本次插件试验重新选择。来源不符的连接不占用本代接收器。
+在设置页添加“选择 Pocket 3”操作。按钮调用 FishPocketSelection.shared.candidates，把回调中的 name/id 候选显示给用户。每次选定只打开一代连接。receiverAddress 取手机当前热点接口实际使用的私网 IPv4。接收器启动前由操作者根据热点或路由器租约核对相机 STA 地址并传 expectedPeer。首次独立配网请先核对网络租约；随后为本次插件试验重新选择。来源不符的连接不占用本代接收器。
 
 ~~~swift
 try FishPocketSelection.shared.select(
@@ -68,7 +68,23 @@ async function activatePocket({ apple, ctx, platformServices, chosenSession,
 }
 ~~~
 
-宿主在可释放的 Cordis 作用域安装 openpocketPlatform，断开时释放该作用域，再为重连提供新实例。platformServices 提供主会话图像能力、短期凭据解析和已配置的语音服务，Apple 桥内置 ImageIO 时间戳拼图。宿主可接入表情图片读取与模型链路状态。consent 来自本次起播确认，包含 execute 与 confirmRisk。Wi-Fi 密码、fd 和短期令牌只在内存传递，不放入 URL、配置、命令行、调试日志或 ViewState。每次领取只成功一次。用户停止后先 await 宿主 close，再调用 FishPocketSelection.shared.release()；关闭未领取选择时也调用 release()。
+宿主在可释放的 Cordis 作用域安装 openpocketPlatform，断开时释放该作用域，再为重连提供新实例。platformServices 提供主会话图像能力、短期凭据解析和可选的语音服务，Apple 桥内置 ImageIO 时间戳拼图。宿主可接入表情图片读取与模型链路状态。consent 来自本次起播确认，包含 execute 与 confirmRisk。Wi-Fi 密码、fd 和短期令牌只在内存传递，不放入 URL、配置、命令行、调试日志或 ViewState。每次领取只成功一次。用户停止后先 await 宿主 close，再调用 FishPocketSelection.shared.release()；关闭未领取选择时也调用 release()。
+
+### 原生取景与本机凭据
+
+使用原生图层时，帧和清空操作必须按顺序投递到同一显示队列。请在接收端实现下面示例中的 `enqueuePreview` 和 `previewLayer`。
+
+~~~swift
+PocketNativePreviewBus.shared.attach({ buffer, pts in
+    DispatchQueue.main.async { enqueuePreview(buffer, pts) }
+}, onClear: {
+    DispatchQueue.main.async { previewLayer.flushAndRemoveImage() }
+})
+~~~
+
+暂停、隐藏、停播和切换发布者时桥会停止旧帧并通知清空。旧接口的宿主要监听 `PocketNativePreviewBus.didClearNotification` 清空已显示图像。退出时调用 `attach(nil)`。音频中断后会收到 `micInvalidated`，界面应移除失效输入并允许重选同一音源。
+
+「记住此次 Wi-Fi」默认关闭。用户选择后由静态 Apple 绑定的 `openPocketSavedWifi` 访问设备本地钥匙串，旧版文件需手动清除后重新输入。不要将该本地接口暴露给网页或远程桥。
 
 ## 3. 前台显示和链路
 
@@ -91,7 +107,7 @@ xcodebuild -exportArchive -archivePath /tmp/FishPocketOpenPocket.xcarchive \
   -exportPath /tmp/FishPocketOpenPocket-export -exportOptionsPlist "$FISH_EXPORT_OPTIONS"
 ~~~
 
-Xcode Organizer 也可完成同一开发签名导出。导出选项使用实际团队与设备授权的开发方式。确认签名及嵌入框架有效后，通过 Xcode Devices and Simulators 安装导出的单个 IPA。此步需要设备现场授权。首次启动先验证面板的离线状态，再进行 G0.1、G0.2、G0.3，并单独记录 iPhone 的系统版本、热点/蜂窝并发、音频输入与 20 分钟热基线。完整仓库中的逐项判据见 docs/GOALS.md。
+Xcode Organizer 也可完成同一开发签名导出。导出选项使用实际团队与设备授权的开发方式。确认签名及嵌入框架有效后，通过 Xcode Devices and Simulators 安装导出的单个 IPA。此步需要设备现场授权。首次启动先验证面板的离线状态，再进行 G0.1、G0.2、G0.3，并单独记录 iPhone 的系统版本、热点/蜂窝并发、音频输入与 20 分钟热基线。逐项判据见下方现场记录。
 
 
 ## 在本地复核 Swift 源码
@@ -126,9 +142,15 @@ swiftc -swift-version 5 -target arm64-apple-ios17.0-macabi -sdk "$SDKROOT_PATH" 
 
 真实 iPhone 目标仍须使用 iphoneos SDK 在实际 Fish Pocket app target 内编译并链接内嵌 Node，随后检查签名和安装。
 
-## G0.3 与单 App 四项现场记录
+## 现场验收记录
 
-完成 G0.1、G0.2 后，在 iPhone 前台手动开启个人热点，选择对应接口与相机租约。在接收 JPEG 与 48 kHz 机身 PCM 的同时，从相同主会话通过蜂窝访问已配置的模型与语音服务。记录系统与固件版本、推流档、声源、首帧与短音延迟、20 分钟热状态、是否断流和重启。现场表格在完整仓库的 docs/GATE0_RUNBOOK.md 的 G0.3 小节。
+| 阶段 | 验证事项 | 应记录的结果 |
+| --- | --- | --- |
+| G0.1 | 选机、BLE 配对、独立起停播与重连 | 起停应答、机身表现、双轨到达与断开时间 |
+| G0.2 | 短行程控制、运动取消、隐私暂停与恢复 | 机身姿态、实际停转、原生图层清空、用户麦中断及重开、暂停后零回调 |
+| G0.3 | 前台热点和蜂窝并发、热稳定性 | 按下列四项分别记录结果、条件和失败原因 |
+
+完成 G0.1、G0.2 后，在 iPhone 前台手动开启个人热点，选择对应接口与相机租约。在接收 JPEG 与 48 kHz 机身 PCM 的同时，从相同主会话通过蜂窝访问已配置的模型与语音服务。记录系统与固件版本、推流档、声源、首帧与短音延迟、20 分钟热状态、是否断流和重启。只记录匿名结果，不保存 Wi-Fi 凭据、真实设备标识和私人画面。
 
 1. 分别以 480p、720p 从首次配对走到实际双轨与独立停播。相机旁发出的短音须出现在 camera_mic。
 2. 在视野边缘更换物品，保持沉默。记录变化、自动转动、04/05 转稳、新图与主动回答的时间和内容。检查冷却与连转上限。

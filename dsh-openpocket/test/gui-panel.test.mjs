@@ -2,6 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createPocketHost } from '../lib/host.js'
+import { createMacConsole } from '../lib/mac-console.js'
+import { fakeSavedWifiStore } from './fixtures/saved-wifi.mjs'
 import { createPocketPanel } from '../lib/ui-server.js'
 import { StartupError } from '../lib/startup-diagnostics.js'
 import { loopbackHandler } from '../web/loopback.mjs'
@@ -288,6 +294,8 @@ async function openWizard(panel) {
   }
   async function refresh(){onView({data:await (await get(panel,'state')).text()})}
   const html=await (await panel.handle(new Request(origin+'/'))).text()
+  const rememberInput = html.match(/<input\b[^>]*\bid="remember-wifi"[^>]*>/)[0]
+  byId('remember-wifi').checked = /\schecked(?:\s|=|>)/i.test(rememberInput)
   const action=html.match(/<span id="iphone-hotspot-action">([^<]+)<\/span>/)?.[1]
   byId('iphone-hotspot-action').textContent=action
   byId('wifi-hint').textContent=html.match(/<p id="wifi-hint"[^>]*>([^<]+)<\/p>/)?.[1]
@@ -299,6 +307,84 @@ async function openWizard(panel) {
   return {byId,html,action,refresh,requests,stream,dropConnect(){dropNextConnect=true}}
 }
 
+test('iOS wizard persists Wi-Fi only after explicit selection and cannot reuse a cleared credential', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'openpocket-ios-wifi-'))
+  const store = fakeSavedWifiStore(dir)
+  const host = createPocketHost({})
+  const connections = []
+  const ssid = 'Fixture Hotspot', password = 'synthetic-ios-password'
+  host.startOnBridge = async device => { connections.push([device.ssid, device.password]) }
+  const consolePanel = await createMacConsole(host, { sessionId: 'wifi-consent-test', localConsole: true }, {
+    defaultHelper: () => '/synthetic/helper',
+    interfaces: () => [{ name: 'bridge100', address: '172.20.10.1' }],
+    wifiNetworks: async () => ({ networks: [], keychainAvailable: false, autoWifiAvailable: false }),
+    discover: async () => [{ id: target, name: 'Pocket 3', rssi: -43 }],
+    launch: async () => ({ bridge: {}, async close() {} }),
+    listen: async () => ({ url: origin + prefix, async close() {} }),
+    createSavedWifiStore: () => store,
+  })
+  t.after(async () => { await consolePanel.close(); await host.dispose(); await rm(dir, { recursive: true }) })
+  const iosPanel = {
+    handle: req => host.panel.handle(req),
+    async handleLoopback(req) {
+      const res = await host.panel.handleLoopback(req)
+      if (new URL(req.url).pathname === '/api/wifi-networks') res.headers.set('X-OpenPocket-Platform', 'ios')
+      return res
+    },
+  }
+  const firstPage = await openWizard(iosPanel)
+  assert.match(firstPage.byId('wifi-hint').textContent, /iOS/)
+  const remember = firstPage.byId('remember-wifi')
+  assert.equal(remember.checked, false)
+  async function submit({ byId, refresh }, network, pass) {
+    await byId('scan').fire('click')
+    await refresh()
+    const radio = byId('candidates').children[0].children[0]
+    radio.checked = true
+    radio.fire('change')
+    byId('ssid').value = network
+    byId('ssid').fire('input')
+    byId('wifi-password').value = pass
+    byId('resolution').value = '720p'
+    byId('control-route').value = 'sta'
+    await byId('connection-form').fire('submit')
+    await refresh()
+    await byId('stream-stop').fire('click')
+    await refresh()
+  }
+  await submit(firstPage, ssid, password)
+  assert.deepEqual(connections, [[ssid, password]])
+  assert.deepEqual(await readdir(dir), [])
+
+  remember.checked = true
+  remember.fire('change')
+  await submit(firstPage, ssid, password)
+  assert.deepEqual(connections, [[ssid, password], [ssid, password]])
+  assert.equal(await store.readPassword(ssid), password)
+  assert.equal(remember.checked, false)
+
+  const secondPage = await openWizard(iosPanel)
+  assert.equal(secondPage.byId('ssid').value, ssid)
+  assert.equal(secondPage.byId('remember-wifi').checked, false)
+  await submit(secondPage, 'Temporary Hotspot', 'synthetic-one-time-password')
+  assert.deepEqual(connections.at(-1), ['Temporary Hotspot', 'synthetic-one-time-password'])
+  assert.equal((await store.loadMeta()).ssid, ssid)
+  await submit(secondPage, ssid, '')
+  assert.deepEqual(connections.at(-1), [ssid, password])
+  await secondPage.byId('clear-saved-wifi').fire('click')
+  await secondPage.refresh()
+  assert.equal(secondPage.byId('remember-wifi').checked, false)
+  assert.deepEqual(await readdir(dir), [])
+
+  const current = await (await get(host.panel, 'state')).json()
+  const scan = await (await post(host.panel, 'scan', { generation: current.connection.generation })).json()
+  const stale = await post(host.panel, 'connect', setup(scan.generation, {
+    ssid, password: '', useSavedWifi: true, scanGeneration: scan.scanGeneration, localAddress: '172.20.10.1',
+  }))
+  assert.equal((await stale.json()).code, 'WIFI_SAVED_UNAVAILABLE')
+  assert.equal(connections.length, 4)
+})
+
 test('web form loads networks and interfaces without scanning, selects or edits an SSID, and clears credentials on submit',async t=>{
   const panel=createPocketPanel(),count=sideEffects(),inputs=[]
   let failureCode
@@ -308,8 +394,8 @@ test('web form loads networks and interfaces without scanning, selects or edits 
     inputs.push({...input});panel.setProgress('pairing')
   }}));t.after(()=>panel.close())
   const {byId,html,action,refresh,requests,stream,dropConnect}=await openWizard(panel)
-  assert.ok(!html.includes('id="publisher-check"'))
-  assert.ok(!html.includes('id="confirm-publisher"'))
+  assert.ok(html.includes('id="publisher-check" hidden'))
+  assert.ok(html.includes('id="confirm-publisher"'))
   assert.match(action,/iPhone.*解锁.*「设置 → 个人热点」.*「配对并起播」/)
   assert.match(html,/<p id="iphone-hotspot-hint"[^>]*>.*约 90 秒.*Mac.*Pocket 3.*搜不到/)
   assert.match(html,/<button[^>]*id="pair"[^>]*aria-describedby="iphone-hotspot-hint"/)
@@ -403,7 +489,7 @@ test('Keychain checkbox clears manual input, requests access only on pair, and p
   t.after(()=>panel.close())
   const {byId,html,refresh,requests,stream}=await openWizard(panel)
   assert.match(html,/<label>Wi-Fi 密码<input[^>]*><\/label>\s*<label class="toggle"><input type="checkbox" id="use-keychain-password">起播时从 macOS 钥匙串申请密码<\/label>/)
-  assert.match(byId('wifi-hint').textContent,/仅显示已保存.*可手动输入.*点击「配对并起播」.*不会写入磁盘或传回网页/)
+  assert.match(byId('wifi-hint').textContent,/仅显示已保存.*可手动输入.*点击「配对并起播」.*网络名称和密码存到系统钥匙串.*不会回传网页/)
   const choice=byId('use-keychain-password'), password=byId('wifi-password'), picker=byId('wifi-select')
   assert.equal(choice.checked,false)
   assert.equal(password.disabled,false)
@@ -541,6 +627,23 @@ test('loopback /api/device-control validates epoch and schema, forwards gimbal/c
   }
 })
 
+test('panel shows host privacy pause independently of camera SD recording', async t => {
+  const panel = createPocketPanel()
+  t.after(() => panel.close())
+  const {byId, refresh} = await openWizard(panel)
+  const {view} = await (await get(panel,'state')).json()
+  panel.display.update({...view, privacyPaused:true, previewVisible:true})
+  panel.telemetry({device:{recording:true, captureMode:'video'}})
+  await refresh()
+  assert.equal(byId('privacy-toggle').textContent, '恢复宿主音视频')
+  assert.equal(byId('privacy-veil').hidden, false)
+  assert.equal(byId('camera-state').textContent, '视频 · SD 卡录制中')
+  panel.telemetry({device:{recording:false, captureMode:'video'}})
+  await refresh()
+  assert.equal(byId('camera-state').textContent, '视频 · SD 卡未录制')
+  assert.equal(byId('privacy-veil').hidden, false)
+})
+
 test('streaming BLE scan publishes discovered candidates live over SSE and permits connect without waiting for scan to finish', async t => {
   const p = createPocketPanel(), calls = sideEffects()
   let finishScan
@@ -570,4 +673,121 @@ test('streaming BLE scan publishes discovered candidates live over SSE and permi
   assert.equal((await pendingScan).status, 409)
   assert.equal((await (await get(p, 'state')).json()).connection.stage, 'connected')
   await reader.cancel()
+})
+
+test('panel rolls back rejected controls, renders returned camera parameters and distinguishes read failures',async t=>{
+  const panel=createPocketPanel(),calls=[]
+  t.after(()=>panel.close())
+  panel.display.onAction(()=>{})
+  panel.bindConnection(controller(sideEffects()))
+  panel.telemetry({device:{presets:[],cameraParams:{iso:800,aeLock:true,productShowcase:false,hardwareSyncedKeys:['iso']}}})
+  let reject=true
+  panel.bindDeviceControl(async req=>{
+    calls.push(req)
+    if(reject)throw Error('synthetic device failure')
+    return {applied:['sync(iso=400)','sync_failed=isoMax'],status:{
+      cameraParams:{iso:400,aeLock:false,hardwareSyncedKeys:['iso']},
+    }}
+  })
+  const {byId}=await openWizard(panel)
+  const ae=byId('btn-ae-lock'),iso=byId('ctrl-iso'),status=byId('device-ctrl-status')
+  assert.equal(iso.value,'800')
+  assert.equal(ae.getAttribute('aria-pressed'),'true')
+  assert.match(byId('camera-sync-state').textContent,/机身已读 ISO.*写入确认.*AE 锁/)
+  ae.fire('click')
+  await new Promise(r=>setImmediate(r))
+  assert.equal(calls[0].input.aeLock,false)
+  assert.equal(ae.getAttribute('aria-pressed'),'true')
+  assert.equal(status.textContent,'未确认')
+  iso.value='100'
+  iso.listeners.get('change')({target:iso})
+  await new Promise(r=>setImmediate(r))
+  assert.equal(iso.value,'800')
+  byId('camera-sync-params').fire('click')
+  await new Promise(r=>setImmediate(r))
+  assert.equal(status.textContent,'读取失败')
+  assert.doesNotMatch(byId('camera-sync-state').textContent,/机身已读 ISO/)
+  reject=false
+  byId('camera-sync-params').fire('click')
+  await new Promise(r=>setImmediate(r))
+  assert.equal(ae.getAttribute('aria-pressed'),'false')
+  assert.equal(iso.value,'400')
+  assert.match(status.textContent,/部分读取失败 ISO 上限/)
+})
+
+test('legacy Wi-Fi is neither selected nor reused, and an interrupted microphone can select its original mode',async t=>{
+  const panel=createPocketPanel(),actions=[]
+  t.after(()=>panel.close())
+  panel.bindConnection(controller(sideEffects(),{async clearSavedWifi(){}}))
+  panel.display.onAction(action=>actions.push(action))
+  panel.setSavedWifi({ssid:'unused-fixture',legacy:true,hasPassword:false,savedAt:''})
+  panel.setSessionScope('shared')
+  panel.setHandedOff(true)
+  panel.display.update({...panel.snapshot(),activeInputs:['camera_mic'],inputMode:'both'})
+  const {byId,html,refresh}=await openWizard(panel)
+  assert.match(byId('session-scope').textContent,/各会话.*模型、对话.*原会话/)
+  assert.doesNotMatch(html,/默认勾选|默认保存/)
+  assert.equal(byId('legacy-wifi-note').hidden,false)
+  assert.equal(byId('ssid').value,'')
+  assert.equal(byId('remember-wifi').checked,false)
+  assert.equal(byId('remember-wifi').disabled,true)
+  await byId('clear-saved-wifi').fire('click')
+  await refresh()
+  assert.equal(byId('legacy-wifi-note').hidden,true)
+  const mic=byId('mic-source')
+  assert.equal(mic.value,'')
+  assert.equal(byId('mic-retry').hidden,false)
+  mic.value='both'
+  mic.listeners.get('change')({target:mic})
+  await new Promise(r=>setImmediate(r))
+  assert.deepEqual(actions,['inputBoth'])
+  panel.display.update({...panel.snapshot(),activeInputs:['camera_mic','user_mic']})
+  await refresh()
+  assert.equal(mic.value,'both')
+  assert.equal(byId('mic-retry').hidden,true)
+})
+
+test('pending STA publisher stays visible and requires a real panel click before connect resolves',async t=>{
+  const panel=createPocketPanel(),calls=sideEffects()
+  t.after(()=>panel.close())
+  const waiting=Promise.withResolvers(),address='192.168.2.156'
+  panel.bindConnection(controller(calls,{async connect(){
+    const confirmation=panel.confirmPublisher(address,new AbortController().signal)
+    waiting.resolve()
+    await confirmation
+    calls.start++
+  }}))
+  const scan=await (await post(panel,'scan',{generation:0})).json()
+  const attempt=post(panel,'connect',setup(scan.generation,{controlRoute:'sta'}))
+  await waiting.promise
+  const {byId,refresh}=await openWizard(panel)
+  assert.equal(byId('publisher-check').hidden,false)
+  assert.equal(byId('publisher-address').textContent,address)
+  assert.equal(byId('confirm-publisher').disabled,false)
+  assert.equal(calls.start,0)
+  await byId('confirm-publisher').fire('click')
+  assert.equal((await attempt).status,204)
+  await refresh()
+  assert.equal(calls.start,1)
+  assert.equal(byId('publisher-check').hidden,true)
+  assert.equal(byId('publisher-address').textContent,'')
+})
+
+test('Wi-Fi failures remain visible when the wizard is collapsed and stay on the main panel',async t=>{
+  const panel=createPocketPanel()
+  t.after(()=>panel.close())
+  panel.bindConnection(controller(sideEffects()))
+  panel.setWifiSaveWarning(true)
+  panel.setWifiRestoreWarning(true)
+  const {byId,refresh}=await openWizard(panel)
+  byId('wizard').open=false
+  assert.equal(byId('wifi-save-warning').hidden,false)
+  assert.equal(byId('wifi-restore-warning').hidden,false)
+  const paired=await panel.handlePaired(new Request(origin+'/api/state'))
+  assert.doesNotMatch(await paired.text(),/wifiSaveWarning|wifiRestoreWarning/)
+  panel.setWifiSaveWarning(false)
+  panel.setWifiRestoreWarning(false)
+  await refresh()
+  assert.equal(byId('wifi-save-warning').hidden,true)
+  assert.equal(byId('wifi-restore-warning').hidden,true)
 })

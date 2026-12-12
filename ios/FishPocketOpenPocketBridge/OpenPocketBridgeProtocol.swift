@@ -101,8 +101,8 @@ let appIdentityReply: [UInt8] = [0] + Array("APP".utf8) + [UInt8](repeating: 0, 
 
 func validProfile(_ p: [UInt8]) -> Bool {
     guard p.count >= 15, p[0] == 0, u16(p, at: 1) == p.count - 3,
-          [0x47, 0x04, 0x0a].contains(p[3]), (1000...6000).contains(u16(p, at: 4)),
-          p[6] == 2, p[7] == 0, (2...3).contains(p[8]), p[9] == 0, p[10] == 0, p[11] == 0,
+          [0x47, 0x04, 0x0a].contains(p[3]), (1000...20000).contains(u16(p, at: 4)),
+          (2...3).contains(p[6]), (0...1).contains(p[7]), (2...3).contains(p[8]), p[9] == 0, p[10] == 0, p[11] == 0,
           u16(p, at: 12) == p.count - 14,
           let url = String(bytes: p[14...], encoding: .ascii),
           url.hasPrefix("rtmp://"), url.hasSuffix(":1935/live/pocket") else { return false }
@@ -138,6 +138,7 @@ func allowed(_ f: Frame, receiverAddress: String) -> Bool {
         case (8, 0x0879): return p == [0]
         case (1, 0x0201): return p == [1]
         case (1, 0x0202): return p == [0] || p == [1]
+        case (1, 0x0212): return p == [0, 1] || p == [0, 3]
         case (1, 0x021e): return p == [1,0] || p == [4,0]
         case (1, 0x0224): return p.count == 1 && (p[0] == 1 || p[0] == 2)
         case (1, 0x0228):
@@ -179,19 +180,33 @@ func allowed(_ f: Frame, receiverAddress: String) -> Bool {
             return (200...800).contains(u16(p, at: 2))
         case (1, 0x02e1): return p.count == 1 && [0x00, 0x01, 0x02, 0x05, 0x0a, 0x0c, 0x18, 0x1a, 0x28].contains(p[0])
         case (1, 0x02ff): return p == [0,0x15,0,0x0d,0,0,0] || p == [0,0x15,0,0x01,0,0,0]
-        case (4, 0x044c): return (p.count == 2 && p[0] == 0xfe && [1,2,8,9].contains(p[1]))
+        case (4, 0x044c): return (p.count == 2 && p[0] == 0xfe && [1,2,3,4,5,6,8,9].contains(p[1]))
             || (p.count == 2 && [0,1,2].contains(p[0]) && p[1] == 8)
         case (4, 0x0450): return (p.count == 4 && p[0] == 0 && p[1] == 4 && p[2] == 1 && [0,1].contains(p[3]))
             || (p.count == 4 && p[0] == 0 && p[1] == 5 && p[2] == 1 && [0,1,2].contains(p[3]))
+        case (4, 0x040c):
+            guard p.count == 8, p[7] == 0 else { return false }
+            let roll = Int(Int16(bitPattern: UInt16(u16(p, at: 0))))
+            let yaw = Int(Int16(bitPattern: UInt16(u16(p, at: 2))))
+            let pitch = Int(Int16(bitPattern: UInt16(u16(p, at: 4))))
+            if p[6] == 0 { return roll == 0 && yaw == 0 && pitch == 0 }
+            guard p[6] == 0xc1 else { return false }
+            return (roll != 0 || yaw != 0 || pitch != 0)
+                && abs(roll) <= 900 && abs(yaw) <= 900 && abs(pitch) <= 900
+                && (roll * roll + yaw * yaw + pitch * pitch) <= 810_000
         case (4, 0x0414):
-            guard p.count == 8, p[2] == 0, p[3] == 0, p[6] == 4 else { return false }
+            guard p.count == 8 else { return false }
+            let rollIgnored = p[6] == 4 && p[2] == 0 && p[3] == 0
+            let threeAxis = p[6] == 0
+            guard rollIgnored || threeAxis else { return false }
             let yaw = Int(Int16(bitPattern: UInt16(u16(p,at:0))))
+            let roll = Int(Int16(bitPattern: UInt16(u16(p,at:2))))
             let pitch = Int(Int16(bitPattern: UInt16(u16(p,at:4))))
-            let dist = hypot(Double(yaw), Double(pitch))
+            let dist = sqrt(Double(yaw * yaw + pitch * pitch + roll * roll))
             // Hard bounds: 5..90 deg/s angular rate and >=0.2s (2 ticks) minimum motor duration.
             let minTicks = max(2, Int(ceil(dist / 90)))
-            let maxTicks = max(5, Int(ceil(dist / 5)))
-            return abs(yaw) <= 150 && abs(pitch) <= 100 && (yaw != 0 || pitch != 0)
+            let maxTicks = min(255, max(5, Int(ceil(dist / 5))))
+            return abs(yaw) <= 450 && abs(pitch) <= 300 && abs(roll) <= 300 && (yaw != 0 || pitch != 0 || roll != 0)
                 && (minTicks...maxTicks).contains(Int(p[7]))
         default: return false
         }
@@ -266,10 +281,21 @@ struct PocketMediaEvent {
 final class PocketMediaQueue: @unchecked Sendable {
     private let lock = NSLock(), capacity: Int
     private var video: PocketMediaEvent?, chunks = [PocketMediaEvent](), gaps = [String:Int]()
-    private var scheduled = false
+    private var scheduled = false, paused = false
+    private var resumeAfter = -Double.infinity
     init(capacity: Int = 8) { self.capacity = capacity }
+    func setPaused(_ value: Bool, now: Double) {
+        lock.lock(); defer { lock.unlock() }
+        guard value != paused else { return }
+        paused = value
+        if !paused { resumeAfter = now }
+        video = nil; chunks.removeAll(); gaps.removeAll()
+        // An already scheduled drain still owns the queue until next() returns nil.
+    }
     func offer(_ event: PocketMediaEvent) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        guard !paused, event.at > resumeAfter else { return false }
+        if let earliest = event.data["captureEarliestMs"] as? Double, earliest <= resumeAfter { return false }
         if event.name == "frame" {
             video = event
         } else {

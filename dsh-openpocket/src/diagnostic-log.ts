@@ -2,6 +2,7 @@
 export type DiagnosticLevel = 'info' | 'warn' | 'error'
 export type DiagnosticCategory =
   | 'runtime' | 'wifi' | 'keychain' | 'ble' | 'duml' | 'rtmp' | 'media' | 'sta' | 'gimbal' | 'session'
+  | 'telemetry' | 'lifecycle'
 
 export type SafeFieldValue = string | number | boolean
 export interface DiagnosticRuntime {
@@ -40,8 +41,8 @@ const maxEntries = 250
 const maxFields = 16
 const maxStringLen = 120
 const validKey = /^[a-zA-Z][a-zA-Z0-9_.-]{0,31}$/
-const forbiddenKey = /^(?:ssid|password|pass|pwd|secret|token|cookie|authorization|auth|credential|credentials|useKeychainPassword|stdout|stderr|url|path|helperPath|addressPath)$/i
-const forbiddenValue = /\/p\/[a-f0-9]{16,}|Bearer\s+\S+|\/usr\/bin\/security|useKeychainPassword|security\s+find-generic-password/i
+const forbiddenKey = /^(?:ssid|password|pass|pwd|secret|token|cookie|authorization|auth|credential|credentials|useKeychainPassword|stdout|stderr|url|path|helperPath|addressPath|provider|model|ssidBytes|pwdBytes|valueBytes|localAddress|publisher|deviceId|sessionId|interface)$/i
+const forbiddenValue = /\/(?:p|d)\/[a-f0-9]{16,}|Bearer\s+\S+|\/usr\/bin\/security|useKeychainPassword|security\s+find-generic-password|(?:^|\D)(?:\d{1,3}\.){3}\d{1,3}(?!\d)|\/(?:Users|home)\//i
 
 function cleanString(value: string, limit = maxStringLen): string | undefined {
   const cleaned = value.replace(/[\x00-\x1f\x7f]/g, ' ').trim()
@@ -49,13 +50,15 @@ function cleanString(value: string, limit = maxStringLen): string | undefined {
   return cleaned.length > limit ? cleaned.slice(0, limit - 1) + '…' : cleaned
 }
 
-function sanitizeFields(raw?: Record<string, unknown>): Readonly<Record<string, SafeFieldValue>> | undefined {
+function sanitizeFields(raw?: Record<string, unknown>, event?: string): Readonly<Record<string, SafeFieldValue>> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const out: Record<string, SafeFieldValue> = {}
   let count = 0
   for (const [key, value] of Object.entries(raw)) {
     if (count >= maxFields) break
     if (!validKey.test(key) || forbiddenKey.test(key)) continue
+    if (raw.cmd === '07/47' && ['bytes','frameBytes','payloadBytes'].includes(key)) continue
+    if (event === 'ble.write' && (key === 'bytes' || key === 'chunks')) continue
     if (typeof value === 'boolean') {
       out[key] = value
       count++
@@ -111,6 +114,8 @@ export function formatDiagnosticsText(runtime: DiagnosticRuntime, entries: reado
   return header + '\n' + entries.map(formatEntryLine).join('\n')
 }
 
+type RecordListener = ((entry?: DiagnosticEntry) => void) & { clear?(): Promise<void> }
+
 export function createDiagnosticLog(initial?: Partial<DiagnosticRuntime>) {
   const proc = (globalThis as { process?: { pid?: number } }).process
   let runtime: DiagnosticRuntime = sanitizeRuntime({
@@ -120,7 +125,7 @@ export function createDiagnosticLog(initial?: Partial<DiagnosticRuntime>) {
     startedAt: new Date().toISOString(),
   }, initial ?? {})
   const entries: DiagnosticEntry[] = []
-  const listeners = new Set<(entry?: DiagnosticEntry) => void>()
+  const listeners = new Set<RecordListener>()
   let seq = 0
   let revision = 0
 
@@ -134,7 +139,7 @@ export function createDiagnosticLog(initial?: Partial<DiagnosticRuntime>) {
   return {
     record(level: DiagnosticLevel, category: DiagnosticCategory, event: string, fields?: Record<string, unknown>): DiagnosticEntry {
       const safeEvent = cleanString(event, 48) ?? 'event'
-      const safeFields = sanitizeFields(fields)
+      const safeFields = sanitizeFields(fields, safeEvent)
       const entry: DiagnosticEntry = Object.freeze({
         seq: ++seq,
         at: new Date().toISOString(),
@@ -155,9 +160,11 @@ export function createDiagnosticLog(initial?: Partial<DiagnosticRuntime>) {
       runtime = sanitizeRuntime(runtime, patch)
       notify()
     },
-    clear() {
+    async clear() {
       entries.length = 0
+      const pending = [...listeners].map(async listener => listener.clear?.())
       notify()
+      await Promise.all(pending)
     },
     meta(): DiagnosticMeta {
       return { revision, count: entries.length, runtime }
@@ -172,7 +179,7 @@ export function createDiagnosticLog(initial?: Partial<DiagnosticRuntime>) {
         text: formatDiagnosticsText(runtime, copy),
       }
     },
-    onRecord(fn: (entry?: DiagnosticEntry) => void) {
+    onRecord(fn: RecordListener) {
       listeners.add(fn)
       return () => { listeners.delete(fn) }
     },

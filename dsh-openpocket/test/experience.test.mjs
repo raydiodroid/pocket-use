@@ -125,13 +125,13 @@ test('mount binds one mock epoch to Cordis; observes, speaks, folds silent turns
   const m = mockBridge(), { provider, hooks, records } = voices()
   const link = await m.bridge.ble.connect('fixture', signal())
   const media = await m.bridge.rtmp.listen({ localAddress: 'mock', port: 1935, app: 'live', streamKey: 'pocket' }, signal())
-  const reclaimed = [], woke = []
+  const reclaimed = [], woke = [], reports = []
   let stopped = 0
   const services = { ...hooks, status: () => ({ ble: 'connected', rtmp: 'streaming', control: 'ble' }),
     async stopCameraStream() { stopped++ },
     async wake(f) { woke.push(f.length); return woke.length === 1 ? 'NO_OP' : { reply: tokens('新物体。') } },
     reclaim: n => reclaimed.push(n), image() { throw Error('no photo') }, quiet: () => false,
-    interruptMotion() {}, report(message) { assert.fail(message) } }
+    interruptMotion() {}, report(message) { reports.push(message) } }
   const opts = { execute: true, confirmRisk: false, observe: true, input: 'both', delayMs: 500, jitterMs: 200 }
   await assert.rejects(mountPocket(m.bridge, link, media, services, provider, opts), /risk/)
   const app = await mountPocket(m.bridge, link, media, services, provider, { ...opts, confirmRisk: true })
@@ -148,7 +148,15 @@ test('mount binds one mock epoch to Cordis; observes, speaks, folds silent turns
   m.action('mute'); m.action('stopWatch')
   assert.equal(m.view.muted, true); assert.equal(m.view.watching, false)
   m.frame(frame(10000, 255)); await tick(); assert.equal(woke.length, 2)
+  assert.deepEqual(reports, [])
+  // Soft warnings (memoryPressure / serious thermal) throttle and keep the camera alive.
   m.lifecycle({ type: 'memoryPressure' })
+  assert.equal(m.view.rtmp, 'streaming')
+  m.lifecycle({ type: 'thermal', level: 'serious' })
+  assert.equal(m.view.rtmp, 'streaming')
+  assert.equal(reports.length, 2)
+  // Critical thermal cleanly shuts down the stream.
+  m.lifecycle({ type: 'thermal', level: 'critical' })
   assert.equal(m.view.rtmp, 'stopped'); assert.deepEqual(m.writes, []); assert.equal(app.session.status().control, 'none')
   await assert.rejects(app.session.look('stable', signal()))
   await app.stop()
@@ -190,6 +198,8 @@ test('default camera-only and consent to observing are independent; emergency st
   m.frame(frame(1, 0)); m.frame(frame(2, 255)); await tick()
   assert.equal(woke, 0)
   m.action('stopWatch')
+  assert.equal(m.view.watching, false)
+  m.action('startWatch')
   m.frame(frame(3, 0)); m.frame(frame(4, 255)); await tick()
   assert.equal(woke, 1)
   m.action('emergencyStop'); m.action('emergencyStop'); await tick()
@@ -234,6 +244,62 @@ test('pending STT finals release capture, preserve source order and drain accept
   waiting[3].resolve('old');await tick();assert.equal(replies.length,3);v.stop()
 })
 
+for (const resumeImmediately of [false, true]) {
+  test('privacy pause cancels active, finishing and queued STT (immediate resume: ' + resumeImmediately + ')', async t => {
+    const m = mockBridge(), {provider, hooks} = voices()
+    const streams = [], finals = [], replies = []
+    const firstFinish = Promise.withResolvers(), firstStarted = Promise.withResolvers()
+    provider.openSTT = (source, _format, signal) => {
+      const id = streams.length
+      streams.push({source, signal})
+      return {
+        async push() {}, cancel() {},
+        async finish() {
+          finals.push(id)
+          if (id === 0) { firstStarted.resolve(); return firstFinish.promise }
+          return 'transcript ' + id
+        },
+      }
+    }
+    const services = {
+      ...hooks,
+      reply(_source, text) { replies.push(text); return tokens() },
+      status: () => ({ble:'connected', rtmp:'streaming', control:'ble'}),
+      report() {}, interruptMotion() {}, quiet: () => false,
+    }
+    const link = await m.bridge.ble.connect('fixture', signal())
+    const media = await m.bridge.rtmp.listen({}, signal())
+    const app = await mountPocket(m.bridge, link, media, services, provider, {
+      execute:true, confirmRisk:true, input:'both', delayMs:0, jitterMs:0,
+    })
+    t.after(() => app.stop())
+    m.pcm(audio('camera_mic', 1))
+    m.pcm(audio('camera_mic', 502, false))
+    await firstStarted.promise
+    m.pcm(audio('camera_mic', 600))
+    m.pcm(audio('camera_mic', 1101, false))
+    m.pcm(audio('user_mic', 1102))
+    await tick()
+    assert.deepEqual(streams.map(s => s.source), ['camera_mic','camera_mic','user_mic'])
+    assert.deepEqual(finals, [0])
+    m.action('togglePrivacy')
+    assert.ok(streams.every(s => s.signal.aborted))
+    m.pcm(audio('camera_mic', 1300))
+    assert.equal(streams.length, 3)
+    if (resumeImmediately) m.action('togglePrivacy')
+    firstFinish.resolve('before pause')
+    await app.voice.drained()
+    assert.deepEqual(finals, [0])
+    assert.deepEqual(replies, [])
+    if (!resumeImmediately) m.action('togglePrivacy')
+    m.pcm(audio('camera_mic', 2000))
+    m.pcm(audio('camera_mic', 2501, false))
+    await tick()
+    await app.voice.drained()
+    assert.deepEqual(replies, ['transcript 3'])
+  })
+}
+
 test('a late physical end after cancellation releases the speaker tail, including a route transition', async () => {
   const m=mockBridge(),{provider,hooks}=voices(), guard=new EchoGuard(100,10)
   let event, id
@@ -251,7 +317,7 @@ test('a late physical end after cancellation releases the speaker tail, includin
   assert.equal(guard.blocks(180),true);assert.equal(guard.blocks(181),false);v.stop()
 })
 
-test('foreground, serious heat and emergency stop interrupt initialization before tools become usable', async ()=>{
+test('foreground, critical heat and emergency stop interrupt initialization before tools become usable', async ()=>{
   for(const action of ['foreground','thermal','emergencyStop']){
     const m=mockBridge(),link=await m.bridge.ble.connect('fixture',signal()), media=await m.bridge.rtmp.listen({},signal())
     let release, requests=0
@@ -260,7 +326,91 @@ test('foreground, serious heat and emergency stop interrupt initialization befor
       stopCameraStream:async()=>{requests++}}, voices().provider,{execute:true,confirmRisk:true,delayMs:0,jitterMs:0})
     await tick()
     if(action==='emergencyStop')m.action(action)
-    else m.lifecycle(action==='foreground'?{type:'foreground',active:false}:{type:'thermal',level:'serious'})
+    else m.lifecycle(action==='foreground'?{type:'foreground',active:false}:{type:'thermal',level:'critical'})
     release();await assert.rejects(app);assert.equal(requests,1)
+  }
+})
+
+test('mountPocket forwards moveAbsolute, moveVelocity, rollDeltaDeg, and aligns pitch/yaw signs with real Pocket 3', async () => {
+  const m = mockBridge(), link = await m.bridge.ble.connect('fixture', signal()), media = await m.bridge.rtmp.listen({}, signal())
+  const { decodeDuml, encodeDuml } = await import('../lib/duml.js')
+  let curYaw = 0, curPitch = 0, curRoll = 0, seq50 = 100
+  const pushPose = () => {
+    const b = new Uint8Array(50), dv = new DataView(b.buffer)
+    dv.setInt16(0, -1798, true)
+    dv.setInt16(2, Math.round(curRoll * 10), true)
+    dv.setInt16(4, Math.round(curYaw * 10), true)
+    dv.setInt16(8, Math.round(curYaw * 10), true)
+    dv.setInt16(20, Math.round(-curPitch * 10), true)
+    b[6] = 0x80 // follow mode
+    m.advance(110)
+    m.notify(encodeDuml({ sender: 4, receiver: 2, seq: ++seq50, flags: 0, cmdSet: 4, cmdId: 5, payload: b }), 'FFF4')
+  }
+  const origWrite = link.writeFFF5.bind(link)
+  const sentFrames = []
+  link.writeFFF5 = async (bytes, sig) => {
+    await origWrite(bytes, sig)
+    const f = decodeDuml(bytes)
+    sentFrames.push(f)
+    if (f.cmdSet === 4 && (f.cmdId === 0x14 || f.cmdId === 0x0c)) {
+      if (f.cmdId === 0x14) {
+        const dv = new DataView(f.payload.buffer, f.payload.byteOffset)
+        curYaw -= dv.getInt16(0, true) / 10
+        curRoll += dv.getInt16(2, true) / 10
+        curPitch -= dv.getInt16(4, true) / 10
+      } else if (f.payload[6] === 0xc1) {
+        // Real Pocket 3 04/0C: <yaw, roll, pitch> with follow-mode inverted yaw and direct (+up) pitch.
+        const dv = new DataView(f.payload.buffer, f.payload.byteOffset)
+        curYaw -= (dv.getInt16(0, true) / 10) * 0.1
+        curRoll += (dv.getInt16(2, true) / 10) * 0.1
+        curPitch += (dv.getInt16(4, true) / 10) * 0.1
+      }
+      m.notify(encodeDuml({ sender: 4, receiver: 2, seq: f.seq, flags: 0x80, cmdSet: 4, cmdId: f.cmdId, payload: Uint8Array.of(0) }), 'FFF4')
+      pushPose()
+    }
+  }
+  const services = {
+    ...voices().hooks,
+    status: () => ({ ble: 'connected', rtmp: 'streaming', control: 'ble' }),
+    async stopCameraStream() {},
+    async wake() { return 'NO_OP' },
+    reclaim() {},
+    async image(_v, after) {
+      m.advance(50)
+      const now = m.bridge.lifecycle.now()
+      return { epoch: now.epoch, receivedAtMs: now.atMs, captureEarliestMs: Math.max((after ?? 0) + 10, now.atMs - 5),
+        attachment: { attachmentId: 'ok', mediaType: 'image/jpeg', bytes: 4, width: 2, height: 2 } }
+    },
+    quiet: () => false,
+    interruptMotion() {},
+    report() {},
+  }
+  const mounted = await mountPocket(m.bridge, link, media, services, undefined, { execute: true, confirmRisk: true, delayMs: 100, jitterMs: 10 })
+  assert.equal(typeof mounted.session.moveAbsolute, 'function')
+  assert.equal(typeof mounted.session.moveVelocity, 'function')
+  const timer = setInterval(() => { try { pushPose() } catch {} }, 40)
+  try {
+    pushPose()
+    // Tool move(+20 right, +10 up, roll +12): yawRelativeDeg -> -20, levelPitchDeg -> +10, rollDeg -> +12.
+    await mounted.session.move(20, 10, signal(), 90, { rollDeltaDeg: 12 })
+    assert.ok(Math.abs(curYaw - -20) <= 0.5, `expected yaw -20°, got ${curYaw}`)
+    assert.ok(Math.abs(curPitch - 10) <= 0.5, `expected pitch +10°, got ${curPitch}`)
+    assert.ok(Math.abs(curRoll - 12) <= 0.5, `expected roll +12°, got ${curRoll}`)
+
+    // moveAbsolute works directly on mounted session and drives cleanly back to (0, 0, 0).
+    m.advance(1100); pushPose()
+    await mounted.session.moveAbsolute({ yawRelativeDeg: 0, pitchDeg: 0, rollDeg: 0, speedDegPerSec: 90 }, signal())
+    assert.ok(Math.abs(curYaw) <= 1.5 && Math.abs(curPitch) <= 1.5 && Math.abs(curRoll) <= 1.5)
+
+    // moveVelocity works directly on mounted session with +yawDps = right (-dYawRel), +pitchDps = up (+dPitch), +rollDps = +dRoll.
+    m.advance(1100); pushPose()
+    await mounted.session.moveVelocity({ yawDps: 30, pitchDps: 40, rollDps: 20, durationMs: 220 }, signal())
+    assert.ok(sentFrames.some(f => f.cmdId === 0x0c && f.payload[6] === 0xc1))
+    assert.ok(curYaw < 0, `expected +yawDps velocity to pan right (negative yawRel), got ${curYaw}`)
+    assert.ok(curPitch > 0, `expected +pitchDps velocity to tilt UP (positive pitch), got ${curPitch}`)
+    assert.ok(curRoll > 0, `expected +rollDps velocity to roll positive, got ${curRoll}`)
+  } finally {
+    clearInterval(timer)
+    await mounted.stop(false)
   }
 })

@@ -82,7 +82,30 @@ export function desktopReceiver(port, selected, makeServer=createServer) {
       }
     }
   }
+  async function authorizePeer(signal, openSta) {
+    signal.throwIfAborted()
+    const peer=socket, ip=peer?.remoteAddress
+    if(stopped || !published || peer?.destroyed || !privateAddress(ip) || pendingSta)
+      throw unavailable()
+    if(selected.publisher !== undefined) {
+      if(ip!==selected.publisher)throw unavailable()
+      if(openSta)return port.request('sta.open',{},signal)
+      return
+    }
+    if(typeof selected.confirmPublisher!=='function')throw unavailable()
+    pendingSta=new AbortController()
+    const permission=AbortSignal.any([signal,ingest.signal,pendingSta.signal])
+    try {
+      const allowed=await untilAbort(Promise.resolve(selected.confirmPublisher(ip,permission)),permission)
+      permission.throwIfAborted()
+      if(allowed!==true || stopped || !published || socket!==peer || peer.destroyed || peer.remoteAddress!==ip)
+        throw unavailable()
+      // The local authenticated helper checks its live RTMP peer again on the media queue.
+      if(openSta)return await port.request('rtmp.pipeOpenSta',{peer:ip},permission)
+    } finally {pendingSta=undefined}
+  }
   return {...port,
+    verifyPublisher:signal=>authorizePeer(signal,false),
     onEvent(fn){listeners.add(fn);return ()=>listeners.delete(fn)},
     close(){closeInput();off();offEvents?.();listeners.clear();port.close()},
     async request(method,args,signal) {
@@ -110,24 +133,8 @@ export function desktopReceiver(port, selected, makeServer=createServer) {
       }
       if(method==='rtmp.pipeOpenSta')throw unavailable()
       if(method==='sta.open') {
-        const peer=socket, ip=peer?.remoteAddress
-        if(stopped || !published || peer?.destroyed || !privateAddress(ip) || pendingSta ||
-           Object.keys(args).length)throw unavailable()
-        if(selected.publisher !== undefined) {
-          if(ip!==selected.publisher)throw unavailable()
-        } else {
-          if(typeof selected.confirmPublisher!=='function')throw unavailable()
-          pendingSta=new AbortController()
-          const permission=AbortSignal.any([signal,ingest.signal,pendingSta.signal])
-          try {
-            const allowed=await untilAbort(Promise.resolve(selected.confirmPublisher(ip,permission)),permission)
-            permission.throwIfAborted()
-            if(allowed!==true || stopped || !published || socket!==peer || peer.destroyed || peer.remoteAddress!==ip)
-              throw unavailable()
-            // The local authenticated helper checks its live RTMP peer again on the media queue.
-            return await port.request('rtmp.pipeOpenSta',{peer:ip},permission)
-          } finally {pendingSta=undefined}
-        }
+        if(Object.keys(args).length)throw unavailable()
+        return authorizePeer(signal,true)
       }
       if(method==='sta.close')pendingSta?.abort()
       if(method==='stop' || method==='rtmp.stop')closeInput()

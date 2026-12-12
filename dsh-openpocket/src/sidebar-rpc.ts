@@ -80,7 +80,12 @@ export function sidebarHandler(relay:ReturnType<typeof createSidebarRelay>, scop
       const id=input.sessionId, revision=input.revision as number
       const value=isStart ? await start(id,active) : endpoint==='openpocket/watch' ? await relay.watch(id,revision,active) : await release(id,revision)
       return {ok:true,value}
-    } catch { return denied }
+    } catch (error) {
+      if ((error as {code?:string})?.code === 'openpocket/busy') {
+        return {ok:false,error:{code:'openpocket/busy',message:'控制台正由另一个会话占用，请先关闭原会话的 OpenPocket 标签或运行 /pocket close。',details:{}}}
+      }
+      return denied
+    }
   }
 }
 

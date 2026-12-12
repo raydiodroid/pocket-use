@@ -10,22 +10,36 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
   const f=decodeDuml(raw),p=f.payload
   if(f.version!==1||f.sender!==2)return false
   if(f.flags===0x40 && f.receiver===4 && f.cmdSet===4){
-    if(f.cmdId===0x4c)return (p.length===2 && p[0]===254 && [1,2,8,9].includes(p[1])) ||
+    if(f.cmdId===0x4c)return (p.length===2 && p[0]===254 && [1,2,3,4,5,6,8,9].includes(p[1])) ||
       (p.length===2 && [0,1,2].includes(p[0]) && p[1]===8)
     if(f.cmdId===0x50)return (p.length===4 && p[0]===0 && p[1]===4 && p[2]===1 && [0,1].includes(p[3])) ||
       (p.length===4 && p[0]===0 && p[1]===5 && p[2]===1 && [0,1,2].includes(p[3]))
-    if(f.cmdId!==0x14 || p.length!==8 || p[2]!==0 || p[3]!==0 || p[6]!==4)return false
+    if(f.cmdId===0x0c){
+      if(p.length!==8 || p[7]!==0)return false
+      const d=new DataView(p.buffer,p.byteOffset,p.byteLength)
+      const yaw=d.getInt16(0,true), roll=d.getInt16(2,true), pitch=d.getInt16(4,true)
+      if(p[6]===0)return yaw===0 && roll===0 && pitch===0
+      if(p[6]!==0xc1)return false
+      return (yaw!==0 || roll!==0 || pitch!==0) &&
+        Math.abs(yaw)<=900 && Math.abs(roll)<=900 && Math.abs(pitch)<=900 &&
+        yaw*yaw+roll*roll+pitch*pitch<=810000
+    }
+    if(f.cmdId!==0x14 || p.length!==8)return false
+    const rollIgnored=p[6]===4 && p[2]===0 && p[3]===0
+    const threeAxis=p[6]===0
+    if(!rollIgnored && !threeAxis)return false
     const d=new DataView(p.buffer,p.byteOffset,p.byteLength)
-    const yaw=d.getInt16(0,true), pitch=d.getInt16(4,true)
-    if(Math.abs(yaw)>150 || Math.abs(pitch)>100 || (yaw===0 && pitch===0))return false
-    const dist=Math.hypot(yaw,pitch)
+    const yaw=d.getInt16(0,true), roll=d.getInt16(2,true), pitch=d.getInt16(4,true)
+    if(Math.abs(yaw)>450 || Math.abs(pitch)>300 || Math.abs(roll)>300 || (yaw===0 && pitch===0 && roll===0))return false
+    const dist=Math.hypot(yaw,pitch,roll)
     // Hard bounds: 5..90 deg/s angular rate and >=0.2s (2 ticks) minimum motor duration.
-    const minTicks=Math.max(2,Math.ceil(dist/90)), maxTicks=Math.max(5,Math.ceil(dist/5))
+    const minTicks=Math.max(2,Math.ceil(dist/90)), maxTicks=Math.min(255,Math.max(5,Math.ceil(dist/5)))
     return p[7]>=minTicks && p[7]<=maxTicks
   }
   if(f.flags===0x40 && f.receiver===1 && f.cmdSet===2){
     if(f.cmdId===0x01)return same(p,[1])
     if(f.cmdId===0x02)return same(p,[0])||same(p,[1])
+    if(f.cmdId===0x12)return same(p,[0,1])||same(p,[0,3])
     if(f.cmdId===0x1e)return same(p,[1,0])||same(p,[4,0])
     if(f.cmdId===0x24)return p.length===1 && (p[0]===1 || p[0]===2)
     if(f.cmdId===0x28){
@@ -97,8 +111,9 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
   if(f.cmdSet===2 && f.cmdId===0x8e)return [0,1].some(n=>same(p,[1,1,26,0,1,n]))
   if(f.cmdSet===8 && f.cmdId===0x78 && p.length>=15){
     const url=text.encode('rtmp://'+receiver+':1935/live/pocket'),rate=p[4]+p[5]*256
-    return [0x04,0x0a,0x47].includes(p[3]) && rate>=1000 && rate<=6000 && [2,3].includes(p[8]) &&
-      same(p,[0,url.length+11,0,p[3],p[4],p[5],2,0,p[8],0,0,0,url.length,0,...url])
+    return [0x04,0x0a,0x47].includes(p[3]) && rate>=1000 && rate<=20000 &&
+      [2,3].includes(p[6]) && [0,1].includes(p[7]) && [2,3].includes(p[8]) &&
+      same(p,[0,url.length+11,0,p[3],p[4],p[5],p[6],p[7],p[8],0,0,0,url.length,0,...url])
   }
   return false
 }

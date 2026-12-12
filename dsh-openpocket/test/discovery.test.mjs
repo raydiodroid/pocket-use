@@ -52,7 +52,7 @@ test('missing and unauthenticated discovery helpers return a safe helper diagnos
   }
 })
 
-test('unspecified camera IP binds one private RTMP peer for BLE mode and never authorizes STA',async()=>{
+test('unspecified camera IP binds one private RTMP peer but cannot authorize BLE media or STA alone',async()=>{
   const local='192.168.20.8', signal=AbortSignal.timeout(2000), calls=[]
   let accept
   const server=Object.assign(new EventEmitter(),{listen(_opts,ready){queueMicrotask(ready)},close(){}})
@@ -69,13 +69,14 @@ test('unspecified camera IP binds one private RTMP peer for BLE mode and never a
   accept(peer);peer.push(Buffer.of(3));await new Promise(r=>setImmediate(r))
   assert.deepEqual(calls.map(([op])=>op),['rtmp.pipeStart','rtmp.pipeFeed'])
   assert.equal(calls[0][1].peer,peer.remoteAddress)
+  await assert.rejects(receiver.verifyPublisher(signal))
   await assert.rejects(receiver.request('sta.open',{},signal))
   const second={...wrong,discarded:false,remoteAddress:'192.168.20.33'}
   accept(second);assert.equal(second.discarded,true)
   await receiver.request('rtmp.stop',{},signal);receiver.close()
 })
 
-test('STA can ask for the one live publisher; stale, declined and cancelled decisions never reach UDP',async()=>{
+for (const route of ['sta','ble']) test(route+' verifies the one live publisher and revokes stale, declined and cancelled decisions',async()=>{
   for(const decision of ['confirm','decline','end','cancel','stop','sta.close']){
     const ip='192.168.25.8', local='192.168.25.1', calls=[], abort=new AbortController()
     let accept, prompted, answer, promptSignal
@@ -95,12 +96,12 @@ test('STA can ask for the one live publisher; stale, declined and cancelled deci
     Object.assign(peer,{localAddress:local,remoteAddress:ip,setTimeout(){}})
     accept(peer);peer.push(Buffer.of(3));await new Promise(r=>setImmediate(r))
     await assert.rejects(receiver.request('rtmp.pipeOpenSta',{peer:ip},s))
-    const op=receiver.request('sta.open',{},abort.signal)
+    const op=route==='sta'?receiver.request('sta.open',{},abort.signal):receiver.verifyPublisher(abort.signal)
     const denied=decision==='confirm'?undefined:assert.rejects(op)
     await asked
     await assert.rejects(receiver.request('sta.open',{},s))
     switch(decision){
-    case 'confirm': answer(true); assert.equal(await op,true);break
+    case 'confirm': answer(true); assert.equal(await op,route==='sta'?true:undefined);break
     case 'decline': answer(false);break
     case 'end': peer.push(null);break
     case 'cancel': abort.abort();break
@@ -114,7 +115,7 @@ test('STA can ask for the one live publisher; stale, declined and cancelled deci
       await new Promise(r=>setImmediate(r))
     }
     assert.deepEqual(calls.filter(([method])=>method==='rtmp.pipeOpenSta'),
-      decision==='confirm'?[['rtmp.pipeOpenSta',{peer:ip}]]:[])
+      decision==='confirm' && route==='sta'?[['rtmp.pipeOpenSta',{peer:ip}]]:[])
     receiver.close()
   }
 })

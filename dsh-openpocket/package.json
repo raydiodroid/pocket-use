@@ -2,6 +2,7 @@
   "name": "dsh-openpocket",
   "version": "0.0.1",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Pure ESM OpenPocket device plugin for DSH",
   "dependencies": {},
   "type": "module",

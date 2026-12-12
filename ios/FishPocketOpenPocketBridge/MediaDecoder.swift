@@ -85,6 +85,16 @@ struct PocketUDPMediaReassembler {
     }
 }
 
+/// Session creation is not a successful decode. Only reset after a real picture.
+struct PocketDecodeRecovery {
+    private var consecutiveErrors = 0
+    mutating func canRetryAfterError() -> Bool {
+        consecutiveErrors += 1
+        return consecutiveErrors < 10
+    }
+    mutating func decodedPicture() { consecutiveErrors = 0 }
+}
+
 final class VideoDecoder {
     // JPEG conversion is throttled on the receiver. All compressed frames still go through VT.
     let emit: (CVPixelBuffer, Int) -> Void
@@ -92,12 +102,18 @@ final class VideoDecoder {
     var session: VTDecompressionSession?
     var format: CMVideoFormatDescription?
     var nalLength = 4
+    /// When true (e.g. off-screen tab or backgrounded on iOS), skip non-IDR P/B-frames to save ~95% VideoToolbox power
+    /// while still decoding every periodic keyframe (IDR) so AI tools (`pocket_look`) always have a fresh picture.
+    var keyframesOnly = false
+    private var awaitingKeyframe = false
+    private var lastConfig = [UInt8]()
+    private var recovery = PocketDecodeRecovery()
     private var lastSPS = [UInt8]()
     private var lastPPS = [UInt8]()
 
     deinit { if let session { VTDecompressionSessionInvalidate(session) } }
 
-    func configureParameterSets(_ params: [NSData], nalLength n: Int, maxDim: Int32 = 1280, minDim: Int32 = 720) throws {
+    func configureParameterSets(_ params: [NSData], nalLength n: Int, maxDim: Int32 = 1920, minDim: Int32 = 1080) throws {
         let addresses = params.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
         let lengths = params.map { $0.length }
         var desc: CMVideoFormatDescription?
@@ -147,7 +163,8 @@ final class VideoDecoder {
         let ppsCount = Int(bytes[offset])
         offset += 1
         try collect(ppsCount, 8)
-        try configureParameterSets(params, nalLength: n, maxDim: 1280, minDim: 720)
+        try configureParameterSets(params, nalLength: n, maxDim: 1920, minDim: 1080)
+        lastConfig = bytes
     }
 
     /// Best-effort Annex-B H.264 decoder for UDP:9004 AP liveview.
@@ -233,11 +250,23 @@ final class VideoDecoder {
         }
         guard let format, let session, !sample.isEmpty else { throw MediaError.invalid("AVC sample before configuration") }
         var offset = 0
+        var hasIDR = (body[0] >> 4) == 1
         while offset < sample.count {
             guard offset + nalLength <= sample.count else { throw MediaError.invalid("incomplete AVC sample length") }
             let size = word(sample, offset, nalLength)
             guard size > 0, offset + nalLength + size <= sample.count else { throw MediaError.invalid("invalid AVC sample") }
+            if !hasIDR && (sample[offset + nalLength] & 0x1F) == 5 { hasIDR = true }
             offset += nalLength + size
+        }
+        if keyframesOnly {
+            if !hasIDR {
+                awaitingKeyframe = true
+                return
+            }
+            awaitingKeyframe = false
+        } else if awaitingKeyframe {
+            guard hasIDR else { return }
+            awaitingKeyframe = false
         }
         let raw = word(body, 2, 3)
         let pts = timestamp + (raw >= 0x800000 ? raw - 0x1000000 : raw)
@@ -260,11 +289,33 @@ final class VideoDecoder {
         guard let buf else { throw MediaError.invalid("empty AVC buffer") }
         var result: CVPixelBuffer?
         var callbackError: OSStatus = noErr
-        try checked(VTDecompressionSessionDecodeFrame(session, sampleBuffer: buf, flags: [], infoFlagsOut: nil) {
+        let decodeStatus = VTDecompressionSessionDecodeFrame(session, sampleBuffer: buf, flags: [], infoFlagsOut: nil) {
             status, _, image, _, _ in callbackError = status; result = image
-        }, "AVC decode")
-        try checked(callbackError, "AVC picture")
-        if let result { emit(result, pts) }
+        }
+        if decodeStatus != noErr || callbackError != noErr {
+            // iOS frequently invalidates hardware VTDecompressionSession (-12903 / -12911) across app/tab
+            // transitions or transient Wi-Fi frame corruption. Rebuild the session from saved SPS/PPS and wait
+            // for the next IDR instead of tearing down the live RTMP/STA stream.
+            if recovery.canRetryAfterError() && !lastConfig.isEmpty {
+                let saved = lastConfig
+                if let old = self.session { VTDecompressionSessionInvalidate(old) }
+                self.session = nil
+                self.format = nil
+                do {
+                    try configure(saved)
+                    awaitingKeyframe = true
+                    return
+                } catch {
+                    // Fall through to throw the decode error below if reconfiguration fails.
+                }
+            }
+            if decodeStatus != noErr { try checked(decodeStatus, "AVC decode") }
+            try checked(callbackError, "AVC picture")
+        }
+        if let result {
+            recovery.decodedPicture()
+            emit(result, pts)
+        }
     }
 }
 

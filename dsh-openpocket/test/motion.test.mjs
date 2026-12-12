@@ -49,9 +49,20 @@ test('registry rejects raw commands, wrong recenter mode and non-finite angles; 
   assert.throws(() => buildCommand({ kind: 'recenter', mode: 'anything' }, 0))
   assert.throws(() => boundedAngle(Infinity, 0))
   assert.throws(() => boundedAngle(0.01, 0))
-  const { yawDeg, pitchDeg, durationTicks } = boundedAngle(180, -999)
-  assert.deepEqual([yawDeg,pitchDeg], [15,-10])
-  assert.ok(10 * Math.hypot(yawDeg, pitchDeg) / durationTicks <= motionLimits.degreesPerSecond)
+  const { yawDeg, pitchDeg, rollDeg, durationTicks } = boundedAngle(180, -999)
+  assert.deepEqual([yawDeg, pitchDeg, rollDeg], [45, -30, 0])
+  assert.ok(10 * Math.hypot(yawDeg, pitchDeg, rollDeg) / durationTicks <= motionLimits.degreesPerSecond)
+  const withRoll = boundedAngle(12, -8, 60, 15)
+  assert.deepEqual([withRoll.yawDeg, withRoll.pitchDeg, withRoll.rollDeg], [12, -8, 15])
+  assert.equal(decodeDuml(buildCommand({ kind: 'angle', yawDeg: 12, pitchDeg: -8, rollDeg: 15, maxRateDps: 60 }, 7)).payload[6], 0)
+  const velFrame = decodeDuml(buildCommand({ kind: 'gimbalVelocity', yawDps: 25, pitchDps: -10, rollDps: 5, enable: true }, 9))
+  assert.equal(velFrame.cmdSet, 4); assert.equal(velFrame.cmdId, 0x0c); assert.equal(velFrame.payload[6], 0xc1)
+  const velView = new DataView(velFrame.payload.buffer, velFrame.payload.byteOffset)
+  // Real Pocket 3 04/0C layout: <yaw, roll, pitch> int16le (0.1 deg/s)
+  assert.deepEqual([velView.getInt16(0, true), velView.getInt16(2, true), velView.getInt16(4, true)], [250, 50, -100])
+  const stopVel = decodeDuml(buildCommand({ kind: 'gimbalVelocity', yawDps: 0, pitchDps: 0, rollDps: 0, enable: false }, 10))
+  assert.deepEqual([...stopVel.payload], [0, 0, 0, 0, 0, 0, 0, 0])
+  assert.equal(hex(decodeDuml(buildCommand({ kind: 'recenter', mode: 'pitch_only' }, 11)).payload), 'fe04')
   assert.equal(angleDifference(-176, 179), 5)
 })
 
@@ -172,6 +183,7 @@ test('matching recenter ACK plus motion and settling are required', async () => 
   a.accept()
   assert.equal((await promise).ble,'connected')
   assert.equal(hex(a.writes[0].payload),'fe01')
+  assert.deepEqual(a.frames, [], 'recenter confirms attitude without reading a JPEG')
   a.session.dispose()
 })
 
@@ -242,11 +254,16 @@ test('hardware safety flags latch terminally while recoverable action faults fai
     }
     await assert.rejects(move)
     assert.equal(a.interrupts(),1)
-    assert.equal(a.writes.length,1)
     const terminal = reason === 'block'
-    assert.deepEqual(a.masks, terminal ? [true] : [true, false])
+    assert.equal(a.writes.length,terminal || reason === 'user' ? 2 : 1)
+    assert.deepEqual(a.masks, [true, false])
+    if (terminal || reason === 'user') {
+      assert.equal(a.writes[1].cmdId, 0x0c)
+      assert.ok(a.writes[1].payload.every(b => b === 0))
+    }
     if (terminal) {
-      await assert.rejects(a.session.look('stable', forever()))
+      await assert.rejects(a.session.recenter('center', forever()), { code: 'blocked' })
+      assert.ok((await a.session.look('stable', forever())).attachment)
     } else if (reason !== 'buffered' && reason !== 'reconnect' && reason !== 'empty-image') {
       assert.ok((await a.session.look('stable', forever())).attachment)
     }
@@ -374,7 +391,7 @@ test('manual preflight, busy, throttle, ACK failure and timeout release only tha
   a.session.dispose()
 })
 
-test('blocked latches terminally while hitting a limit halts only that move and permits look, recenter and opposite recovery', async () => {
+test('blocked latches only motion while hitting a limit permits look, recenter and opposite recovery', async () => {
   // Blocked (0x40) remains a terminal physical-obstruction latch.
   const b = setup()
   b.push(1000, 0)
@@ -382,9 +399,10 @@ test('blocked latches terminally while hitting a limit halts only that move and 
   b.push(1100, 1, { flags: 0x40 })
   await assert.rejects(blockedMove, { code: 'blocked' })
   assert.equal(b.interrupts(), 1)
-  assert.deepEqual(b.masks, [true])
+  assert.deepEqual(b.masks, [true, false])
   b.push(2500, 0)
-  await assert.rejects(b.session.look('stable', forever()), { code: 'blocked' })
+  await assert.rejects(b.session.move(5, 0, forever()), { code: 'blocked' })
+  assert.ok((await b.session.look('stable', forever())).attachment)
   b.session.dispose()
 
   // Limit (0x04 = yaw limit) halts only the current move; look/status stay alive and opposite/recenter recovery work.
@@ -468,7 +486,9 @@ test('manualSteer streams bounded 04/14 steps, tolerates BUSY, auto-stops on wat
   await drain()
   a.push(2100, -12, { flags: 0x40 })
   assert.equal(a.interrupts(), 1)
-  await assert.rejects(a.session.look('stable', forever()), /blocked/)
+  assert.throws(() => a.session.manualSteer(1, 0), { code: 'blocked' })
+  a.push(2900, -12)
+  assert.ok((await a.session.look('stable', forever())).attachment)
   a.session.dispose()
 })
 
@@ -642,12 +662,12 @@ test('follow mode compensates inverted 04/14 wire yaw while preserving dYawRel M
   a.push(1300, 10, { ctrl: 0x40 }); a.push(1420, 10, { ctrl: 0x40 }); a.push(1540, 10, { ctrl: 0x40 })
   await fpvMove
 
-  // Follow mode (ctrl = 0x80): wire yaw negates (+10 deg logical => -100 tenths wire), pitch stays unchanged.
+  // Follow mode (ctrl = 0x80): wire yaw negates (+10 deg logical => -100 tenths wire), wire pitch negates (-5 deg down => +50 tenths wire).
   a.push(3000, 10, { ctrl: 0x80, pitch: 0 })
   const followMove = a.session.move(10, -5, forever(), 60)
   const folView = new DataView(a.writes.at(-1).payload.buffer, a.writes.at(-1).payload.byteOffset)
   assert.equal(folView.getInt16(0, true), -100)
-  assert.equal(folView.getInt16(4, true), -50)
+  assert.equal(folView.getInt16(4, true), 50)
   a.accept()
   a.push(3300, 20, { ctrl: 0x80, pitch: -5 }); a.push(3420, 20, { ctrl: 0x80, pitch: -5 }); a.push(3540, 20, { ctrl: 0x80, pitch: -5 })
   await followMove
@@ -741,5 +761,417 @@ test('Pocket 3 native ActiveTrack 02/A6, 02/A5 poll and 02/89 live box push roun
   assert.equal(a.writes.at(-1).payload.length, 21)
   assert.ok(a.writes.at(-1).payload.every(b => b === 0))
   assert.equal(a.session.status().tracking.active, false)
+  a.session.dispose()
+})
+
+test('expanded move limits auto-segment large 3-axis rotations, report structured axis limits, and escape safely', async () => {
+  const a = setup()
+  let curYaw = 0, curPitch = 0, curRoll = 0, clockMs = 1000, seq50 = 900
+  const push50 = (flags = 0) => {
+    const b = new Uint8Array(50)
+    const v = new DataView(b.buffer)
+    v.setInt16(0, -1795, true)
+    v.setInt16(2, Math.round(curRoll * 10), true)
+    v.setInt16(4, Math.round(curYaw * 10), true)
+    v.setInt16(8, Math.round(curYaw * 10), true)
+    v.setInt16(20, Math.round(-curPitch * 10), true) // Pocket 3 level tilt = -i16@20
+    b[6] = 0x42
+    b[10] = flags
+    clockMs += 110
+    a.setTime(clockMs)
+    a.receive(encodeDuml({ sender: 4, receiver: 2, seq: ++seq50, flags: 0, cmdSet: 4, cmdId: 5, payload: b }), 'FFF4')
+  }
+  const origWrite = a.port.writeBle
+  a.port.writeBle = async (frame, sig) => {
+    await origWrite(frame, sig)
+    const f = decodeDuml(frame)
+    if (f.cmdSet === 4 && f.cmdId === 0x14) {
+      const dv = new DataView(f.payload.buffer, f.payload.byteOffset)
+      curYaw += dv.getInt16(0, true) / 10
+      curRoll += dv.getInt16(2, true) / 10
+      // Real Pocket 3 04/14: +wirePitch tilts DOWN (-dLevelPitch, +dI16At20); -wirePitch tilts UP (+dLevelPitch).
+      curPitch -= dv.getInt16(4, true) / 10
+      a.receive(encodeDuml({ sender: 4, receiver: 2, seq: f.seq, flags: 0x80, cmdSet: 4, cmdId: 0x14, payload: Uint8Array.of(0) }), 'FFF4')
+      push50(0)
+    }
+  }
+  const timer = setInterval(() => { try { push50(0) } catch {} }, 40)
+  try {
+    push50(0)
+    // Multi-segment large 3-axis move: 100 deg yaw / -40 deg pitch / 20 deg roll => 3 bounded segments
+    const large = await a.session.move(100, -40, forever(), 90, { rollDeltaDeg: 20 })
+    assert.ok(large.frame.attachment)
+    assert.equal(a.writes.filter(f => f.cmdId === 0x14).length, 3)
+    for (const w of a.writes) {
+      const dv = new DataView(w.payload.buffer, w.payload.byteOffset)
+      assert.ok(Math.abs(dv.getInt16(0, true)) <= 450)
+      assert.ok(Math.abs(dv.getInt16(2, true)) <= 300)
+      assert.ok(Math.abs(dv.getInt16(4, true)) <= 300)
+      assert.equal(w.payload[6], 0)
+    }
+    assert.ok(Math.abs(curYaw - 100) <= 0.2 && Math.abs(curPitch - -40) <= 0.2 && Math.abs(curRoll - 20) <= 0.2)
+
+    // moveAbsolute settles using 50-byte Pocket 3 level pitch (-i16@20)
+    a.writes.length = 0
+    clockMs += 1100
+    a.setTime(clockMs)
+    push50(0)
+    const absRes = await a.session.moveAbsolute({ yawRelativeDeg: 0, pitchDeg: 0, rollDeg: 0, speedDegPerSec: 90 }, forever())
+    assert.ok(absRes.frame.attachment)
+    assert.ok(Math.abs(curYaw) <= 1.5 && Math.abs(curPitch) <= 1.5 && Math.abs(curRoll) <= 1.5)
+  } finally {
+    clearInterval(timer)
+  }
+
+  // Pushing into an active hardware limit reports exact axes, pose, and guidance without crashing session.
+  clockMs += 1100
+  a.setTime(clockMs)
+  curYaw = 58; curPitch = 69; curRoll = 0
+  push50(0x05) // yawLimit + pitchLimit
+  assert.deepEqual(a.session.status().limitAxes, ['yaw', 'pitch'])
+  await assert.rejects(
+    a.session.move(20, 10, forever()),
+    e => e.code === 'limit' &&
+      e.limitDetail?.axes.join('+') === 'yaw+pitch' &&
+      e.limitDetail?.yawRelativeDeg === 58 &&
+      e.limitDetail?.pitchDeg === 69 &&
+      /yaw.*pitch/i.test(e.message) &&
+      /水平\(yaw\).*俯仰\(pitch\)/.test(manualFailure(e, { kind: 'angle', yawDeg: 20, pitchDeg: 10 }, 'sta')),
+  )
+  a.session.dispose()
+})
+
+test('moveVelocity streams 04/0C commands, guarantees zero-velocity stop brake on limit hit, and single-axis recenter witnesses work', async () => {
+  const a = setup()
+  let curYaw = 0, curPitch = 0, clockMs = 1000, hitOnThird = false
+  const pushPose = (flags = 0) => {
+    const b = new Uint8Array(12)
+    const dv = new DataView(b.buffer)
+    dv.setInt16(0, Math.round(curPitch * 10), true)
+    dv.setInt16(8, Math.round(curYaw * 10), true)
+    b[6] = 0x42
+    b[10] = flags
+    clockMs += 110
+    a.setTime(clockMs)
+    a.receive(encodeDuml({ sender: 4, receiver: 2, seq: Math.round(clockMs / 10), flags: 0, cmdSet: 4, cmdId: 5, payload: b }), 'FFF4')
+  }
+  const origWrite = a.port.writeBle
+  let velCount = 0
+  a.port.writeBle = async (frame, sig) => {
+    await origWrite(frame, sig)
+    const f = decodeDuml(frame)
+    if (f.cmdSet === 4 && f.cmdId === 0x0c) {
+      a.receive(encodeDuml({ sender: 4, receiver: 2, seq: f.seq, flags: 0x80, cmdSet: 4, cmdId: 0x0c, payload: Uint8Array.of(0) }), 'FFF4')
+      if (f.payload[6] === 0xc1) {
+        velCount++
+        curYaw += 5
+        if (hitOnThird && velCount >= 2) pushPose(0x04)
+      }
+    }
+  }
+  const timer = setInterval(() => { try { pushPose(0) } catch {} }, 40)
+  try {
+    pushPose(0)
+    const res = await a.session.moveVelocity({ yawDps: 25, pitchDps: 0, rollDps: 0, durationMs: 250 }, forever())
+    assert.ok(res.frame.attachment)
+    const vWrites = a.writes.filter(f => f.cmdId === 0x0c)
+    assert.ok(vWrites.length >= 2)
+    assert.equal(vWrites[0].payload[6], 0xc1)
+    assert.deepEqual([...vWrites.at(-1).payload], [0, 0, 0, 0, 0, 0, 0, 0])
+
+    // Mid-sweep hardware limit aborts cleanly AND still sends zero-velocity stop brake!
+    a.writes.length = 0
+    velCount = 0
+    hitOnThird = true
+    clockMs += 1100
+    a.setTime(clockMs)
+    pushPose(0)
+    await assert.rejects(
+      a.session.moveVelocity({ yawDps: 30, pitchDps: 0, rollDps: 0, durationMs: 600 }, forever()),
+      e => e.code === 'limit' && e.limitDetail?.axes.includes('yaw'),
+    )
+    const afterLimitStop = a.writes.filter(f => f.cmdId === 0x0c).at(-1)
+    assert.deepEqual([...afterLimitStop.payload], [0, 0, 0, 0, 0, 0, 0, 0])
+  } finally {
+    clearInterval(timer)
+  }
+
+  // Single-axis recenter MotionWitness checks
+  const basePose = { pitchDeg: 20, rollDeg: 15, yawDeg: 40, yawRelativeDeg: 40, motorReady: true, resetting: false, blocked: false, limit: false, atMs: 0 }
+  const witnessAxis = (mode, patch) => {
+    const w = new MotionWitness(basePose, { kind: 'recenter', mode }, 0)
+    return [100, 210, 320].map(atMs => w.observe({ ...basePose, ...patch, atMs })).at(-1)
+  }
+  assert.equal(witnessAxis('yaw_only', { yawRelativeDeg: 0 }), true)
+  assert.equal(witnessAxis('pitch_only', { pitchDeg: 0 }), true)
+  assert.equal(witnessAxis('roll_only', { rollDeg: 0 }), true)
+  a.session.dispose()
+})
+
+test('driveToAngleTarget converges real Pocket 3 pitch without runaway and sweeps yaw linearly from 0.1 to -180 without wrapping into +58 limit', async () => {
+  const a = setup()
+  let curYaw = 0.1, curPitch = 5.2, clockMs = 1000, seq50 = 1200
+  const yawTrace = []
+  const push50 = (flags = 0) => {
+    const b = new Uint8Array(50)
+    const v = new DataView(b.buffer)
+    v.setInt16(0, -1795, true)
+    v.setInt16(4, Math.round(curYaw * 10), true)
+    v.setInt16(8, Math.round(curYaw * 10), true)
+    v.setInt16(20, Math.round(-curPitch * 10), true) // Pocket 3 levelPitchDeg = -i16@20
+    b[6] = 0x80 // follow mode
+    b[10] = flags
+    clockMs += 110
+    a.setTime(clockMs)
+    a.receive(encodeDuml({ sender: 4, receiver: 2, seq: ++seq50, flags: 0, cmdSet: 4, cmdId: 5, payload: b }), 'FFF4')
+  }
+  const origWrite = a.port.writeBle
+  a.port.writeBle = async (frame, sig) => {
+    await origWrite(frame, sig)
+    const f = decodeDuml(frame)
+    if (f.cmdSet === 4 && f.cmdId === 0x14) {
+      const dv = new DataView(f.payload.buffer, f.payload.byteOffset)
+      // Real Pocket 3 follow mode: +wireYaw => -dYawRel (right); +wirePitch => -dLevelPitch (down).
+      curYaw -= dv.getInt16(0, true) / 10
+      curPitch -= dv.getInt16(4, true) / 10
+      yawTrace.push(Math.round(curYaw * 10) / 10)
+      assert.ok(curYaw <= 10, `yaw must never wrap positive toward +58° limit (got ${curYaw})`)
+      assert.ok(curPitch >= -10 && curPitch <= 10, `pitch must converge to 0° without runaway (got ${curPitch})`)
+      a.receive(encodeDuml({ sender: 4, receiver: 2, seq: f.seq, flags: 0x80, cmdSet: 4, cmdId: 0x14, payload: Uint8Array.of(0) }), 'FFF4')
+      push50(0)
+    }
+  }
+  const timer = setInterval(() => { try { push50(0) } catch {} }, 40)
+  try {
+    push50(0)
+    const st = a.session.status()
+    assert.equal(st.attitude.yawRelativeDeg, 0.1)
+    const res = await a.session.moveAbsolute({ yawRelativeDeg: -180, pitchDeg: 0, speedDegPerSec: 90 }, forever())
+    assert.ok(res.frame.attachment)
+    assert.ok(Math.abs(curYaw - -180) <= 1.5, `expected yaw near -180°, got ${curYaw}`)
+    assert.ok(Math.abs(curPitch) <= 1.5, `expected pitch near 0°, got ${curPitch}`)
+    assert.ok(yawTrace.every(y => y <= 0.1), `yaw trace should sweep strictly negative: ${yawTrace}`)
+
+    // Also verify negative-pitch origin (-5.2°) converges smoothly UP to 0°.
+    clockMs += 1100
+    a.setTime(clockMs)
+    curPitch = -5.2
+    push50(0)
+    await a.session.moveAbsolute({ pitchDeg: 0, speedDegPerSec: 90 }, forever())
+    assert.ok(Math.abs(curPitch) <= 1.5, `expected pitch to converge up from -5.2° to 0°, got ${curPitch}`)
+  } finally {
+    clearInterval(timer)
+    a.session.dispose()
+  }
+})
+
+test('concurrent stops cancel a path once, match the brake ACK, and ignore late movement ACKs', async () => {
+  for (const outcome of ['acked', 'rejected', 'unconfirmed']) {
+    const a = setup()
+    a.push(1000, 0)
+    const write = a.port.writeBle
+    a.port.writeBle = async (frame, signal) => {
+      await write(frame, signal)
+      if (decodeDuml(frame).cmdId === 0x0c && outcome === 'unconfirmed') throw Error('closed')
+    }
+    const moving = a.session.runGimbalPath({
+      waypoints: [{ yawRelativeDeg: 20, pitchDeg: 0 }, { yawRelativeDeg: -20, pitchDeg: 0 }],
+      loops: 4, dwellMs: 5000,
+    }, forever())
+    const failed = assert.rejects(moving, /motion stopped/)
+    const stop1 = a.session.stopGimbal({}, forever())
+    const stop2 = a.session.stopGimbal({}, forever())
+    await drain()
+    assert.equal(a.interrupts(), 1)
+    assert.deepEqual(a.writes.map(f => f.cmdId), [0x14, 0x0c])
+    const [move, brake] = a.writes
+    assert.ok(brake.payload.every(byte => byte === 0))
+    if (outcome !== 'unconfirmed') {
+      a.accept(0, { cmdId: move.cmdId, seq: move.seq })
+      await assert.rejects(a.session.move(3, 0, forever()), { code: 'busy' })
+      a.accept(outcome === 'acked' ? 0 : 0xd7)
+    }
+    for (const result of await Promise.all([stop1, stop2])) {
+      assert.deepEqual(result.applied, ['gimbal=cancelled', 'brake=' + outcome])
+    }
+    await failed
+    assert.deepEqual((await a.session.stopGimbal({}, forever())).applied, ['gimbal=idle'])
+    assert.equal(a.writes.length, 2)
+    a.session.dispose()
+  }
+})
+
+test('session shutdown synchronously cancels ordinary writes, then waits only for the independent brake', async t => {
+  t.mock.timers.enable({apis:['setTimeout','setInterval']})
+  const idle = setup()
+  assert.equal(idle.session.brakeBeforeClose(), undefined)
+  assert.deepEqual(idle.writes, [])
+  idle.session.dispose()
+  for (const ack of [true, false]) {
+    const a = setup()
+    a.push(1000, 0)
+    const owners = []
+    const write = a.port.writeBle
+    a.port.writeBle = async (frame, signal) => {
+      owners.push(signal)
+      await write(frame, signal)
+    }
+    a.port.interruptMotion = () => { throw Error('platform unavailable') }
+    const move = assert.rejects(a.session.moveVelocity({ yawDps: 10, durationMs: 2000 }, forever()), /motion stopped/)
+    const sync = assert.rejects(a.session.cameraControl({syncParams: true}, forever()), {name:'AbortError'})
+    const pending = a.session.brakeBeforeClose()
+    assert.equal(a.session.brakeBeforeClose(), pending)
+    assert.deepEqual(owners.map(s => s.aborted), [true, true, false])
+    assert.deepEqual([...a.writes.at(-1).payload], [0, 0, 0, 0, 0, 0, 0, 0])
+    await drain()
+    await assert.rejects(a.session.move(3, 0, forever()), {name:'AbortError'})
+    if (ack) a.accept()
+    else t.mock.timers.tick(600)
+    assert.equal(await pending, ack ? 'acked' : 'sent')
+    await Promise.all([move, sync])
+    assert.equal(a.writes.length, 3)
+    a.session.dispose()
+  }
+})
+
+test('external cancellation of a path revokes the movement and sends one independent brake', async () => {
+  const a = setup()
+  const owner = new AbortController()
+  a.push(1000, 0)
+  const path = a.session.runGimbalPath({waypoints:[{yawRelativeDeg:30, pitchDeg:0}]}, owner.signal)
+  owner.abort()
+  await assert.rejects(path, {name:'AbortError'})
+  assert.deepEqual(a.writes.map(f => f.cmdId), [0x14, 0x0c])
+  assert.ok(a.writes.at(-1).payload.every(b => b === 0))
+  a.accept()
+  a.session.dispose()
+})
+
+test('velocity obstruction sends a single independent brake, leaves host pause operable and latches motion', async () => {
+  const a = setup()
+  let paused = false
+  a.port.isPrivacyPaused = () => paused
+  a.port.setPrivacyPaused = value => { paused = value }
+  a.push(1000, 0)
+  const moving = a.session.moveVelocity({yawDps: 10, durationMs: 2000}, forever())
+  const failed = assert.rejects(moving, { code: 'blocked' })
+  a.push(1100, 1, { flags: 0x40 })
+  assert.equal((await a.session.setPrivacyPause(true, forever())).status.privacyPaused, true)
+  assert.deepEqual(a.writes.map(f => f.payload[6]), [0xc1, 0])
+  const following = encodeDuml({...a.writes.at(-1), sender:4, receiver:2, flags:0x80, payload:Uint8Array.of(0)})
+  const coalesced = Buffer.concat([a.push(1200, 1, {flags:0x40, hold:true}), following])
+  const stopping = a.session.stopGimbal({}, forever())
+  a.receive(coalesced)
+  assert.ok((await stopping).applied.includes('brake=acked'))
+  await failed
+  assert.equal(a.writes.length, 2)
+  a.push(2200, 0)
+  await assert.rejects(a.session.moveAbsolute({yawRelativeDeg: 20}, forever()), { code: 'blocked' })
+  await assert.rejects(a.session.trackSubject({action: 'start'}, forever()), { code: 'blocked' })
+  assert.equal(a.writes.length, 2)
+  a.session.dispose()
+})
+
+test('path budget is charged on each waypoint of each loop, before an over-budget write', async () => {
+  const a = setup()
+  a.push(1000, 0)
+  let turns = 0
+  const saved = { yawRelativeDeg: 0, pitchDeg: 0 }
+  await a.session.gimbalSettings({preset: {action:'save',slot:'A'}}, forever())
+  await assert.rejects(a.session.runGimbalPath({presets:['A','A'], dwellMs:0, loops:2}, forever(), () => {
+    if (++turns > 3) throw Error('budget exhausted')
+  }), /budget exhausted/)
+  assert.equal(turns, 4)
+  await assert.rejects(a.session.runGimbalPath({waypoints:[saved,{...saved,yawRelativeDeg:10}], dwellMs:0}, forever(), () => {
+    if (++turns > 5) throw Error('budget exhausted')
+  }), /budget exhausted/)
+  assert.equal(turns, 6)
+  assert.deepEqual(a.writes, [])
+  a.session.dispose()
+})
+
+test('a rejected velocity brake cannot report a successful sweep or request a new image', async () => {
+  const a = setup()
+  a.push(1000, 0)
+  const write = a.port.writeBle
+  a.port.writeBle = async (frame, signal) => {
+    await write(frame, signal)
+    a.accept(decodeDuml(frame).payload[6] === 0 ? 0xd7 : 0)
+  }
+  await assert.rejects(a.session.moveVelocity({yawDps: 10, durationMs: 200}, forever()), { code: 'rejected' })
+  assert.ok(a.writes.at(-1).payload.every(v => v === 0))
+  assert.deepEqual(a.frames, [])
+  a.session.dispose()
+})
+
+test('never reaching the target or never dwelling at that target cannot complete a move', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({apis:['setTimeout', 'setInterval']})
+  for (const stuck of [true, false]) {
+    const a = setup()
+    a.push(1000, 0)
+    const write = a.port.writeBle
+    a.port.writeBle = async (frame, signal) => {
+      await write(frame, signal)
+      a.accept()
+      a.push(1000 + a.writes.length * 120, stuck ? 0 : 5)
+    }
+    const failed = assert.rejects(a.session.moveAbsolute({yawRelativeDeg: 5, speedDegPerSec: 90}, forever()), {code:'settle'})
+    for (let i=0; i<(stuck ? 24 : 1); i++) {
+      await drain()
+      t.mock.timers.tick(a.writes.at(-1).payload[7] * 100 + 110)
+    }
+    await drain()
+    if (!stuck) {
+      for (let i=1; i<=10; i++) {
+        a.push(1120 + 250*i, i % 2 ? 4 : 6)
+        t.mock.timers.tick(250)
+      }
+    }
+    await failed
+    assert.equal(a.writes.length, stuck ? 24 : 1)
+    assert.deepEqual(a.frames, [])
+    a.session.dispose()
+  }
+})
+
+test('a tracking start ACK followed by a failed poll is sent but unconfirmed', async () => {
+  const a = setup()
+  const write = a.port.writeBle
+  a.port.writeBle = async (frame, signal) => {
+    await write(frame, signal)
+    a.accept(decodeDuml(frame).cmdId === 0xa5 ? 0xe3 : 0, { sender: 1 })
+  }
+  const started = await a.session.trackSubject({action:'start', centerX:0.5, centerY:0.5, width:0.2, height:0.2}, forever())
+  assert.deepEqual(started.applied, ['tracking=sent'])
+  assert.equal(started.status.tracking.active, false)
+  a.session.dispose()
+})
+
+test('parameter refresh rejects total failure, identifies partial reads, and invalidates stale confirmation on write', async () => {
+  const a = setup()
+  const write = a.port.writeBle
+  let validIso = true
+  a.port.writeBle = async (frame, s) => {
+    await write(frame, s)
+    const {cmdId} = decodeDuml(frame)
+    const payload = cmdId === 0x2b && validIso ? Uint8Array.of(0, 0x06)
+      : cmdId === 0x69 ? Uint8Array.of(0xe3) : Uint8Array.of(0)
+    a.accept(0, { sender: 1, payload })
+  }
+  const sync = () => a.session.cameraControl({syncParams: true}, forever())
+  const partial = await sync()
+  assert.deepEqual(partial.status.cameraParams.hardwareSyncedKeys, ['iso'])
+  assert.equal(partial.status.cameraParams.iso, 800)
+  assert.ok(partial.applied.includes('sync_failed=shutterSpeed,aeLock,isoMax,productShowcase,audioParamHex'))
+  const tuned = await a.session.cameraControl({iso: 400}, forever())
+  assert.equal(tuned.status.cameraParams.iso, 400)
+  assert.ok(!tuned.status.cameraParams.hardwareSyncedKeys?.includes('iso'))
+  await sync()
+  validIso = false
+  await assert.rejects(sync(), /回读失败/)
+  assert.equal(a.session.status().cameraParams?.iso, undefined)
+  const cancelled = new AbortController()
+  a.port.writeBle = async () => { cancelled.abort() }
+  await assert.rejects(a.session.cameraControl({syncParams: true}, cancelled.signal), { name: 'AbortError' })
   a.session.dispose()
 })

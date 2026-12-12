@@ -1,30 +1,32 @@
-# OpenPocket 离线交付与现场入口
+# OpenPocket 交付与现场验收
 
-适用 HG212 / PP-101、固件 01.07.05.01。离线验收覆盖插件正常入口、设备协议、平台桥和合成媒体。用户已报告 iPhone 热点使用 WPA2 后独立起播并看到预览。两档画质的分别记录、直播态无线云台实转以及 iPhone 单机热点与热基线仍待现场验收。[当前项目目标](GOALS.md)
+OpenPocket 提供 Pocket 3 设备插件、原生桥接源码和 macOS 本机控制台。项目已有 HG212 / PP-101、固件 `01.07.05.01` 的 macOS 实测记录。各项能力与实机条件见[平台状态](STATUS.md)。
 
-**在 Mac 上实测 Pocket 3**，先打开连接向导，直接点选附近相机。官方 DSH 和独立控制台共用这个入口。[Mac 图形控制台快速开始](MAC_GUI_QUICKSTART.md)
+## 从源码构建交付物
 
-## 本地交付物
+在仓库根目录使用已有的 Node.js 22.13+、npm 和 Python 运行以下命令。输出目录可自行选择。脚本在隔离目录导入两个 USB 工具和传输模块，重建 ESM，检查归档清单、许可、敏感内容及解包后的文档链接，导入插件入口，并打印每件制品的 SHA-256。
 
-本轮三件制品位于操作机的 /tmp/openpocket-round9/release。SHA-256 与测试记录见同机 /tmp/openpocket_round9_done.md。临时目录清理后可在仓库根目录用已有 Node、npm 和 Python 执行下面的命令重新生成源包。
+```sh
+python3 -B tools/package_openpocket.py ./outputs/release
+```
 
-~~~sh
-python3 -B tools/package_openpocket.py /tmp/openpocket-release
-~~~
+- **`dsh-openpocket-0.0.1.tgz`** 供 DSH 导入，含 TypeScript 源码、预构建 ESM、原生适配层、本机网页控制台和 Cordis 补丁。12 个 AI 工具覆盖状态、取景、云台、相机参数、跟随与隐私暂停。运行时由宿主连接硬件桥；使用官方 DSH 或单独启动控制台的步骤见 [Mac 快速上手](MAC_GUI_QUICKSTART.md)。工具清单及宿主接口见[插件说明](../dsh-openpocket/README.md)。
+- **`FishPocketOpenPocketBridge-src.zip`** 含 Apple 桥接源码、静态 N-API 绑定、应用权限片段和集成说明。iOS 需将桥接链接到 Fish Pocket，并在获授权的设备上签名和侧载。[iOS 集成](IOS_FISH_POCKET_INTEGRATION.md)
+- **`WindowsOpenPocketBridge-src.zip`** 含 WinRT GATT helper、Windows 音频和 RTMP 工作者及接收工具源码。Windows 端编译和设备验收需要 Windows SDK 和相应硬件。[桌面接入](DESKTOP_DSH_BRIDGE.md)
 
-- dsh-openpocket-0.0.1.tgz 是四工具、五原语、DSH 主会话、语音/视觉与 A/B 网页面板的纯 JS/TS 插件。由宿主导入。离线状态查询可在设备授权前运行。[包入口与配置](../dsh-openpocket/README.md)
-- FishPocketOpenPocketBridge-src.zip 含 Apple 桥源码、静态 N-API 绑定、权限片段、集成说明。使用同一份 tgz。单 App 在 Fish Pocket 的 app target 内完成链接。[iOS 集成、签名与侧载](IOS_FISH_POCKET_INTEGRATION.md)
-- WindowsOpenPocketBridge-src.zip 含 WinRT GATT helper 源码、Windows 本地音频/RTMP 工作者和复用的接收器。macOS 可在仓库中严格编译共用 Apple 后端。各平台的准备、启动、退出及可选 WSS 入口见[桌面接入](DESKTOP_DSH_BRIDGE.md)。Android 的交付范围是 [DSH Go 契约](ANDROID_DSH_GO_BRIDGE.md)。
+三件制品均附 Apache-2.0 许可证。Android 当前提供 [DSH Go 桥接契约](ANDROID_DSH_GO_BRIDGE.md)。语音联动通过宿主接口或事件接入，Live2D 通话由独立项目 `dsh-live2dcall` 交付。
 
-## 按顺序进入现场验证
+## 升级和隐私检查
 
-1. 在 Mac 构建原生助手并运行合成自检（`openpocket-selftest --self-test`）。现场确认受测相机、档位与配对历史，使用接收端实收画面、机身旁短音和独立停播收尾，480p 与 720p 分开记录。
-2. 保持一场直播，先分别确认 BLE 与已核对相机的 STA UDP 9004 姿态，再按角度、回中、自拍逐格测试，核对实际方向、转稳后的新画面、04/05 姿态和持续双轨。
-3. 在具备上游 Fish Pocket checkout、完整 Xcode、iPhoneOS SDK、签名团队和设备授权的机器上完成 app 集成与开发签名。侧载同一个 IPA 后，验证手机热点收流、蜂窝模型/语音同时可用、实际延迟和至少 20 分钟热基线。[iOS 构建步骤](IOS_FISH_POCKET_INTEGRATION.md#ios-build)
+- Mac 与 iOS 默认只在本次连接中使用 Wi-Fi 凭据。若显示旧文件记录，清除后重新输入，按需勾选保存到系统钥匙串。未预填推流地址时，使用 BLE 或 STA 控制都要先核对来源。反向桥接的接收方还需提供与当前连接绑定的 `authenticatePeer`。
+- `tools/hg212_livestream.py` 移除了命令行中的 `--rtmp`、`--ssid` 和 `--password`。授权执行时以隐藏输入读取推流地址，需配网时加 `--wifi`。自动化只通过受保护的管道向 `--credentials-stdin` 提供短 JSON 对象，字段为 `rtmp`、`ssid` 和 `password`。不要把秘密拼到命令或写进脚本。离线计划和状态输出均遮盖配置、推流地址与原报文。USB 实机传输另需 PyUSB 和 libusb。
+- 暂停会清空缓存，并取消正在处理的图片和语音。宿主应在 `saveImage(input, {signal})` 中响应取消。已持久化的附件及已经交给外部服务的数据无法撤回。原生视图应接入 `onClear` 或清帧通知，移除最后一帧。未标定延迟时只能依据桥接接收时间过滤积压媒体，无法证明物理采集时刻。
+- 验收时加入丢包后刹停、巡航中暂停、断开期间零帧、恢复时旧音视频拒收、热点恢复和跨会话恢复权限。分别记录动作取消、制动应答与实际停转。共享面板的主动观察和模型仍由原会话处理。
 
-在对应平台进入产品验收后，使用同一主会话核对无人提问时主动转头与开口、双路语音、外放保护及打断、停播与断线重连。外放保护窗和转后帧时间下界均采用现场标定值。[完整真机验收条件](GOALS.md#真机验收)
+## 验收顺序
 
-## 验证边界
+1. 从候选版本的干净源码运行 [README 离线验证](../README.md#离线验证)，完成 Python、Node、TypeScript 与 macOS Swift 检查。记录候选提交、工具版本和三个制品的摘要。
+2. 在已获现场授权的 Mac 上安装同一份插件包，确认相机型号、固件和选用的分辨率。走通配对、独立起播、接收画面与机身麦、云台实际运动、急停、宿主隐私暂停、独立停播和重连。分别记录软件应答、接收端结果和机身表现。
+3. iOS 在签名后的真实 App 内验收手机热点收流、蜂窝并发、延迟和至少 20 分钟的热基线。Windows 在本机验收 WinRT GATT、音频设备和 DSH 集成。各平台分别记录结果。[产品验收条件](GOALS.md#真机验收)
 
-macOS 已用真实系统编解码器处理内存合成媒体，并从插件包入口经私有管道调用编译后的 Swift 后端。iOS 共享源码在 Mac Catalyst 检查过 UIKit 分支；iPhone 目标编译、Fish Pocket 真实链接、签名和安装需要现场构建机。Windows 的 RTMP/FFmpeg 媒体路径通过合成推流，音频边界通过模拟 WinMM 驱动验证；WinRT C++ 源码需要 Windows SDK 编译，默认声卡、GATT、实际 DSH 和设备采集需在 Windows 上验收。云端 STT/TTS/VL 请求与真实 DSH 模型回合同样留待现场，离线使用内存传输和主会话替身。
-
+离线测试使用协议替身、合成媒体及本机回环连接。真实设备运动、生产 DSH 模型回合和第三方语音服务联动由对应环境单独验收。

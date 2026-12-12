@@ -1,25 +1,29 @@
 import {homedir,networkInterfaces} from 'node:os'
-import {join} from 'node:path'
+import {join,resolve} from 'node:path'
 import {execFile,spawn} from 'node:child_process'
 import {promisify} from 'node:util'
-import {access,appendFile,mkdir,readFile,rename,stat,unlink,writeFile} from 'node:fs/promises'
+import {access,appendFile,mkdir,open,readFile,rename,stat,unlink} from 'node:fs/promises'
+import {randomUUID} from 'node:crypto'
 import {constants,unlinkSync} from 'node:fs'
 import {pickerNetworks, validWifiSsid} from '../lib/wifi-networks.js'
+import {createSavedWifiStore} from './saved-wifi-store.mjs'
 export {createSavedWifiStore, defaultSavedWifiDir} from './saved-wifi-store.mjs'
 import {StartupError} from '../lib/startup-diagnostics.js'
 import {untilAbort} from '../lib/transaction.js'
+import {hasEmbeddedIosBridge, linkedOpenPocketBinding} from './local.mjs'
 
 const startedAt = new Date().toISOString()
 
 export function defaultHelper() {
+  if (hasEmbeddedIosBridge()) return '/embedded/openpocket-ios'
   return join(homedir(),'.local','share','openpocket','bin','openpocket-mac')
 }
 
 export async function runtimeInfo(helperPath = defaultHelper()) {
   let version = '0.0.1'
   let buildTag = 'dev'
-  let helperReady = false
-  let helperMtime = null
+  let helperReady = hasEmbeddedIosBridge()
+  let helperMtime = helperReady ? startedAt : null
   try {
     const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     if (typeof manifest?.version === 'string') version = manifest.version
@@ -28,19 +32,36 @@ export async function runtimeInfo(helperPath = defaultHelper()) {
     const info = await stat(new URL('../lib/index.js', import.meta.url))
     buildTag = info.mtime.toISOString().replace(/\.\d{3}Z$/, 'Z')
   } catch { /* fallback buildTag */ }
-  try {
-    const info = await stat(helperPath)
-    if (info.isFile()) {
-      await access(helperPath, constants.X_OK)
-      helperReady = true
-      helperMtime = info.mtime.toISOString().replace(/\.\d{3}Z$/, 'Z')
-    }
-  } catch { helperReady = false }
+  if (!helperReady) {
+    try {
+      const info = await stat(helperPath)
+      if (info.isFile()) {
+        await access(helperPath, constants.X_OK)
+        helperReady = true
+        helperMtime = info.mtime.toISOString().replace(/\.\d{3}Z$/, 'Z')
+      }
+    } catch { helperReady = false }
+  }
   return { version, buildTag, pid: process.pid, startedAt, helperReady, helperMtime }
 }
 
-/** Best-effort sanitized JSONL sink under ~/.local/share/openpocket/logs (0700/0600, max 512 KB). */
+// A new console can open while its predecessor still has a timer or append in flight.
+// Serialize clears with all writers for the same directory, including retired sinks.
+const diagnosticWriters = new Map()
 export function createDiagnosticFileSink(logDir = join(homedir(), '.local', 'share', 'openpocket', 'logs')) {
+  const directory = resolve(logDir)
+  function writer() {
+    if (!diagnosticWriters.has(directory)) diagnosticWriters.set(directory, diagnosticFileWriter(directory))
+    return diagnosticWriters.get(directory)
+  }
+  const sink = entry => { if (entry) writer()(entry) }
+  sink.clear = () => writer().clear()
+  sink.flush = () => diagnosticWriters.get(directory)?.flush() ?? Promise.resolve()
+  return sink
+}
+
+/** Best-effort sanitized JSONL sink under ~/.local/share/openpocket/logs (0700/0600, max 512 KB). */
+function diagnosticFileWriter(logDir) {
   const file = join(logDir, 'openpocket-diag.jsonl')
   const rotated = join(logDir, 'openpocket-diag.prev.jsonl')
   let chain = Promise.resolve()
@@ -48,7 +69,13 @@ export function createDiagnosticFileSink(logDir = join(homedir(), '.local', 'sha
   let pending = ''
   let timer = null
   let writesSinceRotateCheck = 0
+  const retireWhenIdle = job => {
+    job.then(() => {
+      if (chain === job && !timer && !pending) diagnosticWriters.delete(logDir)
+    })
+  }
   const flush = () => {
+    if (timer) clearTimeout(timer)
     timer = null
     if (!pending) return
     const batch = pending
@@ -68,20 +95,39 @@ export function createDiagnosticFileSink(logDir = join(homedir(), '.local', 'sha
       writesSinceRotateCheck++
       await appendFile(file, batch, { encoding: 'utf8', mode: 0o600 })
     }).catch(() => { /* Diagnostic file I/O must never affect device operation. */ })
+    retireWhenIdle(chain)
   }
-  return entry => {
+  const sink = entry => {
     if (!entry) return
     pending += JSON.stringify(entry) + '\n'
     if (entry.level === 'error' || pending.length >= 4096) {
-      if (timer) { clearTimeout(timer); timer = null }
       flush()
     } else if (!timer) {
       timer = setTimeout(flush, 25)
     }
   }
+  sink.flush = () => { flush(); return chain }
+  sink.clear = () => {
+    if (timer) clearTimeout(timer)
+    timer = null
+    pending = ''
+    const clearing = chain.then(async () => {
+      writesSinceRotateCheck = 0
+      let failure
+      for (const path of [file, rotated]) {
+        try { await unlink(path) }
+        catch (err) { if (err?.code !== 'ENOENT') failure ??= err }
+      }
+      if (failure) throw failure
+    })
+    chain = clearing.catch(() => {})
+    retireWhenIdle(chain)
+    return clearing
+  }
+  return sink
 }
 
-const LOOPBACK_PANEL_URL = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/p\/[a-f0-9]{64}\/$/
+const LOOPBACK_DEBUG_URL = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/d\/[a-f0-9]{64}\/$/
 
 /** Explicit opt-in 0600 loopback debug lease file under ~/.local/share/openpocket/debug-session.json. */
 export function createDebugLeaseStore(baseDir = join(homedir(), '.local', 'share', 'openpocket')) {
@@ -107,7 +153,7 @@ export function createDebugLeaseStore(baseDir = join(homedir(), '.local', 'share
   return {
     filePath,
     write({ url, sessionId, enabledAt, expiresAt }) {
-      const match = typeof url === 'string' ? LOOPBACK_PANEL_URL.exec(url) : null
+      const match = typeof url === 'string' ? LOOPBACK_DEBUG_URL.exec(url) : null
       if (!match) return Promise.reject(new Error('Invalid loopback console URL'))
       const port = Number(match[1])
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -126,9 +172,16 @@ export function createDebugLeaseStore(baseDir = join(homedir(), '.local', 'share
       }, null, 2) + '\n'
       const next = chain.then(async () => {
         await mkdir(baseDir, { recursive: true, mode: 0o700 })
-        const tmp = join(baseDir, `.debug-session.${process.pid}.${Date.now()}.tmp`)
-        await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 })
-        await rename(tmp, filePath)
+        const tmp = join(baseDir, `.debug-session.${randomUUID()}.tmp`)
+        const handle = await open(tmp, 'wx', 0o600)
+        try {
+          try { await handle.writeFile(payload, 'utf8') }
+          finally { await handle.close() }
+          await rename(tmp, filePath)
+        } catch (error) {
+          await unlink(tmp).catch(() => {})
+          throw error
+        }
         active = true
         bindExitHook()
       })
@@ -149,7 +202,7 @@ export function createDebugLeaseStore(baseDir = join(homedir(), '.local', 'share
   }
 }
 
-export function privateInterfaces(interfaces=networkInterfaces()) {
+export function privateInterfaces(interfaces=networkInterfaces(), embeddedIos=hasEmbeddedIosBridge()) {
   const rows=[]
   for (const [name,addresses] of Object.entries(interfaces)) {
     for (const item of addresses ?? []) {
@@ -159,6 +212,9 @@ export function privateInterfaces(interfaces=networkInterfaces()) {
       const [a,b]=bytes
       if (a===10 || a===192 && b===168 || a===172 && b>=16 && b<=31) rows.push({name,address:item.address})
     }
+  }
+  if (embeddedIos && !rows.some(row => row.address.startsWith('172.20.10.'))) {
+    rows.push({name:'bridge100',address:'172.20.10.1'})
   }
   const rank=row=>/^(utun|tun|tap|wg|vbox|vmnet)/i.test(row.name) ? 3 :
     row.address.startsWith('172.20.10.') || row.address.startsWith('192.168.2.') ? 0 : /^(en|bridge)/.test(row.name) ? 1 : 2
@@ -282,12 +338,20 @@ async function runHelperJson(helperPath, flag, payload, signal, timeoutMs) {
         if (err) reject(err)
         else resolve(value)
       }
-      const onAbort = () => { try { child.kill() } catch {} done(new StartupError('START_CANCELLED')) }
-      const timer = setTimeout(() => { try { child.kill() } catch {} done(new Error('timeout')) }, timeoutMs)
+      let failure
+      const terminate = error => {
+        failure ??= error
+        // Wait for the join helper to exit before the caller attempts rollback.
+        try { child.kill('SIGKILL') } catch { /* close/error settles this request */ }
+      }
+      const onAbort = () => terminate(new StartupError('START_CANCELLED'))
+      const timer = setTimeout(() => terminate(new Error('timeout')), timeoutMs)
       signal?.addEventListener('abort', onAbort, { once: true })
-      child.stdout.on('data', chunk => { if (out.length < 4096) out += chunk.toString('utf8') })
+      child.stdout.setEncoding('utf8')
+      child.stdout.on('data', chunk => { if (out.length < 4096) out += chunk })
       child.on('error', err => done(err))
       child.on('close', () => {
+        if (failure) return done(failure)
         try { done(null, JSON.parse(out.trim().split('\n').at(-1) || '{}')) }
         catch { done(new Error('invalid-json')) }
       })
@@ -297,54 +361,58 @@ async function runHelperJson(helperPath, flag, payload, signal, timeoutMs) {
   } finally { body.fill(0) }
 }
 
-/** Explicitly authorized Mac Wi-Fi switch to Pocket 3 AP; waits for 192.168.2.x DHCP. */
-export async function joinCameraWifi(helperPath, ssid, password, signal, { platform = process.platform, onOutcome } = {}) {
-  if (signal?.aborted) throw new StartupError('START_CANCELLED')
-  if (platform !== 'darwin' || !validWifiSsid(ssid) || typeof password !== 'string') {
-    throw new StartupError('MAC_WIFI_SWITCH_FAILED')
-  }
-  let res
-  try {
-    res = await untilAbort(runHelperJson(helperPath, '--openpocket-wifi-join', { ssid, password }, signal, 45000), signal)
-  } catch (error) {
-    if (signal.aborted) throw new StartupError('START_CANCELLED')
-    try { onOutcome?.({ ok: false, code: 'MAC_WIFI_SWITCH_FAILED' }) } catch {}
-    throw new StartupError('MAC_WIFI_SWITCH_FAILED')
-  }
-  const safeMeta = {
-    ok: res?.ok === true,
-    ...(typeof res?.interface === 'string' ? { interface: res.interface } : {}),
-    ...(typeof res?.method === 'string' ? { method: res.method } : {}),
-    ...(typeof res?.joinMs === 'number' ? { joinMs: res.joinMs } : {}),
-    ...(typeof res?.dhcpMs === 'number' ? { dhcpMs: res.dhcpMs } : {}),
-    ...(typeof res?.addedPreferred === 'boolean' ? { addedPreferred: res.addedPreferred } : {}),
-    ...(typeof res?.code === 'string' ? { code: res.code } : {}),
-  }
-  try { onOutcome?.(safeMeta) } catch {}
-  if (res?.ok === true && typeof res.localAddress === 'string' && /^192\.168\.2\.\d{1,3}$/.test(res.localAddress)) {
-    return {
-      localAddress: res.localAddress,
-      interface: typeof res.interface === 'string' ? res.interface : 'en0',
-      method: typeof res.method === 'string' ? res.method : 'unknown',
-      joinMs: typeof res.joinMs === 'number' ? res.joinMs : 0,
-      dhcpMs: typeof res.dhcpMs === 'number' ? res.dhcpMs : 0,
-      addedPreferred: res.addedPreferred === true,
+/** A fixed local Keychain operation, outside the remote bridge method table. */
+export function createSystemSavedWifiStore(helperPath = defaultHelper()) {
+  const embedded = linkedOpenPocketBinding()
+  return createSavedWifiStore(undefined, async (request, signal) => {
+    if (embedded) {
+      if (typeof embedded.openPocketSavedWifi !== 'function') throw new Error()
+      return JSON.parse(embedded.openPocketSavedWifi(JSON.stringify(request)))
     }
-  }
-  throw new StartupError(res?.code === 'MAC_WIFI_DHCP_TIMEOUT' ? 'MAC_WIFI_DHCP_TIMEOUT' : 'MAC_WIFI_SWITCH_FAILED')
+    if (process.platform !== 'darwin') throw new Error()
+    return runHelperJson(helperPath, '--openpocket-saved-wifi', request, signal, 8000)
+  })
 }
 
-/** Restore Mac Wi-Fi after leaving Pocket 3 AP (best-effort, never throws). */
-export async function restoreMacWifi(helperPath, { removeSsid = '', restoreSsid = '' } = {}, signal, { platform = process.platform } = {}) {
-  if (platform !== 'darwin') return { ok: false, method: 'unsupported', ms: 0 }
-  try {
-    const res = await runHelperJson(helperPath, '--openpocket-wifi-restore', { removeSsid, restoreSsid }, signal, 20000)
-    return {
-      ok: res?.ok === true,
-      method: typeof res?.method === 'string' ? res.method : 'unknown',
-      ms: typeof res?.ms === 'number' ? res.ms : 0,
-    }
-  } catch {
-    return { ok: false, method: 'error', ms: 0 }
+/** Record rollback before the helper is allowed to associate. Do not forward SSIDs to logs. */
+export async function joinCameraWifi(helperPath, ssid, password, signal, {
+  platform = process.platform, onPrepared, onOutcome, helper = runHelperJson,
+} = {}) {
+  if (signal?.aborted) throw new StartupError('START_CANCELLED')
+  if (platform !== 'darwin' || !validWifiSsid(ssid) || typeof password !== 'string' || typeof onPrepared !== 'function') {
+    throw new StartupError('MAC_WIFI_SWITCH_FAILED')
   }
+  try {
+    const before = await helper(helperPath, '--openpocket-wifi-state', {}, signal, 5000)
+    signal.throwIfAborted()
+    if (before?.ok !== true || !validWifiSsid(before.ssid) || !/^en[0-9]+$/.test(before.interface)) throw new Error()
+    const previousSsid = before.ssid
+    if (previousSsid !== ssid) onPrepared({ cameraSsid:ssid, restoreSsid:previousSsid, interface:before.interface })
+    signal.throwIfAborted()
+    const res = await helper(helperPath, '--openpocket-wifi-join', {
+      ssid, password, previousSsid, interface:before.interface,
+    }, signal, 45000)
+    signal.throwIfAborted()
+    if (res?.code === 'MAC_WIFI_DHCP_TIMEOUT') throw new StartupError(res.code)
+    if (res?.ok !== true || res.interface !== before.interface || typeof res.localAddress !== 'string' ||
+        !/^192\.168\.2\.\d{1,3}$/.test(res.localAddress)) throw new Error()
+    return {localAddress:res.localAddress, interface:before.interface, method:'corewlan',
+      joinMs:Number(res.joinMs) || 0, dhcpMs:Number(res.dhcpMs) || 0}
+  } catch (error) {
+    const code = signal.aborted ? 'START_CANCELLED'
+      : error?.code === 'MAC_WIFI_DHCP_TIMEOUT' ? error.code : 'MAC_WIFI_SWITCH_FAILED'
+    onOutcome?.({ok:false,code})
+    throw new StartupError(code)
+  }
+}
+
+export async function restoreMacWifi(helperPath, options, signal, { platform = process.platform } = {}) {
+  if (platform !== 'darwin') return { ok:false, method:'unsupported', ms:0 }
+  try {
+    const res = await runHelperJson(helperPath, '--openpocket-wifi-restore', options, signal, 20000)
+    if (res?.ok === true && res.method === 'corewlan-restore') {
+      return { ok:true, method:res.method, ms:Number(res.ms) || 0 }
+    }
+  } catch { /* Report an unconfirmed restore to the panel. */ }
+  return { ok:false, method:'error', ms:0 }
 }

@@ -8,6 +8,8 @@ export interface PanelWifiPicker {
   networks: readonly PanelWifiNetwork[]
   security: 'wpa2'|'wpa3'|'unknown'
   currentHidden: boolean
+  keychainAvailable?: boolean
+  autoWifiAvailable?: boolean
 }
 
 const utf8 = new TextEncoder()

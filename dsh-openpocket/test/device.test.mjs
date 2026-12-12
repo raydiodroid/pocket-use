@@ -352,16 +352,22 @@ test('platform write policy permits both complete Python start/stop transcripts 
   }
   const staWrap = frame => Buffer.from(commandPacket(1, 0x10, 8, 1, frame)).toString('base64')
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'recenter',mode:'selfie'},1))},selection),true)
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'recenter',mode:'pitch_only'},1))},selection),true)
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'recenter',mode:'roll_only'},1))},selection),true)
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'angle',yawDeg:-10,pitchDeg:0,maxRateDps:30},2))},selection),true)
-  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'angle',yawDeg:15,pitchDeg:0,maxRateDps:90},3))},selection),true)
-  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'angle',yawDeg:15,pitchDeg:0,maxRateDps:5},4))},selection),true)
-  // Upper speed & 0.2s shock floor enforcement: 15°/0.1s (150°/s), 15°+10°/0.2s (>90°/s), 5°/0.1s (<0.2s floor) rejected.
-  const tooFast = encodeDuml({sender:2,receiver:4,seq:5,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0x96,0,0,0,0,0,4,1)})
-  const diagTooFast = encodeDuml({sender:2,receiver:4,seq:6,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0x96,0,0,0,0x64,0,4,2)})
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'angle',yawDeg:45,pitchDeg:-30,rollDeg:20,maxRateDps:90},3))},selection),true)
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'angle',yawDeg:45,pitchDeg:0,maxRateDps:5},4))},selection),true)
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'gimbalVelocity',yawDps:30,pitchDps:-15,rollDps:5,enable:true},4))},selection),true)
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'gimbalVelocity',yawDps:0,pitchDps:0,rollDps:0,enable:false},4))},selection),true)
+  // Upper angle, speed & 0.2s shock floor enforcement: 46° yaw, 45°/0.1s (450°/s), 45°+30°/0.2s (>90°/s), 5°/0.1s (<0.2s floor), >90°/s velocity rejected.
+  const tooFar = encodeDuml({sender:2,receiver:4,seq:5,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0xcc,0x01,0,0,0,0,4,10)})
+  const tooFast = encodeDuml({sender:2,receiver:4,seq:5,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0xc2,0x01,0,0,0,0,4,1)})
+  const diagTooFast = encodeDuml({sender:2,receiver:4,seq:6,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0xc2,0x01,0,0,0x2c,0x01,4,2)})
   const subFloor = encodeDuml({sender:2,receiver:4,seq:7,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0x32,0,0,0,0,0,4,1)})
+  const velTooFast = encodeDuml({sender:2,receiver:4,seq:9,flags:0x40,cmdSet:4,cmdId:0x0c,payload:Uint8Array.of(0,0,0x84,0x03,0x84,0x03,0xc1,0)})
   // Lower speed enforcement: 10°/2.1s (4.76°/s < 5°/s) rejected.
   const tooSlow = encodeDuml({sender:2,receiver:4,seq:8,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0x64,0,0,0,0,0,4,21)})
-  for (const bad of [tooFast, diagTooFast, subFloor, tooSlow]) {
+  for (const bad of [tooFar, tooFast, diagTooFast, subFloor, tooSlow, velTooFast]) {
     assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(bad)},selection),false)
   }
   for (const cmd of [
@@ -370,6 +376,8 @@ test('platform write policy permits both complete Python start/stop transcripts 
     { kind: 'gimbalSpeed', speed: 'fast' },
     { kind: 'takePhoto' },
     { kind: 'recordVideo', start: true },
+    { kind: 'photoRatio', ratio: '16:9' },
+    { kind: 'photoRatio', ratio: '1:1' },
     { kind: 'exposureMode', mode: 'manual' },
     { kind: 'iso', iso: 800 },
     { kind: 'whiteBalance', mode: 'custom', kelvin: 5600 },
@@ -391,21 +399,29 @@ test('platform write policy permits both complete Python start/stop transcripts 
   assert.equal(checkEdgeCall('sta.send', { bytes: staWrap(encodeDuml({ sender: 2, receiver: 1, seq: 14, flags: 0x40, cmdSet: 2, cmdId: 0xa5, payload: Uint8Array.of(1) })) }, selection), false)
   const formatSd = encodeDuml({sender:2,receiver:1,seq:11,flags:0x40,cmdSet:2,cmdId:0x72,payload:Uint8Array.of(0)})
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(formatSd)},selection),false)
+  const badRatio = encodeDuml({sender:2,receiver:1,seq:16,flags:0x40,cmdSet:2,cmdId:0x12,payload:Uint8Array.of(0,2)})
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(badRatio)},selection),false)
   const zoomOver = encodeDuml({sender:2,receiver:1,seq:12,flags:0x40,cmdSet:2,cmdId:0xb8,payload:Uint8Array.of(0x0a,0x4e,0xe8,0x03)})
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(zoomOver)},selection),false)
   const zoomUnder = encodeDuml({sender:2,receiver:1,seq:15,flags:0x40,cmdSet:2,cmdId:0xb8,payload:Uint8Array.of(0x0a,0x4e,0x64,0x00)})
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(zoomUnder)},selection),false)
   const { validateStreamConfig } = await import('../lib/livestream.js')
   validateStreamConfig({ ...config, resolution: '1080p', fps: 30, bitrateKbps: 6000 })
+  validateStreamConfig({ ...config, resolution: '1080p', fps: 30, bitrateKbps: 20000, bitrateAdaptive: true, copy2Sd: true })
   const url = new TextEncoder().encode(`rtmp://${config.receiver}:1935/live/pocket`)
   const fhd30 = encodeDuml({
     sender: 2, receiver: 8, seq: 20, flags: 0x40, cmdSet: 8, cmdId: 0x78,
     payload: Uint8Array.of(0, 11 + url.length, 0, 0x0a, 6000 & 255, 6000 >> 8, 2, 0, 3, 0, 0, 0, url.length, 0, ...url),
   })
   assert.equal(checkEdgeCall('ble.write', { bytes: Buffer.from(fhd30).toString('base64') }, selection), true)
+  const highRate = encodeDuml({
+    sender: 2, receiver: 8, seq: 22, flags: 0x40, cmdSet: 8, cmdId: 0x78,
+    payload: Uint8Array.of(0, 11 + url.length, 0, 0x0a, 20000 & 255, 20000 >> 8, 3, 1, 3, 0, 0, 0, url.length, 0, ...url),
+  })
+  assert.equal(checkEdgeCall('ble.write', { bytes: Buffer.from(highRate).toString('base64') }, selection), true)
   const badRate = encodeDuml({
     sender: 2, receiver: 8, seq: 21, flags: 0x40, cmdSet: 8, cmdId: 0x78,
-    payload: Uint8Array.of(0, 11 + url.length, 0, 0x0a, 7000 & 255, 7000 >> 8, 2, 0, 3, 0, 0, 0, url.length, 0, ...url),
+    payload: Uint8Array.of(0, 11 + url.length, 0, 0x0a, 20001 & 255, 20001 >> 8, 2, 0, 3, 0, 0, 0, url.length, 0, ...url),
   })
   assert.equal(checkEdgeCall('ble.write', { bytes: Buffer.from(badRate).toString('base64') }, selection), false)
 })
@@ -752,4 +768,68 @@ test('locally rejected sta.send does not advance lastTx, leak unacked retries, o
     assert.ok(got.some(f => f.cmdSet === 4 && f.cmdId === 0x14 && f.seq === 0x7107 && f.payload[0] === 0))
     await link.close()
   } finally { nowMock.mock.restore() }
+})
+
+test('STA cancellation fills just the uncertain slot with an approved read, preserving later writes and retries', async t => {
+  const {checkEdgeCall} = await import('../lib/edge-policy.js')
+  const selection = { enable: true, deviceId: 'fixture', localAddress: config.receiver }
+  const peer = socketPeer(), send = peer.socket.send, packets = []
+  let hold = true, now = 1000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({apis:['setInterval']})
+  const started = Promise.withResolvers()
+  peer.socket.send = async (raw, owner) => {
+    const d = parseDatagram(raw)
+    if (d.kind !== 5) return send(raw, owner)
+    const f = decodeDuml(d.content)
+    packets.push({slot: d.seq, id: f.cmdId, seq: f.seq, allowed: checkEdgeCall('sta.send', {bytes:Buffer.from(raw).toString('base64')}, selection)})
+    if (f.cmdId === 0x14) {
+      started.resolve()
+      return new Promise((_, reject) => owner.addEventListener('abort', () => reject(owner.reason), {once:true}))
+    }
+    if (f.cmdId === 1 && f.seq === 0x7101 && hold) throw Error('synthetic first query lost')
+    return send(raw, owner)
+  }
+  const link = await openDatalink(peer.socket, ok, signal(), () => {}, () => {})
+  t.after(() => link.close())
+  packets.length = 0
+  const controller = new AbortController()
+  const first = link.write(buildCommand({kind:'angle',yawDeg:5,pitchDeg:0},0x7101), controller.signal)
+  await started.promise
+  const queued = link.write(buildCommand({kind:'angle',yawDeg:5,pitchDeg:0},0x7102), controller.signal)
+  const brake = link.write(buildCommand({kind:'gimbalVelocity',yawDps:0,pitchDps:0,enable:false},0x7103), signal())
+  controller.abort()
+  await Promise.all([assert.rejects(first, {name:'AbortError'}), assert.rejects(queued, {name:'AbortError'}), brake])
+  // A late ACK for the original motion must not retire the replacement query.
+  peer.sendFrame(encodeDuml({sender:4,receiver:2,cmdSet:4,cmdId:0x14,seq:0x7101,flags:0x80,payload:Uint8Array.of(0)}))
+  hold = false
+  now += 500
+  t.mock.timers.tick(500)
+  await new Promise(resolve=>setImmediate(resolve))
+  await link.write(buildCommand({kind:'readCameraVersion'},0x7104), signal())
+  assert.deepEqual(packets.map(({slot,id,seq})=>[slot,id,seq]), [
+    [24,0x14,0x7101], [24,1,0x7101], [32,0x0c,0x7103], [24,1,0x7101], [40,1,0x7104],
+  ])
+  assert.ok(packets.every(p=>p.allowed))
+})
+
+test('a timeout or an ACK followed by IPC failure cannot cause the next brake to reuse a motion slot', async t => {
+  for (const acked of [false, true]) {
+    const peer = socketPeer(), send = peer.socket.send, packets = []
+    const link = await openDatalink(peer.socket, ok, signal(), () => {}, () => {})
+    t.after(() => link.close())
+    peer.socket.send = async (raw, owner) => {
+      const d = parseDatagram(raw)
+      if (d.kind !== 5) return send(raw, owner)
+      const f = decodeDuml(d.content)
+      packets.push([d.seq, f.cmdId])
+      if (f.cmdId !== 0x14) return send(raw, owner)
+      if (!acked) throw new DOMException('synthetic timeout', 'TimeoutError')
+      await send(raw, owner)
+      throw Error('synthetic IPC failure after delivery')
+    }
+    await assert.rejects(link.write(buildCommand({kind:'angle',yawDeg:5,pitchDeg:0},0x7101), signal()), /synthetic/)
+    await link.write(buildCommand({kind:'gimbalVelocity',yawDps:0,pitchDps:0,enable:false},0x7102), signal())
+    assert.deepEqual(packets, acked ? [[24,0x14], [32,0x0c]] : [[24,0x14], [24,1], [32,0x0c]])
+  }
 })

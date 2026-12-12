@@ -2,11 +2,47 @@ import { encodeDuml } from './duml.js'
 import type { DumlFrame } from './duml.js'
 
 export const motionLimits = Object.freeze({
-  yawStepDeg: 15, pitchStepDeg: 10, degreesPerSecond: 10,
+  yawStepDeg: 45, pitchStepDeg: 30, rollStepDeg: 30,
+  steerYawStepDeg: 15, steerPitchStepDeg: 10,
+  degreesPerSecond: 10,
   minDegreesPerSecond: 5, maxDegreesPerSecond: 90,
   defaultRotationSpeedDegPerSec: 30, manualDegreesPerSecond: 30,
+  maxToolYawDeltaDeg: 240, maxToolPitchDeltaDeg: 120, maxToolRollDeltaDeg: 45,
+  minTargetYawDeg: -235, maxTargetYawDeg: 58,
+  minTargetPitchDeg: -70, maxTargetPitchDeg: 120,
+  maxTargetRollDeg: 45,
+  minVelocityDurationMs: 200, maxVelocityDurationMs: 5000,
   minDurationTicks: 2, minIntervalMs: 1000,
   telemetryAgeMs: 500, timeoutMs: 5000, dwellMs: 200, jitterDeg: 0.6,
+})
+
+export const gimbalControlLimits = Object.freeze({
+  relativeDeltaDeg: Object.freeze({
+    yaw: motionLimits.maxToolYawDeltaDeg,
+    pitch: motionLimits.maxToolPitchDeltaDeg,
+    roll: motionLimits.maxToolRollDeltaDeg,
+  }),
+  singleStepDeg: Object.freeze({
+    yaw: motionLimits.yawStepDeg,
+    pitch: motionLimits.pitchStepDeg,
+    roll: motionLimits.rollStepDeg,
+  }),
+  targetRangeDeg: Object.freeze({
+    yawRelative: Object.freeze([motionLimits.minTargetYawDeg, motionLimits.maxTargetYawDeg] as const),
+    pitch: Object.freeze([motionLimits.minTargetPitchDeg, motionLimits.maxTargetPitchDeg] as const),
+    roll: Object.freeze([-motionLimits.maxTargetRollDeg, motionLimits.maxTargetRollDeg] as const),
+  }),
+  hardwareControllableDeg: Object.freeze({
+    pan: Object.freeze([-235, 58] as const),
+    tilt: Object.freeze([-70, 120] as const),
+    roll: Object.freeze([-45, 45] as const),
+  }),
+  velocityDps: Object.freeze({
+    min: motionLimits.minDegreesPerSecond,
+    max: motionLimits.maxDegreesPerSecond,
+    minDurationMs: motionLimits.minVelocityDurationMs,
+    maxDurationMs: motionLimits.maxVelocityDurationMs,
+  }),
 })
 
 export type GimbalRotationPreset = 'slow' | 'normal' | 'fast' | 'turbo'
@@ -46,6 +82,16 @@ export function resolveRotationSpeedInput(
 export type GimbalMode = 'lock' | 'fpv' | 'follow'
 export type GimbalWorkModeRequest = 'follow' | 'tilt_locked' | 'fpv' | 'lock'
 export type GimbalSpeed = 'slow' | 'default' | 'fast'
+export type RecenterMode = 'center' | 'selfie' | 'pitch_and_yaw' | 'pitch_only' | 'roll_only' | 'yaw_only'
+export type GimbalLimitAxis = 'yaw' | 'pitch' | 'roll'
+export const recenterModeCodeMap: Readonly<Record<RecenterMode, number>> = Object.freeze({
+  center: 1,
+  selfie: 9,
+  pitch_and_yaw: 3,
+  pitch_only: 4,
+  roll_only: 5,
+  yaw_only: 6,
+})
 export type CameraColorProfile = 'normal' | 'hlg' | 'dlog_m'
 export type CameraExposureMode = 'auto' | 'manual'
 export type CameraIso = 'auto' | 50 | 100 | 200 | 400 | 800 | 1600 | 3200 | 6400
@@ -53,6 +99,7 @@ export type CameraIsoMax = 100 | 200 | 400 | 800 | 1600 | 3200 | 6400
 export type CameraFocusMode = 'single' | 'continuous'
 export type CameraAntiFlicker = 'auto' | '50hz' | '60hz'
 export type CameraPhotoCountdown = 0 | 3 | 5 | 7
+export type CameraPhotoRatio = '16:9' | '1:1'
 export type CameraCaptureMode =
   | 'slow_motion' | 'video' | 'timelapse' | 'photo'
   | 'hyperlapse' | 'panorama' | 'motionlapse' | 'livestream' | 'low_light'
@@ -75,6 +122,9 @@ export const antiFlickerCodeMap: Readonly<Record<CameraAntiFlicker, number>> = O
   auto: 0x00, '60hz': 0x01, '50hz': 0x02,
 })
 export const photoCountdownValues: readonly CameraPhotoCountdown[] = Object.freeze([0, 3, 5, 7])
+export const photoRatioCodeMap: Readonly<Record<CameraPhotoRatio, number>> = Object.freeze({
+  '16:9': 0x01, '1:1': 0x03,
+})
 export const shutterSpeedValueMap: Readonly<Record<CameraShutterSpeed, number>> = Object.freeze({
   '1/8000': 0x8000 | 8000, '1/6400': 0x8000 | 6400, '1/5000': 0x8000 | 5000, '1/4000': 0x8000 | 4000,
   '1/3200': 0x8000 | 3200, '1/2500': 0x8000 | 2500, '1/2000': 0x8000 | 2000, '1/1600': 0x8000 | 1600,
@@ -118,6 +168,7 @@ export type CameraControlCommand =
   | { kind: 'readAeLock' }
   | { kind: 'antiFlicker'; mode: CameraAntiFlicker }
   | { kind: 'photoCountdown'; seconds: CameraPhotoCountdown }
+  | { kind: 'photoRatio'; ratio: CameraPhotoRatio }
   | { kind: 'readCameraParam'; pid: 0x000f | 0x003b }
   | { kind: 'readAudioParam' }
   | { kind: 'captureMode'; mode: CameraCaptureMode }
@@ -133,8 +184,9 @@ export type CameraControlCommand =
 
 export type ApprovedCommand =
   | ReadCommand
-  | { kind: 'angle'; yawDeg: number; pitchDeg: number; maxRateDps?: number }
-  | { kind: 'recenter'; mode: 'center' | 'selfie' }
+  | { kind: 'angle'; yawDeg: number; pitchDeg: number; rollDeg?: number; maxRateDps?: number }
+  | { kind: 'gimbalVelocity'; yawDps: number; pitchDps: number; rollDps?: number; enable: boolean }
+  | { kind: 'recenter'; mode: RecenterMode }
   | CameraControlCommand
 
 type RegistryEntry = { readonly receiver: number; readonly cmdSet: number; readonly cmdId: number;
@@ -147,12 +199,14 @@ export const commandRegistry = Object.freeze({
   readWifiCountry: Object.freeze({ receiver: 7, cmdSet: 7, cmdId: 0x19, access: 'read' }),
   readRtmpConfig: Object.freeze({ receiver: 8, cmdSet: 8, cmdId: 0x79, access: 'read' }),
   angle: Object.freeze({ receiver: 4, cmdSet: 4, cmdId: 0x14, access: 'motion' }),
+  gimbalVelocity: Object.freeze({ receiver: 4, cmdSet: 4, cmdId: 0x0c, access: 'motion' }),
   recenter: Object.freeze({ receiver: 4, cmdSet: 4, cmdId: 0x4c, access: 'motion' }),
   gimbalMode: Object.freeze({ receiver: 4, cmdSet: 4, cmdId: 0x4c, access: 'control' }),
   gimbalTiltLock: Object.freeze({ receiver: 4, cmdSet: 4, cmdId: 0x50, access: 'control' }),
   gimbalSpeed: Object.freeze({ receiver: 4, cmdSet: 4, cmdId: 0x50, access: 'control' }),
   takePhoto: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x01, access: 'control' }),
   recordVideo: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x02, access: 'control' }),
+  photoRatio: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x12, access: 'control' }),
   exposureMode: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x1e, access: 'control' }),
   focusMode: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x24, access: 'control' }),
   shutterSpeed: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0x28, access: 'control' }),
@@ -178,20 +232,50 @@ export const commandRegistry = Object.freeze({
   readTrackingStatus: Object.freeze({ receiver: 1, cmdSet: 2, cmdId: 0xa5, access: 'read' }),
 } satisfies Record<ApprovedCommand['kind'], RegistryEntry>)
 
-export function boundedAngle(yawDeg: number, pitchDeg: number, maxRateDps = motionLimits.degreesPerSecond) {
-  if (!Number.isFinite(yawDeg) || !Number.isFinite(pitchDeg) || !Number.isFinite(maxRateDps)) {
+export function boundedAngle(
+  yawDeg: number,
+  pitchDeg: number,
+  maxRateDps: number = motionLimits.degreesPerSecond,
+  rollDeg = 0,
+) {
+  if (!Number.isFinite(yawDeg) || !Number.isFinite(pitchDeg) || !Number.isFinite(rollDeg) || !Number.isFinite(maxRateDps)) {
     throw new Error('Expected finite angles')
   }
   const rate = Math.min(motionLimits.maxDegreesPerSecond, Math.max(motionLimits.minDegreesPerSecond, maxRateDps))
   const tenths = (value: number, limit: number) => Math.round(Math.min(limit, Math.max(-limit, value)) * 10)
   const yaw = tenths(yawDeg, motionLimits.yawStepDeg)
   const pitch = tenths(pitchDeg, motionLimits.pitchStepDeg)
-  if (yaw === 0 && pitch === 0) throw new Error('No movement after rounding')
+  const roll = tenths(rollDeg, motionLimits.rollStepDeg)
+  if (yaw === 0 && pitch === 0 && roll === 0) throw new Error('No movement after rounding')
   // Centiseconds are not used by 04/14; round upwards to whole tenths of seconds.
   // Keep 0.5 s floor for conservative <=10 deg/s steps and a hard 0.2 s shock floor at faster speeds.
   const minTicks = rate <= motionLimits.degreesPerSecond ? 5 : motionLimits.minDurationTicks
-  const durationTicks = Math.max(minTicks, Math.ceil(Math.hypot(yaw, pitch) / rate))
-  return { yawDeg: yaw / 10, pitchDeg: pitch / 10, durationTicks, rateDps: rate }
+  const durationTicks = Math.max(minTicks, Math.min(255, Math.ceil(Math.hypot(yaw, pitch, roll) / rate)))
+  return { yawDeg: yaw / 10, pitchDeg: pitch / 10, rollDeg: roll / 10, durationTicks, rateDps: rate }
+}
+
+export function validateVelocityCommand(
+  yawDps: number,
+  pitchDps: number,
+  rollDps = 0,
+  enable = true,
+) {
+  if (!enable) return { yawDps: 0, pitchDps: 0, rollDps: 0, enable: false as const }
+  if (!Number.isFinite(yawDps) || !Number.isFinite(pitchDps) || !Number.isFinite(rollDps)) {
+    throw new Error('Expected finite angular velocities (deg/s)')
+  }
+  const yawT = Math.round(yawDps * 10)
+  const pitchT = Math.round(pitchDps * 10)
+  const rollT = Math.round(rollDps * 10)
+  if (yawT === 0 && pitchT === 0 && rollT === 0) {
+    throw new Error('Expected non-zero velocity on at least one axis')
+  }
+  const maxT = motionLimits.maxDegreesPerSecond * 10
+  if (Math.abs(yawT) > maxT || Math.abs(pitchT) > maxT || Math.abs(rollT) > maxT ||
+      yawT * yawT + pitchT * pitchT + rollT * rollT > maxT * maxT) {
+    throw new Error(`Combined angular velocity must not exceed ${motionLimits.maxDegreesPerSecond} deg/s`)
+  }
+  return { yawDps: yawT / 10, pitchDps: pitchT / 10, rollDps: rollT / 10, enable: true as const }
 }
 
 export interface SteerPlanOptions {
@@ -247,8 +331,8 @@ export function steerMotionPlan(
     const s = Math.sign(v)
     return s * Math.min(maxMag, Math.max(minMag, Math.round(Math.abs(v) * 10) / 10))
   }
-  const stepYaw = clampAxis(rawYaw, ys && !ps ? 2.5 : 0.5, motionLimits.yawStepDeg)
-  const stepPitch = clampAxis(rawPitch, ps && !ys ? 2.0 : 0.5, motionLimits.pitchStepDeg)
+  const stepYaw = clampAxis(rawYaw, ys && !ps ? 2.5 : 0.5, motionLimits.steerYawStepDeg)
+  const stepPitch = clampAxis(rawPitch, ps && !ys ? 2.0 : 0.5, motionLimits.steerPitchStepDeg)
   const target = boundedAngle(stepYaw, stepPitch, rate)
   const intervalMs = Math.max(110, Math.min(320, Math.round(target.durationTicks * 100 * 0.55)))
   return { ...target, yawSign: ys, pitchSign: ps, curve, intervalMs }
@@ -267,19 +351,33 @@ export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array 
       payload = Uint8Array.of(0x00)
       break
     case 'angle': {
-      const target = boundedAngle(command.yawDeg, command.pitchDeg, command.maxRateDps)
+      const target = boundedAngle(command.yawDeg, command.pitchDeg, command.maxRateDps, command.rollDeg ?? 0)
       payload = new Uint8Array(8)
       const view = new DataView(payload.buffer)
       view.setInt16(0, Math.round(target.yawDeg * 10), true)
+      view.setInt16(2, Math.round(target.rollDeg * 10), true)
       view.setInt16(4, Math.round(target.pitchDeg * 10), true)
-      payload[6] = 4 // relative orientation; roll ignored
+      payload[6] = target.rollDeg === 0 ? 4 : 0 // relative orientation; bit2=1 ignores roll when zero
       payload[7] = target.durationTicks
       break
     }
+    case 'gimbalVelocity': {
+      const vel = validateVelocityCommand(command.yawDps, command.pitchDps, command.rollDps ?? 0, command.enable)
+      payload = new Uint8Array(8)
+      const view = new DataView(payload.buffer)
+      // Live-verified on Pocket 3 (01.07.05.01): 04/0C uses the same <yaw, roll, pitch> int16le order as 04/14,
+      // with direct pitch sign (+pitch tilts UP, -pitch tilts DOWN).
+      view.setInt16(0, Math.round(vel.yawDps * 10), true)
+      view.setInt16(2, Math.round(vel.rollDps * 10), true)
+      view.setInt16(4, Math.round(vel.pitchDps * 10), true)
+      payload[6] = vel.enable ? 0xc1 : 0x00
+      payload[7] = 0x00
+      break
+    }
     case 'recenter':
-      if (command.mode !== 'center' && command.mode !== 'selfie') throw new Error('Unknown recenter mode')
-      // FE 01: Pocket 3 verified return-center; FE 09: Pocket 3 bidirectional 180° flip toggle (forward <-> selfie).
-      payload = Uint8Array.of(0xfe, command.mode === 'center' ? 1 : 9)
+      if (!Object.hasOwn(recenterModeCodeMap, command.mode)) throw new Error('Unknown recenter mode')
+      // FE 01: center; FE 09: 180° flip toggle (forward <-> selfie); FE 03/04/05/06: pitch+yaw/pitch/roll/yaw axis reset.
+      payload = Uint8Array.of(0xfe, recenterModeCodeMap[command.mode])
       break
     case 'gimbalMode': {
       const byte = command.mode === 'lock' ? 0 : command.mode === 'fpv' ? 1 : command.mode === 'follow' ? 2 : -1
@@ -350,6 +448,11 @@ export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array 
     case 'photoCountdown': {
       if (!photoCountdownValues.includes(command.seconds)) throw new Error('Expected photo countdown 0, 3, 5, or 7 seconds')
       payload = Uint8Array.of(0x00, 0x01, command.seconds, 0x00, 0x00, 0x00)
+      break
+    }
+    case 'photoRatio': {
+      if (!Object.hasOwn(photoRatioCodeMap, command.ratio)) throw new Error('Expected photo ratio 16:9 or 1:1')
+      payload = Uint8Array.of(0x00, photoRatioCodeMap[command.ratio])
       break
     }
     case 'aeLock':
@@ -496,6 +599,16 @@ export interface StorageTelemetry {
   sdFreeMb: number | null
   payloadLen: number
   raw24Hex: string
+}
+
+export function activeLimitAxes(
+  attitude: Pick<Attitude, 'yawLimit' | 'pitchLimit' | 'rollLimit'>,
+): GimbalLimitAxis[] {
+  const axes: GimbalLimitAxis[] = []
+  if (attitude.yawLimit) axes.push('yaw')
+  if (attitude.pitchLimit) axes.push('pitch')
+  if (attitude.rollLimit) axes.push('roll')
+  return axes
 }
 
 export interface TrackingTelemetry {

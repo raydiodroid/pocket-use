@@ -48,6 +48,8 @@ export interface MediaListener {
   previewId: string
   onFrame(receive: (frame: VideoFrame) => void): Unsubscribe
   onCameraPcm(receive: (chunk: PcmChunk & { source: 'camera_mic' }) => void): Unsubscribe
+  /** Admit the current media peer for BLE control without opening a UDP channel. */
+  verifyPublisher?(signal: AbortSignal): Promise<void>
   openStaControl?(signal: AbortSignal): Promise<StaLink>
   stop(): Promise<void>
 }
@@ -96,6 +98,7 @@ export type LifecycleEvent =
   | { type: 'memoryPressure' }
   | { type: 'mediaGap'; stream: 'video' | Source; dropped: number }
   | { type: 'link'; link: 'ble' | 'rtmp' | 'sta'; connected: boolean; error?: {code:string} }
+  | { type: 'micInvalidated' }
   | { type: 'audioRoute'; output: 'speaker' | 'headphones'; userMic: 'handset' | 'headset' | 'unavailable' }
 
 export interface HardwareBridge {

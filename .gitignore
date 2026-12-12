@@ -34,3 +34,7 @@ dsh-openpocket/*.tgz
 debug-session.json
 saved-wifi.json
 openpocket-diag*.jsonl
+.saved-wifi.key
+.saved-wifi-key.*.tmp
+.saved-wifi.*.tmp
+.debug-session.*.tmp

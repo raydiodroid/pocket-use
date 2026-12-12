@@ -126,17 +126,17 @@ def build_gimbal_angle_payload(yaw_deg: float = 0.0, pitch_deg: float = 0.0,
 
 def build_gimbal_speed_payload(yaw_dps: float = 0.0, pitch_dps: float = 0.0,
                                roll_dps: float = 0.0, enable: bool = True) -> bytes:
-    """04/0C -> 0x04 (RotateBySpeed, DJIMimo 0x101611b08..0x101611b70).
+    """04/0C -> 0x04 (RotateBySpeed, live-verified on Pocket 3 01.07.05.01).
 
-    Layout (8 bytes):
-      [axis0 int16le (0.1 deg/s)][axis1 int16le (0.1 deg/s)][pitch int16le (0.1 deg/s)]
+    Layout (8 bytes, matches 04/14 <yaw, roll, pitch> order):
+      [yaw int16le (0.1 deg/s)][roll int16le (0.1 deg/s)][pitch int16le (0.1 deg/s)]
       [ctrl_flag u8 (0xC1 enable / 0x00 stop)][reserved u8 (0x00)]
     """
-    ax0 = max(-1800, min(1800, int(round(roll_dps * 10.0))))
-    ax1 = max(-1800, min(1800, int(round(yaw_dps * 10.0))))
+    yaw_i = max(-1800, min(1800, int(round(yaw_dps * 10.0))))
+    roll_i = max(-1800, min(1800, int(round(roll_dps * 10.0))))
     pitch_i = max(-1800, min(1800, int(round(pitch_dps * 10.0))))
     ctrl = 0xC1 if enable else 0x00
-    return struct.pack("<hhhBB", ax0, ax1, pitch_i, ctrl, 0x00)
+    return struct.pack("<hhhBB", yaw_i, roll_i, pitch_i, ctrl, 0x00)
 
 
 def parse_gimbal_position(payload: bytes) -> dict:
@@ -211,7 +211,11 @@ class Pocket3RndisSession:
         self.media_start_frames = 0
 
     def __enter__(self) -> "Pocket3RndisSession":
-        self.connect()
+        try:
+            self.connect()
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __exit__(self, *_exc) -> None:
@@ -244,15 +248,7 @@ class Pocket3RndisSession:
         self._send_udp(dg)
 
     def connect(self, timeout_s: float = 8.0) -> None:
-        class _Args:
-            host_ip = self.host_ip
-            target_ip = self.target_ip
-            ping = False
-
-        (self.host_mac, self.host_ip, self.target_ip, self.target_mac,
-         _rndis_mac, _ping, self.ip_ident) = self.rd._init_rndis_network(
-            self.transport, _Args(), lambda *_a, **_kw: None
-        )
+        self.target_mac = self.rd.initialize(self.transport)
         hs = ud.build_default_handshake_datagram(self.session_id, 0)
         deadline = time.monotonic() + timeout_s
         next_hs = 0.0
@@ -262,32 +258,31 @@ class Pocket3RndisSession:
                 self._send_udp(hs)
                 next_hs = now + 0.35
             for raw in self.transport.recv_eth(timeout_ms=60):
-                p = self.rd.parse_eth_frame(raw)
-                if p and p["kind"] == "udp" and p["src_port"] == 9004:
-                    hdr = ud.parse_datagram(p["payload"], verify_crc=False)
+                payload = self.rd.camera_datagram(raw, self.target_mac, self.local_port)
+                if payload:
+                    hdr = self.rd.session_header(payload, self.session_id)
                     if hdr and (hdr["pkt_type"] & 0x7F) == ud.PKT_HANDSHAKE:
                         return
         raise RuntimeError("UDP:9004 handshake timed out over USB RNDIS")
 
     def pump(self, duration_s: float = 0.4, match_seq: int | None = None,
-             ack_interval_s: float = 0.08) -> list[dict]:
+             ack_interval_s: float = 0.08, expected=None) -> list[dict]:
         matched: list[dict] = []
         end = time.monotonic() + duration_s
         next_ack = time.monotonic() + ack_interval_s
         while time.monotonic() < end:
             for raw in self.transport.recv_eth(timeout_ms=30):
-                p = self.rd.parse_eth_frame(raw)
-                if not p or p["kind"] != "udp" or p["src_port"] != 9004:
+                payload = self.rd.camera_datagram(raw, self.target_mac, self.local_port)
+                if not payload:
                     continue
-                payload = p["payload"]
-                hdr = ud.parse_datagram(payload, verify_crc=False)
+                hdr = self.rd.session_header(payload, self.session_id)
                 if not hdr:
                     continue
                 pt = hdr["pkt_type"] & 0x7F
                 if pt == ud.PKT_STATUS:
-                    st = ud.parse_status_ack_body(payload[8:])
+                    st = ud.parse_status_ack_body(payload)
                     if st:
-                        self.peer_ack_tx = st["streams"][1][1]
+                        self.peer_ack_tx = st["streams"][2][0]
                 elif pt == ud.PKT_MEDIA:
                     self.media_packets += 1
                     self.media_bytes += len(payload)
@@ -304,6 +299,8 @@ class Pocket3RndisSession:
                         if not (f["flags"] & 0x80):
                             self.telemetry[(f["sender"], f["cmd_set"], f["cmd_id"])] = f["payload"]
                         if match_seq is not None and f["seq"] == match_seq and (f["flags"] & 0x80):
+                            if expected and (f["sender"], f["receiver"], f["cmd_set"], f["cmd_id"]) != expected:
+                                continue
                             matched.append(f)
             if time.monotonic() >= next_ack:
                 self.send_ack()
@@ -324,7 +321,7 @@ class Pocket3RndisSession:
         self.udp_seq = (self.udp_seq + 8) & 0xFFFF
         self.counter = (self.counter + 1) & 0xFFFF
         self._send_udp(dg)
-        replies = self.pump(duration_s=wait_s, match_seq=seq)
+        replies = self.pump(duration_s=wait_s, match_seq=seq, expected=(receiver, ADDR_APP, cmd_set, cmd_id))
         return replies[0] if replies else None
 
 
@@ -383,14 +380,11 @@ def collect_status(sess: Pocket3RndisSession) -> dict:
                       ("wifi", ADDR_WIFI), ("dm368_live", ADDR_DM368_LIVE),
                       ("video_enc", ADDR_VIDEO_ENC)]:
         r = sess.send_duml(rcv, 0x00, 0x01, b"", wait_s=0.35)
-        out["nodes"][name] = r["payload"].hex() if r else None
+        out["nodes"][name] = describe_ret_code(r["payload"]) if r else None
 
     r_rtmp = sess.send_duml(ADDR_DM368_LIVE, 0x08, 0x79, b"\x00", wait_s=0.4)
     if r_rtmp:
-        try:
-            out["rtmp_setting"] = ls.parse_rtmp_setting_reply(r_rtmp["payload"])
-        except ValueError:
-            out["rtmp_setting_raw"] = r_rtmp["payload"].hex()
+        out["rtmp_setting"] = ls.public_rtmp_status(r_rtmp["payload"])
 
     r_cc = sess.send_duml(ADDR_WIFI, 0x07, 0x19, b"", wait_s=0.35)
     if r_cc and len(r_cc["payload"]) >= 4 and r_cc["payload"][0] == 0:
@@ -399,9 +393,7 @@ def collect_status(sess: Pocket3RndisSession) -> dict:
     pos_raw = sess.telemetry.get((ADDR_GIMBAL, 0x04, 0x05))
     if pos_raw:
         out["telemetry"]["gimbal_0405"] = parse_gimbal_position(pos_raw)
-    cam_raw = sess.telemetry.get((ADDR_CAMERA, 0x02, 0x80))
-    if cam_raw:
-        out["telemetry"]["camera_0280_prefix"] = cam_raw[:12].hex()
+    out["telemetry"]["camera_0280_received"] = (ADDR_CAMERA, 0x02, 0x80) in sess.telemetry
     return out
 
 
@@ -424,6 +416,8 @@ def main(argv=None) -> int:
     parser.add_argument("--session", type=lambda s: int(s, 0), default=0x56C1, help="UDP:9004 session id")
     args = parser.parse_args(argv)
 
+    if sum((args.dry_run, args.status, args.execute)) > 1:
+        parser.error("choose a single mode: --dry-run, --status or --execute")
     actions = plan_action(args)
 
     if not args.status and not args.execute:
@@ -466,14 +460,16 @@ def main(argv=None) -> int:
             elif a["action"].startswith("gimbal_speed"):
                 # Send bounded 0.5s speed burst at 10 Hz then explicit zero-speed stop
                 replies = []
-                for _ in range(5):
-                    r = sess.send_duml(a["receiver"], a["cmd_set"], a["cmd_id"], a["payload"], wait_s=0.1)
-                    if r:
-                        replies.append(r["payload"].hex())
-                r_stop = sess.send_duml(
-                    a["receiver"], a["cmd_set"], a["cmd_id"],
-                    build_gimbal_speed_payload(0.0, 0.0, 0.0, enable=False), wait_s=0.25,
-                )
+                try:
+                    for _ in range(5):
+                        r = sess.send_duml(a["receiver"], a["cmd_set"], a["cmd_id"], a["payload"], wait_s=0.1)
+                        if r:
+                            replies.append(r["payload"].hex())
+                finally:
+                    r_stop = sess.send_duml(
+                        a["receiver"], a["cmd_set"], a["cmd_id"],
+                        build_gimbal_speed_payload(0.0, 0.0, 0.0, enable=False), wait_s=0.25,
+                    )
                 report["results"].append({
                     "action": a["action"],
                     "burst_replies": replies[:2],

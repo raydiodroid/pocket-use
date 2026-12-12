@@ -11,6 +11,7 @@ import json
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,7 +46,7 @@ class PayloadLayout(unittest.TestCase):
             L.build_preset("4k")
 
     def test_rtmp_payload_version00_body_length(self):
-        url = "rtmp://192.168.2.112:1935/live/pocket"
+        url = "rtmp://192.0.2.1:1935/live/pocket"
         preset = L.build_preset()
         payload = L.build_rtmp_payload(url, preset)
         self.assertEqual(payload[0], 0x00)
@@ -66,19 +67,17 @@ class PayloadLayout(unittest.TestCase):
     def test_exit_livestream_payload(self):
         self.assertEqual(L.build_exit_livestream_payload(), b"\x01")
 
-    def test_parse_rtmp_setting_reply_real_pocket3_sample(self):
-        # Captured live over RNDIS UDP:9004 from Pocket 3 (01.07.05.01) 08/79(00)
-        sample = bytes.fromhex(
-            "000030000a70170001000000002500"
-            "72746d703a2f2f3139322e3136382e322e3131323a313933352f6c6976652f706f636b6574"
-        )
+    def test_parse_rtmp_setting_reply_synthetic(self):
+        url = b"rtmp://192.0.2.1:1935/live/pocket"
+        body = bytes.fromhex("0a7017000100000000") + struct.pack("<H", len(url)) + url
+        sample = struct.pack("<BBH", 0, 0, len(body)) + body
         decoded = L.parse_rtmp_setting_reply(sample)
         self.assertEqual(decoded["ret_code"], 0)
         self.assertEqual(decoded["version"], 0)
         self.assertEqual(decoded["resolution"], "1080p")
         self.assertEqual(decoded["bitrate_kbps"], 6000)
         self.assertTrue(decoded["bitrate_adaptive"])
-        self.assertEqual(decoded["rtmp_url"], "rtmp://192.168.2.112:1935/live/pocket")
+        self.assertEqual(decoded["rtmp_url"], "rtmp://192.0.2.1:1935/live/pocket")
 
     def test_consume_duml_buffer_trims_and_preserves_tail(self):
         f1 = duml.build(0x08, 0x02, 0x0001, 0x80, 0x08, 0x79, b"\x00")
@@ -170,24 +169,49 @@ class DryRunSafety(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
 
     def test_secret_payload_is_redacted_in_output(self):
-        rc, out = self._run(["--dry-run", "--ssid", "MyNet", "--password", "supersecret"])
+        fixture = json.dumps({"ssid":"MyNet", "password":"supersecret", "rtmp":"rtmp://example.invalid/live/sample-only"})
+        with patch("sys.stdin", io.StringIO(fixture)):
+            rc, out = self._run(["--dry-run", "--credentials-stdin"])
+        for value in ("supersecret", "sample-only"):
+            self.assertNotIn(value, out)
+            self.assertNotIn(value.encode().hex(), out)
         self.assertEqual(rc, 0)
         self.assertIn("07/47", out)
         self.assertNotIn("supersecret", out)
         self.assertNotIn(b"MyNet".hex(), out)
         self.assertIn("redacted", out)
 
+    def test_removed_secret_flags_never_echo_values(self):
+        for flag in ("--password", "--rtmp", "--ssid"):
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                L.main([flag, "private-argument"])
+            self.assertNotIn("private-argument", errors.getvalue())
+
+    def test_credentials_do_not_leak_through_bad_stdin_or_malformed_status(self):
+        for text in ('{"password":"private-value"}', '{"ssid": "private-value"', '["private-value"]'):
+            errors = io.StringIO()
+            with patch("sys.stdin", io.StringIO(text)), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                L.main(["--credentials-stdin"])
+            self.assertNotIn("private-value", errors.getvalue())
+        status = L.public_rtmp_status(bytes.fromhex("01001000") + b"private-value")
+        self.assertNotIn("raw_body_hex", status)
+        self.assertNotIn("rtmp_url", status)
+
     def test_json_plan_marks_secret_frames(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "plan.json"
-            rc, _ = self._run(["--dry-run", "--ssid", "MyNet", "--password", "pw", "--json", str(path)])
+            with patch("sys.stdin", io.StringIO(json.dumps({"ssid":"MyNet", "password":"pw"}))):
+                rc, _ = self._run(["--dry-run", "--credentials-stdin", "--json", str(path)])
             self.assertEqual(rc, 0)
             data = json.loads(path.read_text(encoding="utf-8"))
             by_step = {row["step"]: row for row in data["frames"]}
             self.assertIsNone(by_step["join_wifi"]["frame_hex"])
             self.assertIsNone(by_step["join_wifi"]["payload_hex"])
-            self.assertIsNotNone(by_step["configure_rtmp"]["frame_hex"])
+            self.assertIsNone(by_step["configure_rtmp"]["frame_hex"])
+            self.assertIsNone(by_step["configure_rtmp"]["payload_hex"])
+            self.assertIsNotNone(by_step["start_stream"]["frame_hex"])
             self.assertIn("preset_note", data)
 
 

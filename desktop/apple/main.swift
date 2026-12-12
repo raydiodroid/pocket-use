@@ -56,122 +56,97 @@ func interfaceIPv4(_ name: String) -> [String] {
     return out
 }
 
-func runTool(_ executable: String, _ toolArgs: [String], timeoutSec: Double = 15) -> Int32 {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: executable)
-    proc.arguments = toolArgs
-    proc.standardOutput = FileHandle.nullDevice
-    proc.standardError = FileHandle.nullDevice
-    do { try proc.run() } catch { return -1 }
-    let deadline = Date().addingTimeInterval(timeoutSec)
-    while proc.isRunning && Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.05)
+// Never mutate power or preferred networks. The parent records the rollback plan
+// before allowing any association, including the wait for DHCP.
+func wifiContext() -> (CWInterface, String, [String:Any]) {
+    guard privateFD(0), privateFD(1), let req = readStdinJSON(),
+          let iface = CWWiFiClient.shared().interface(), iface.powerOn(),
+          let name = iface.interfaceName else {
+        emitJSON(["ok":false,"code":"MAC_WIFI_SWITCH_FAILED"])
     }
-    if proc.isRunning {
-        proc.terminate()
-        return -2
+    return (iface, name, req)
+}
+
+func validNetworkName(_ value: String?) -> String? {
+    guard let value, (1...32).contains(value.utf8.count),
+          !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+    return value
+}
+
+// SSIDs are octets, so Swift's Unicode-equivalent String comparison is too broad.
+func sameSSID(_ observed: String?, _ requested: String) -> Bool {
+    observed?.utf8.elementsEqual(requested.utf8) == true
+}
+
+func handleWifiState() -> Never {
+    let (iface, name, _) = wifiContext()
+    guard let ssid = validNetworkName(iface.ssid()) else {
+        emitJSON(["ok":false,"code":"MAC_WIFI_SWITCH_FAILED"])
     }
-    return proc.terminationStatus
+    emitJSON(["ok":true,"interface":name,"ssid":ssid])
 }
 
 func handleWifiJoin() -> Never {
-    guard privateFD(0), privateFD(1),
-          let req = readStdinJSON(),
-          let ssid = req["ssid"] as? String, !ssid.isEmpty, ssid.utf8.count <= 32,
+    let (iface, name, req) = wifiContext()
+    guard let ssid = validNetworkName(req["ssid"] as? String),
+          let previous = validNetworkName(req["previousSsid"] as? String),
+          req["interface"] as? String == name, sameSSID(iface.ssid(), previous),
           let password = req["password"] as? String, password.utf8.count <= 255 else {
-        emitJSON(["ok": false, "code": "MAC_WIFI_SWITCH_FAILED", "detail": "invalid-input"])
+        emitJSON(["ok":false,"code":"MAC_WIFI_SWITCH_FAILED"])
     }
-    guard let iface = CWWiFiClient.shared().interface(), let ifaceName = iface.interfaceName else {
-        emitJSON(["ok": false, "code": "MAC_WIFI_SWITCH_FAILED", "detail": "no-wifi-interface"])
-    }
-    let joinStart = Date()
-    var method = "corewlan"
-    var joined = false
-    var addedPreferred = false
-    if !iface.powerOn() { try? iface.setPower(true); Thread.sleep(forTimeInterval: 0.4) }
-    for attempt in 0..<2 {
-        if let nets = try? iface.scanForNetworks(withName: ssid), let target = nets.first {
-            if (try? iface.associate(to: target, password: password.isEmpty ? nil : password)) != nil {
-                joined = true
-                break
-            }
-        }
-        if attempt == 0 { Thread.sleep(forTimeInterval: 1.5) }
-    }
-    if !joined {
-        method = "networksetup"
-        var nsArgs = ["-setairportnetwork", ifaceName, ssid]
-        if !password.isEmpty { nsArgs.append(password) }
-        for attempt in 0..<2 {
-            if runTool("/usr/sbin/networksetup", nsArgs, timeoutSec: 15) == 0 {
-                joined = true
-                addedPreferred = true
-                break
-            }
-            if attempt == 0 { Thread.sleep(forTimeInterval: 1.5) }
+    let started = Date()
+    if !sameSSID(ssid, previous) {
+        guard let nets = try? iface.scanForNetworks(withName:ssid),
+              let target = nets.first(where:{ sameSSID($0.ssid, ssid) }), sameSSID(iface.ssid(), previous),
+              (try? iface.associate(to:target,password:password.isEmpty ? nil : password)) != nil else {
+            emitJSON(["ok":false,"code":"MAC_WIFI_SWITCH_FAILED"])
         }
     }
-    let joinMs = Int(Date().timeIntervalSince(joinStart) * 1000)
-    guard joined else {
-        emitJSON(["ok": false, "code": "MAC_WIFI_SWITCH_FAILED", "interface": ifaceName, "method": method, "joinMs": joinMs])
-    }
-    // Wait up to 15 s for Pocket 3 AP DHCP to assign a 192.168.2.x IPv4 on this Wi-Fi interface.
-    let dhcpStart = Date()
-    let dhcpDeadline = dhcpStart.addingTimeInterval(15)
-    var assigned: String?
-    while Date() < dhcpDeadline {
-        if let ip = interfaceIPv4(ifaceName).first(where: { $0.hasPrefix("192.168.2.") && $0 != "192.168.2.1" }) {
-            assigned = ip
-            break
+    let joined = Date()
+    while Date().timeIntervalSince(joined) < 15 {
+        if sameSSID(iface.ssid(), ssid), let address = interfaceIPv4(name).first(where: {
+            $0.hasPrefix("192.168.2.") && $0 != "192.168.2.1"
+        }) {
+            emitJSON(["ok":true,"interface":name,"method":"corewlan","localAddress":address,
+                      "joinMs":Int(joined.timeIntervalSince(started)*1000),
+                      "dhcpMs":Int(Date().timeIntervalSince(joined)*1000)])
         }
-        Thread.sleep(forTimeInterval: 0.25)
+        Thread.sleep(forTimeInterval:0.25)
     }
-    let dhcpMs = Int(Date().timeIntervalSince(dhcpStart) * 1000)
-    guard let localAddress = assigned else {
-        emitJSON(["ok": false, "code": "MAC_WIFI_DHCP_TIMEOUT", "interface": ifaceName,
-                  "method": method, "joinMs": joinMs, "dhcpMs": dhcpMs, "addedPreferred": addedPreferred])
-    }
-    emitJSON(["ok": true, "interface": ifaceName, "localAddress": localAddress,
-              "method": method, "joinMs": joinMs, "dhcpMs": dhcpMs, "addedPreferred": addedPreferred])
+    emitJSON(["ok":false,"code":"MAC_WIFI_DHCP_TIMEOUT"])
 }
 
 func handleWifiRestore() -> Never {
-    guard privateFD(0), privateFD(1) else {
-        emitJSON(["ok": false, "detail": "invalid-stdio"])
-    }
-    let req = readStdinJSON() ?? [:]
-    let removeSsid = req["removeSsid"] as? String ?? ""
-    let restoreSsid = req["restoreSsid"] as? String ?? ""
-    guard let iface = CWWiFiClient.shared().interface(), let ifaceName = iface.interfaceName else {
-        emitJSON(["ok": false, "detail": "no-wifi-interface"])
-    }
+    let (iface, name, req) = wifiContext()
+    guard let camera = validNetworkName(req["cameraSsid"] as? String),
+          let target = validNetworkName(req["restoreSsid"] as? String),
+          req["interface"] as? String == name else { emitJSON(["ok":false]) }
     let started = Date()
-    iface.disassociate()
-    if !removeSsid.isEmpty && removeSsid.utf8.count <= 32 {
-        _ = runTool("/usr/sbin/networksetup", ["-removepreferredwirelessnetwork", ifaceName, removeSsid], timeoutSec: 8)
+    // A cancelled association may still be settling. Never displace an unrelated
+    // network the operator has selected since this session started.
+    while iface.ssid() == nil && Date().timeIntervalSince(started) < 2 {
+        Thread.sleep(forTimeInterval:0.1)
     }
-    var method = "auto-rejoin"
-    if !restoreSsid.isEmpty && restoreSsid.utf8.count <= 32 {
-        if let nets = try? iface.scanForNetworks(withName: restoreSsid), let target = nets.first,
-           (try? iface.associate(to: target, password: nil)) != nil {
-            method = "corewlan-restore"
-        } else if runTool("/usr/sbin/networksetup", ["-setairportnetwork", ifaceName, restoreSsid], timeoutSec: 12) == 0 {
-            method = "networksetup-restore"
-        } else {
-            try? iface.setPower(false)
-            Thread.sleep(forTimeInterval: 0.4)
-            try? iface.setPower(true)
+    if !sameSSID(iface.ssid(), target) {
+        guard sameSSID(iface.ssid(), camera),
+              let nets = try? iface.scanForNetworks(withName:target),
+              let network = nets.first(where:{ sameSSID($0.ssid, target) }), sameSSID(iface.ssid(), camera),
+              (try? iface.associate(to:network,password:nil)) != nil else { emitJSON(["ok":false]) }
+    }
+    while Date().timeIntervalSince(started) < 15 {
+        if sameSSID(iface.ssid(), target), interfaceIPv4(name).contains(where:{ !$0.hasPrefix("169.254.") && $0 != "0.0.0.0" }) {
+            emitJSON(["ok":true,"method":"corewlan-restore","ms":Int(Date().timeIntervalSince(started)*1000)])
         }
-    } else {
-        // Power-cycle Wi-Fi briefly so macOS airportd immediately auto-joins the preferred network.
-        try? iface.setPower(false)
-        Thread.sleep(forTimeInterval: 0.4)
-        try? iface.setPower(true)
+        Thread.sleep(forTimeInterval:0.25)
     }
-    let ms = Int(Date().timeIntervalSince(started) * 1000)
-    emitJSON(["ok": true, "interface": ifaceName, "method": method, "ms": ms])
+    emitJSON(["ok":false])
 }
 
+if args == ["--openpocket-saved-wifi"] {
+    guard privateFD(0), privateFD(1), let req = readStdinJSON(limit:4096) else { emitJSON(["ok":false]) }
+    emitJSON(PocketSavedWifi.perform(req))
+}
+if args == ["--openpocket-wifi-state"] { handleWifiState() }
 if args == ["--openpocket-wifi-join"] { handleWifiJoin() }
 if args == ["--openpocket-wifi-restore"] { handleWifiRestore() }
 

@@ -31,14 +31,19 @@ function setup(overrides = {}, deps = {}) {
 }
 
 test('Cordis apply registers the eight tools and a late Mac command without a platform or side effects', async () => {
-  let command, register, disposed, host
+  let command, register, disposed, host, systemPromptBound = false
   const tools = []
   apply({
     tools: {register(t) { tools.push(t) }},
-    inject(services, cb) { if(services[0]==='commands')register=cb; else assert.deepEqual(services,['connection']) },
+    inject(services, cb) {
+      if (services[0] === 'commands') register = cb
+      else if (services[0] === 'systemPrompt') systemPromptBound = true
+      else assert.deepEqual(services, ['connection'])
+    },
     provide(name, value) { assert.equal(name, 'openpocket'); host = value },
     on(event, cb) { assert.equal(event, 'dispose'); disposed = cb },
   })
+  assert.equal(systemPromptBound, true)
   assert.equal(tools.length, 12)
   assert.equal(host.session('sample'), undefined)
   if (process.platform === 'darwin') {
@@ -261,4 +266,65 @@ test('owner Connection routes open, refocus and release only the matching sideba
   await request('release',a.id,again.revision);assert.deepEqual(h.counts(),[3,0,3])
   assert.equal((await request('start','unknown')).ok,false)
   await h.mac.dispose();assert.equal(routes.size,0)
+})
+
+test('shared sessionScope releases idle previous panel and transfers live camera panel without closing', async t=>{
+  const routes=new Map(), a=agent('workspace-a'), b=agent('workspace-b')
+  let activeId, listened=0, closed=0
+  const mac=bindMacCommands({
+    connection:{fetch:{register(route){routes.set(route.path,route);return async()=>{routes.delete(route.path)}}}},
+    get:key=>key==='sessionController'?{async resolveAgent(id){return {agent:id===a.id?a:id===b.id?b:undefined}}}:undefined,
+  },{
+    getSessionScope:()=>'shared',
+    activeSessionId:()=>activeId,
+  },'/example/openpocket-mac',{
+    mac:true,
+    async listen(){listened++;return {url,async close(){closed++}}},
+    async open(){},
+  })
+  t.after(()=>mac.dispose())
+  async function request(op,id,revision) {
+    const rpcId=crypto.randomUUID(), endpoint='openpocket/'+op
+    const res=await routes.get('/api/'+endpoint).fetch(new Request('http://localhost/api/'+endpoint,{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({rpcId,type:'client-request',method:endpoint,payload:op==='start'?{sessionId:id}:{sessionId:id,revision}}),
+    }))
+    return (await res.json()).result
+  }
+  const first=(await request('start',a.id)).value
+  assert.equal(first.action,'open');assert.equal(listened,1);assert.equal(closed,0)
+  // Idle handoff: closes old tab & disposes idle listener, opens new panel on b
+  const waitCloseA=request('watch',a.id,first.revision)
+  await new Promise(resolve=>setImmediate(resolve))
+  const second=(await request('start',b.id)).value
+  assert.equal(second.action,'open');assert.equal(listened,2);assert.equal(closed,1)
+  assert.equal((await waitCloseA).value.action,'close')
+  // Live stream handoff: activeSessionId() set -> transfers existing panel to a without closing listener
+  activeId=b.id
+  const waitCloseB=request('watch',b.id,second.revision)
+  await new Promise(resolve=>setImmediate(resolve))
+  const transferred=(await request('start',a.id)).value
+  assert.equal(transferred.action,'open');assert.equal(transferred.url,url)
+  assert.equal(listened,2);assert.equal(closed,1)
+  assert.equal((await waitCloseB).value.action,'close')
+  await mac.dispose()
+})
+
+test('bound sessionScope returns openpocket/busy error code when another session holds panel', async t=>{
+  const routes=new Map(), a=agent('workspace-a'), b=agent('workspace-b')
+  const h=setup({connection:{fetch:{register(route){routes.set(route.path,route);return async()=>{routes.delete(route.path)}}}},
+    get:key=>key==='agents'?{get:id=>id===a.id?a:id===b.id?b:undefined}:undefined})
+  t.after(()=>h.mac.dispose())
+  async function start(id){
+    const res=await routes.get('/api/openpocket/start').fetch(new Request('http://localhost/api/openpocket/start',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({rpcId:crypto.randomUUID(),type:'client-request',method:'openpocket/start',payload:{sessionId:id}}),
+    }))
+    return (await res.json()).result
+  }
+  assert.equal((await start(a.id)).ok,true)
+  const busy=await start(b.id)
+  assert.equal(busy.ok,false)
+  assert.equal(busy.error.code,'openpocket/busy')
+  assert.match(busy.error.message,/另一个会话/)
 })

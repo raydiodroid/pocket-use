@@ -27,20 +27,9 @@ const device = await launchDesktopBridge(executable, {
 ctx.provide('openpocketPlatform', { ...platformServices, bridge: device.bridge })
 ~~~
 
-桌面 RTMP 由包内的 Node 接收器在选定地址监听。它核对 TCP 实际两端的地址，预填相机 IP 时只接纳该发布者，留空时锁定本场首个私网发布者，逐块等待私管道解码应答；Swift 共用 Fish Pocket 的 RTMP/FLV 解析、系统解码和同一单调时钟。STA 控制须等同一发布者完成 publish。向导中未预填地址时，还要在面板核对并确认实际发布者。maximumDelayMs 包括实测最坏链路延迟和额外抖动余量。未知时可预览，转后取帧继续等待可靠下界。
+桌面 RTMP 由包内的 Node 接收器在选定地址监听。它核对 TCP 实际两端的地址，预填相机 IP 时只接纳该发布者，留空时锁定本场首个私网发布者，逐块等待私管道解码应答；Swift 共用 Fish Pocket 的 RTMP/FLV 解析、系统解码和同一单调时钟。STA 控制须等同一发布者完成 publish。向导中未预填地址时，BLE 和 STA 控制都须在面板核对并确认实际发布者，随后才会向宿主分发媒体。maximumDelayMs 包括实测最坏链路延迟和额外抖动余量。未知时可预览，转后取帧继续等待可靠下界。
 
-若需使用 Gate 0 BLE 匿名管道，将另一个绝对可执行路径传为 selection.gateBleExecutable。下面构建持久管道版本，默认 Gate 0 单次试验工具仍按原手册构建。两个编译入口在同一源文件，持久模式调用上面的共用 Apple BLE 核心。两条 helper 路径均在启动前检查其常规文件属性和执行权限。
-
-~~~sh
-stage=$(mktemp -d)
-cp tools/hg212_gate0_ble.swift "$stage/main.swift"
-swiftc -swift-version 5 -target arm64-apple-macos14 -warnings-as-errors -D OPENPOCKET_DSH_BLE_PIPE \
-  ios/FishPocketOpenPocketBridge/*.swift "$stage/main.swift" \
-  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker desktop/apple/Info.plist \
-  -o "$stage/openpocket-gate-ble"
-~~~
-
-SCAN 只枚举候选，CONNECT 要求已选 UUID、FFF0 服务、FFF4/FFF5 特征及 FFF4 通知就绪。FFF5 通知按设备支持情况启用。ARM 写 FFF4 并在收到 GATT 回执后返回 ARMED。WRITE 校验完整帧后按 GATT 写入长度分片，WRITTEN 仅表示本机写入完成。相机端执行结果由匹配的 DUML 回包确认，FRAME 携 FFF4/FFF5、端侧取样时刻和完整帧。DISCONNECT 释放连接。取消挂起写会撤销当前管道。
+Apple 助手已包含 BLE 能力。可选的 `gateBleExecutable` 仅适用于已有兼容外部管道助手的集成，当前源码和制品均不提供旧版 Gate 0 工具。默认流程无需配置该路径。BLE 本机写入只代表写出，机身应答与实际执行结果需分别核对。
 
 随后在选定的主会话执行 ctx.openpocket.start，并按需显式开启 loopback 网页面板。退出先 await ctx.openpocket.stop()，再 await device.close()，以便在 BLE 仍在线时申请独立停播。在本机验证过真实 JS → 已编译 Swift 私有管道的认证与关闭，以及合成音视频的系统解码。相机 GATT、声卡和系统授权弹窗留待现场。
 
@@ -72,6 +61,10 @@ const remote = await connectRemoteBridge(secureEndpoint, {
 
 远端将 remote.bridge 注册为 openpocketPlatform.bridge，完成时 await remote.close()；端侧卸载时调用 unmount()。端点使用 wss，无 URL 凭据或参数。客户端验证服务器证书，端侧在已建立的 TLS 内验证 token；连接代、请求号、期限与心跳用于识别断连、超时和重放。终止请求优先中止在途工作；线路上已发送的字节和已执行的电机动作无法收回。跨机延迟过高时，适配器会丢弃过期姿态，设备不会基于陈旧反馈继续转头。
 
+
+反向连接由相机端主动连入时，`acceptRemoteBridge` 必须接收 `authenticatePeer(wire, deviceId, signal)`。宿主应核对本次 TLS 连接的已验证客户端证书或一次性配对证明与指定设备的绑定。仅当回调返回布尔真时才会读取凭据并开始桥握手。缺少回调、拒绝、超时和取消都会关闭连接。请勿将来源地址或 TLS 已加密当作设备身份证明。
+
+配对侧栏通过 `remoteWebUiPairing` 验证来连设备。外层代理应保留公开 Host、Origin 和同源请求标志。配对端可操作相机，不能读取已保存的网络、管理本机流、签发调试租约或切换 Mac 网络。
 
 WSS v1 使用 version、epoch、requestId、primitive、method、deadline。call 的 method 如 ble.connect、sta.open、audio.chunk；primitive 分别为 ble、rtmp、audioOut。reply/cancel 按 requestId 匹配，事件另带 seq、端侧 atMs 与 data。认证前 epoch 为 null，非请求包的 requestId 为 0。每个 UTF-8 消息上限 2 MiB。相机持有端在未标定时清除帧携带的采集下界，已标定则采用原生证据与端侧延迟上界中更保守者。测试可显式启用 loopbackTest，已有 HTTP 测试监听器与客户端均限 127.0.0.1 或 ::1。
 

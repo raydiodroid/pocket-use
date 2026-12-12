@@ -56,15 +56,17 @@ Safety
 * --execute additionally requires --i-understand-state-change. It only writes
   to the camera's BLE write characteristic; it does not flash, mount, or write
   SD/partitions.
-* SSID/password are never written to disk and are masked in logs.
+* Wi-Fi credentials and RTMP endpoints use hidden prompts or a private pipe.
+  Never pass these values in process arguments. Plans and status omit them.
 
 Usage
 -----
     python3 -B tools/hg212_livestream.py --dry-run
     python3 -B tools/hg212_livestream.py --dry-run --json plan.json
     python3 -B tools/hg212_livestream.py --read-status
-    python3 -B tools/hg212_livestream.py --execute --i-understand-state-change \
-        --rtmp rtmp://192.168.2.112:1935/live/pocket
+    python3 -B tools/hg212_livestream.py --dry-run --credentials-stdin
+    # stdin JSON object with rtmp, ssid and password fields
+    python3 -B tools/hg212_livestream.py --execute --i-understand-state-change --wifi
 """
 from __future__ import annotations
 
@@ -74,6 +76,7 @@ import json
 import os
 import struct
 import sys
+import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import duml  # noqa: E402
@@ -216,6 +219,17 @@ def parse_rtmp_setting_reply(payload: bytes) -> dict:
     return out
 
 
+def public_rtmp_status(payload: bytes) -> dict:
+    """Only the public settings are suitable for terminals and diagnostic files."""
+    try:
+        decoded = parse_rtmp_setting_reply(payload)
+    except ValueError:
+        return {"available": False}
+    keys = ("ret_code", "version", "resolution", "bitrate_kbps", "copy2sd",
+            "fov_type", "bitrate_adaptive", "fps")
+    return {key: decoded[key] for key in keys if key in decoded}
+
+
 def build_live_param_payload(start: bool) -> bytes:
     """02/8E payload (DUSS_MSG_CAM_PARAM_OPTION_t + DUSS_MSG_CAM_PARAM_TLV_t).
 
@@ -282,6 +296,7 @@ def build_sequence(rtmp_url: str, ssid: str = "", password: str = "",
     receiver, cs, ci = CMD_RTMP_CONFIGURE
     seq.append({
         "step": "configure_rtmp",
+        "secret": True,
         "sender": ADDR_APP, "receiver": receiver,
         "cmd_set": cs, "cmd_id": ci,
         "payload": build_rtmp_payload(rtmp_url, preset),
@@ -309,7 +324,7 @@ def redact(entry: dict) -> dict:
     out = dict(entry)
     payload = out.pop("payload", b"")
     if out.get("secret"):
-        out["payload_hex"] = f"<{len(payload)} bytes redacted>"
+        out["payload_hex"] = "<redacted>"
     else:
         out["payload_hex"] = payload.hex()
     return out
@@ -323,7 +338,7 @@ def print_plan(entries: list[dict], as_json: bool = False) -> None:
             **redact(entry),
             "seq": f"0x{0x8C00 + i:04x}",
             "frame_hex": "<redacted>" if entry.get("secret") else frame.hex(),
-            "frame_len": len(frame),
+            "frame_len": None if entry.get("secret") else len(frame),
         })
     if as_json:
         print(json.dumps({"frames": rendered, "preset_note": PRESET_NOTE}, ensure_ascii=False, indent=2))
@@ -373,15 +388,9 @@ def read_status_rndis(session: int = 0x56A0, local_port: int = 51030,
         transport = rd.LibusbRndisTransport()
 
     try:
-        class _Args:
-            host_ip = rd.DEFAULT_HOST_IP
-            target_ip = rd.DEFAULT_TARGET_IP
-            ping = False
-
-        host_mac, host_ip, target_ip, target_mac, _rndis_mac, _ping, ip_ident = (
-            rd._init_rndis_network(transport, _Args(), lambda *_a, **_kw: None)
-        )
-        ident = [ip_ident]
+        host_mac, host_ip, target_ip = rd.DEFAULT_HOST_MAC, rd.DEFAULT_HOST_IP, rd.DEFAULT_TARGET_IP
+        target_mac = rd.initialize(transport)
+        ident = [1]
 
         def send_udp(payload: bytes) -> None:
             ident[0] += 1
@@ -393,9 +402,9 @@ def read_status_rndis(session: int = 0x56A0, local_port: int = 51030,
         handshake_ok = False
         while time.monotonic() < deadline and not handshake_ok:
             for raw in transport.recv_eth(timeout_ms=60):
-                p = rd.parse_eth_frame(raw)
-                if p and p["kind"] == "udp" and p["src_port"] == 9004:
-                    hdr = ud.parse_datagram(p["payload"], verify_crc=False)
+                packet = rd.camera_datagram(raw, target_mac, local_port)
+                if packet:
+                    hdr = rd.session_header(packet, session)
                     if hdr and (hdr["pkt_type"] & 0x7F) == ud.PKT_HANDSHAKE:
                         handshake_ok = True
                         break
@@ -409,13 +418,13 @@ def read_status_rndis(session: int = 0x56A0, local_port: int = 51030,
             ("wifi_country", ADDR_WIFI, 0x07, 0x19, b""),
             ("wifi_frequency", ADDR_WIFI, 0x07, 0x44, b""),
         ]
-        seq_map: dict[int, str] = {}
+        seq_map: dict[int, tuple[str, int, int, int]] = {}
         dseq = 0x7900
         udp_seq = 0x0010
         counter = 1
         for key, rcv, cs, ci, pl in queries:
             dseq = (dseq + 1) & 0xFFFF
-            seq_map[dseq] = key
+            seq_map[dseq] = (key, rcv, cs, ci)
             frame = duml.build(ADDR_APP, rcv, dseq, FLAG_REQUEST, cs, ci, pl)
             send_udp(ud.build_datagram(ud.PKT_DUML, session, udp_seq, 0x0008, counter, frame))
             udp_seq = (udp_seq + 8) & 0xFFFF
@@ -426,20 +435,22 @@ def read_status_rndis(session: int = 0x56A0, local_port: int = 51030,
         end = time.monotonic() + timeout_s
         while time.monotonic() < end and len(raw_replies) < len(queries):
             for raw in transport.recv_eth(timeout_ms=50):
-                p = rd.parse_eth_frame(raw)
-                if not p or p["kind"] != "udp" or p["src_port"] != 9004:
+                packet = rd.camera_datagram(raw, target_mac, local_port)
+                if not packet:
                     continue
-                hdr = ud.parse_datagram(p["payload"], verify_crc=False)
+                hdr = rd.session_header(packet, session)
                 if not hdr or (hdr["pkt_type"] & 0x7F) not in (ud.PKT_RX_WINDOW, ud.PKT_DUML):
                     continue
-                for f, _ in duml.stream_frames(p["payload"]):
+                for f, _ in duml.stream_frames(packet):
                     if f["seq"] in seq_map and (f["flags"] & 0x80):
-                        k = seq_map[f["seq"]]
+                        k, sender, cs, ci = seq_map[f["seq"]]
+                        if (f["sender"], f["receiver"], f["cmd_set"], f["cmd_id"]) != (sender, ADDR_APP, cs, ci):
+                            continue
                         raw_replies[k] = {
                             "sender": f"0x{f['sender']:02x}",
                             "flags": f"0x{f['flags']:02x}",
                             "cmd": f"{f['cmd_set']:02X}/{f['cmd_id']:02X}",
-                            "payload_hex": f["payload"].hex(),
+                            "ret_code": f["payload"][0] if f["payload"] else None,
                             "_payload": f["payload"],
                         }
 
@@ -452,10 +463,7 @@ def read_status_rndis(session: int = 0x56A0, local_port: int = 51030,
         for k, info in raw_replies.items():
             pl = info.pop("_payload")
             if k == "rtmp_setting":
-                try:
-                    info["decoded"] = parse_rtmp_setting_reply(pl)
-                except ValueError as exc:
-                    info["decode_error"] = str(exc)
+                info["decoded"] = public_rtmp_status(pl)
             elif k == "wifi_country" and len(pl) >= 4 and pl[0] == 0:
                 info["country"] = pl[2:4].decode("ascii", errors="replace")
             result["replies"][k] = info
@@ -517,14 +525,60 @@ async def _run_ble(entries: list[dict], device_name: str, wait_s: float) -> int:
             await asyncio.sleep(wait_s)
 
     for frame in replies:
-        print("reply:", duml.describe(frame))
+        print(f"reply: {frame['cmd_set']:02X}/{frame['cmd_id']:02X}")
     return 0
+
+
+def private_inputs(args, parser) -> tuple[str, str, str]:
+    if args.stop_only:
+        return "", "", ""
+    example = "rtmp://192.0.2.1:1935/live/pocket"
+    rtmp, ssid, password = "", "", ""
+    if args.credentials_stdin:
+        if sys.stdin.isatty():
+            parser.error("--credentials-stdin requires a private pipe")
+        try:
+            raw = sys.stdin.read(4097)
+            if len(raw) > 4096:
+                raise ValueError
+            obj = json.loads(raw)
+            if (not isinstance(obj, dict) or obj.keys() - {"rtmp", "ssid", "password"}
+                    or not all(isinstance(v, str) for v in obj.values())):
+                raise ValueError
+            rtmp, ssid, password = (obj.get(k, "") for k in ("rtmp", "ssid", "password"))
+        except (ValueError, RecursionError):
+            parser.error("expected a short JSON object containing rtmp, ssid and password strings")
+    elif args.execute or args.wifi:
+        # getpass normally falls back to echoing on an unsuitable terminal.
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                if args.execute:
+                    rtmp = getpass.getpass("RTMP URL: ")
+                if args.wifi:
+                    ssid = getpass.getpass("Wi-Fi SSID: ")
+                    password = getpass.getpass("Wi-Fi password: ")
+        except (getpass.GetPassWarning, OSError, EOFError):
+            parser.error("hidden terminal input unavailable, use --credentials-stdin with a private pipe")
+    if not args.execute and not rtmp:
+        rtmp = example
+    if not rtmp.startswith(("rtmp://", "rtmps://")) or not rtmp.split("://", 1)[1]:
+        parser.error("an explicit RTMP URL is required for streaming")
+    if (args.wifi or password) and not ssid:
+        parser.error("Wi-Fi SSID required")
+    try:
+        for value, limit in ((rtmp, 255), (ssid, 32), (password, 255)):
+            if len(value.encode("utf-8")) > limit or any(ord(c) < 32 for c in value):
+                raise ValueError
+    except ValueError:
+        parser.error("invalid private input length or encoding")
+    return rtmp, ssid, password
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Pocket 3 livestream frame builder (offline by default).",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
     )
     parser.add_argument("--dry-run", action="store_true", help="print plan and frames only (default)")
     parser.add_argument("--read-status", action="store_true",
@@ -532,9 +586,10 @@ def main(argv=None) -> int:
     parser.add_argument("--execute", action="store_true", help="send frames over BLE")
     parser.add_argument("--i-understand-state-change", action="store_true",
                         help="required with --execute: this changes camera network/livestream state")
-    parser.add_argument("--rtmp", default="rtmp://192.168.2.112:1935/live/pocket")
-    parser.add_argument("--ssid", default="", help="target Wi-Fi SSID (omit to skip the join step)")
-    parser.add_argument("--password", default="", help="target Wi-Fi password (prompted if omitted)")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--wifi", action="store_true", help="prompt privately for SSID and Wi-Fi password")
+    source.add_argument("--credentials-stdin", action="store_true",
+                        help="read a private JSON object with rtmp, ssid and password fields from a pipe")
     parser.add_argument("--resolution", default="1080p", choices=sorted(RESOLUTION_BYTES))
     parser.add_argument("--fps", type=int, default=25, choices=sorted(FPS_BYTES))
     parser.add_argument("--bitrate-kbps", type=int, default=6000)
@@ -545,7 +600,12 @@ def main(argv=None) -> int:
     parser.add_argument("--device-name", default="OsmoPocket3", help="BLE name substring for --execute")
     parser.add_argument("--wait", type=float, default=1.5, help="seconds between BLE frames")
     parser.add_argument("--json", help="write the dry-run plan or --read-status output as JSON to this path")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if any(arg.split("=", 1)[0] in ("--rtmp", "--password", "--ssid") for arg in argv):
+        parser.error("private values in arguments are unsupported, use --credentials-stdin or hidden prompts")
     args = parser.parse_args(argv)
+    if args.dry_run and (args.execute or args.read_status):
+        parser.error("--dry-run cannot perform device operations")
 
     if args.execute and args.read_status:
         parser.error("--execute and --read-status are mutually exclusive")
@@ -560,12 +620,9 @@ def main(argv=None) -> int:
                 json.dump(status, fh, ensure_ascii=False, indent=2)
         return 0
 
-    ssid, password = args.ssid, args.password
-    if ssid and not password and args.execute:
-        password = getpass.getpass("Wi-Fi password: ")
-
+    rtmp, ssid, password = private_inputs(args, parser)
     entries = build_sequence(
-        rtmp_url=args.rtmp, ssid=ssid, password=password,
+        rtmp_url=rtmp, ssid=ssid, password=password,
         resolution=args.resolution, fps=args.fps,
         bitrate_kbps=args.bitrate_kbps, preset_byte4=args.preset_byte4,
         stop_only=args.stop_only,

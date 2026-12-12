@@ -139,7 +139,7 @@ test('scan, screen approval, both RTMP tracks, JPEG, PCM meter and 04/05 drive r
 
   let yaw = 12, pitch = -3
   for (const [button, targetYaw, targetPitch, id] of [
-    ['nudgeRight',7,-3,0x14],['nudgeLeft',12,-3,0x14],['nudgeUp',12,-8,0x14],['nudgeDown',12,-3,0x14],
+    ['nudgeRight',7,-3,0x14],['nudgeLeft',12,-3,0x14],['nudgeUp',12,2,0x14],['nudgeDown',12,-3,0x14],
     ['center',0,0,0x4c],['selfie',180,0,0x4c],['selfie',0,0,0x4c],
   ]) {
     camera.pose(yaw,pitch,0,1001)
@@ -341,7 +341,7 @@ test('the standalone stderr sink logs only bounded stages and whitelisted diagno
   } finally { await gui.close() }
 })
 
-test('wizard auto-confirms the active STA RTMP publisher, verifies PP-101, then drives 04/14 and 04/4C without extra clicks',async t=>{
+test('wizard requires confirmation of the active STA RTMP publisher before PP-101 and 04/14 and 04/4C',async t=>{
   const {socketPeer}=await import('./fixtures/sta-peer.mjs')
   const camera=syntheticCamera(), sta=socketPeer(), peer='172.20.10.7', lines=[]
   const {io}=injectedIO(camera)
@@ -369,6 +369,10 @@ test('wizard auto-confirms the active STA RTMP publisher, verifies PP-101, then 
   camera.approve()
   await until(async()=>(await client.state()).connection.stage==='waiting')
   camera.video();camera.audio()
+  await until(async()=>(await client.state()).connection.pendingPublisher===peer)
+  assert.deepEqual(sta.sent,[])
+  const {generation}= (await client.state()).connection
+  assert.equal((await client.post('confirm-publisher',{generation,address:peer})).status,204)
   assert.equal((await pending).status,204)
   assert.equal((await client.state()).connection.pendingPublisher,undefined)
   assert.deepEqual(sta.sent.map(f=>[f.cmdSet,f.cmdId]),[[0,1]])

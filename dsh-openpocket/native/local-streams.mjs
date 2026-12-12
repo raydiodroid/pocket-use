@@ -29,6 +29,7 @@ function safeHeaders(extra = {}) {
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
+    'Cross-Origin-Resource-Policy': 'same-origin',
     ...extra,
   }
 }
@@ -39,6 +40,14 @@ export function validLoopbackPort(port) {
 
 export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serverFactory = createServer } = {}) {
   let server = null
+  let generation = 0
+  let cancelBind
+  let operations = Promise.resolve()
+  function serialize(fn) {
+    const result = operations.then(fn)
+    operations = result.catch(() => {})
+    return result
+  }
   let activePort = defaultPort
   let enabled = false
   let paused = false
@@ -46,8 +55,13 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
   let audioRateHz = 48000
   let audioChannels = 2
   let audioFormatKnown = false
+  let lastCameraAt = null
+  const formats = {
+    camera_mic: { rateHz: 48000, channels: 2, known: false },
+    user_mic: { rateHz: 16000, channels: 1, known: false },
+  }
   const videoClients = new Set()
-  const audioClients = new Set() // { res, wav, headerSent }
+  const audioClients = new Set() // { res, wav, source, headerSent, rateHz, channels }
 
   function notify() {
     try { onChange?.(status()) } catch {}
@@ -94,21 +108,24 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     }
   }
 
-  function handleRequest(req, res) {
+  function handleRequest(srv, req, res) {
     const stop = code => {
       if (!res.headersSent) res.writeHead(code, safeHeaders())
       res.end()
     }
+    if (!enabled || server !== srv) return stop(503)
     const host = req.headers.host || ''
     if (host !== `127.0.0.1:${activePort}` && host !== `localhost:${activePort}`) return stop(404)
     const origin = req.headers.origin
-    if (origin && origin !== `http://127.0.0.1:${activePort}` && origin !== `http://localhost:${activePort}`) {
-      return stop(403)
-    }
+    if (origin && origin !== `http://${host}`) return stop(403)
+    const site = req.headers['sec-fetch-site']
+    if (site && site !== 'same-origin' && site !== 'none') return stop(403)
     if (req.method !== 'GET') return stop(405)
 
     const rawUrl = req.url || '/'
-    const path = rawUrl.split('?')[0]
+    let parsedUrl
+    try { parsedUrl = new URL(rawUrl, 'http://127.0.0.1') } catch { return stop(400) }
+    const path = parsedUrl.pathname
 
     if (path === '/health') {
       const body = JSON.stringify({ ok: true, ...status() })
@@ -117,6 +134,7 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
       return
     }
 
+    if (paused) return stop(503)
     if (path === '/snapshot.jpg') {
       if (paused || !latestJpeg) return stop(503)
       res.writeHead(200, safeHeaders({
@@ -147,19 +165,30 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     }
 
     if (path === '/audio/pcm' || path === '/audio/wav') {
+      const reqSource = parsedUrl.searchParams.get('source')
+      if (reqSource !== null && reqSource !== 'camera_mic' && reqSource !== 'user_mic') return stop(400)
+      const source = reqSource || 'auto'
       if (audioClients.size >= MAX_AUDIO_CLIENTS) return stop(429)
       const wav = path === '/audio/wav'
+      const initialFmt = source === 'auto' ? { rateHz: audioRateHz, channels: audioChannels, known: false } : formats[source]
       res.writeHead(200, safeHeaders({
         'Content-Type': wav ? 'audio/wav' : 'audio/pcm',
         'Connection': 'keep-alive',
-        'X-Audio-Sample-Rate': String(audioRateHz),
-        'X-Audio-Channels': String(audioChannels),
+        ...((wav && !initialFmt.known) ? {} : {
+          'X-Audio-Sample-Rate': String(initialFmt.rateHz),
+          'X-Audio-Channels': String(initialFmt.channels),
+        }),
         'X-Audio-Format': 's16le',
+        'X-Audio-Source': source,
       }))
       res.flushHeaders?.()
-      const client = { res, wav, headerSent: false }
-      if (wav && audioFormatKnown) {
-        res.write(streamingWaveHeader(audioRateHz, audioChannels))
+      const client = {
+        res, wav, source, headerSent: false,
+        rateHz: initialFmt.known ? initialFmt.rateHz : null,
+        channels: initialFmt.known ? initialFmt.channels : null,
+      }
+      if (wav && initialFmt.known) {
+        res.write(streamingWaveHeader(initialFmt.rateHz, initialFmt.channels))
         client.headerSent = true
       }
       audioClients.add(client)
@@ -176,25 +205,70 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     return stop(404)
   }
 
-  async function enable(port = activePort) {
-    if (!validLoopbackPort(port)) throw new Error('端口需为 1024–65535 的整数。')
+  function closeServer(srv) {
+    return new Promise(resolve => {
+      try {
+        srv.close(() => resolve())
+        srv.closeAllConnections?.()
+      } catch { resolve() }
+    })
+  }
+
+  function resetMedia() {
+    disconnectClients()
+    latestJpeg = null
+    audioFormatKnown = false
+    lastCameraAt = null
+    formats.camera_mic.known = false
+    formats.user_mic.known = false
+  }
+
+  async function shutDown() {
+    enabled = false
+    resetMedia()
+    const srv = server
+    server = null
+    if (srv) await closeServer(srv)
+    notify()
+    return status()
+  }
+
+  async function start(port, ticket) {
+    if (ticket !== generation) return status()
     if (enabled && server && (port === activePort || port === 0)) return status()
-    if (server) await disable()
-    const srv = serverFactory(handleRequest)
+    if (server) await shutDown()
+    if (ticket !== generation) return status()
+    const srv = serverFactory((req, res) => handleRequest(srv, req, res))
     srv.headersTimeout = 10000
     srv.requestTimeout = 0 // long-lived MJPEG & audio streams
     try {
       await new Promise((resolve, reject) => {
-        const onListening = () => { srv.off('error', onError); resolve() }
-        const onError = err => { srv.off('listening', onListening); reject(err) }
+        const cancel = () => {
+          clearTimeout(timeout)
+          srv.off('listening', onListening)
+          // A pending DNS/bind callback can still publish a listener after close().
+          srv.once('listening', () => { void closeServer(srv) })
+          reject(new Error('Listen timed out'))
+        }
+        const timeout = setTimeout(cancel, 10000)
+        cancelBind = cancel
+        const onListening = () => { clearTimeout(timeout); srv.off('error', onError); resolve() }
+        const onError = err => { clearTimeout(timeout); srv.off('listening', onListening); reject(err) }
         srv.once('listening', onListening)
         srv.once('error', onError)
-        srv.listen({ host: '127.0.0.1', port, exclusive: true })
+        try { srv.listen({ host: '127.0.0.1', port, exclusive: true }) } catch (err) { onError(err) }
       })
     } catch (err) {
       try { srv.close() } catch {}
+      if (ticket !== generation) return status()
       const code = err?.code === 'EADDRINUSE' ? '所选本机端口已被占用，请更换端口后重试。' : '无法启动本机 127.0.0.1 流输出端口。'
       throw new Error(code)
+    } finally {
+      cancelBind = undefined
+    }
+    if (ticket !== generation) {
+      await closeServer(srv)
+      return status()
     }
     const addr = srv.address()
     activePort = typeof addr === 'object' && addr ? addr.port : port
@@ -204,25 +278,23 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     return status()
   }
 
-  async function disable() {
+  async function enable(port = activePort) {
+    if (!validLoopbackPort(port)) throw new Error('端口需为 1024–65535 的整数。')
+    const ticket = generation
+    return serialize(() => start(port, ticket))
+  }
+
+  function disable() {
+    // Revoke synchronously, including any in-flight or queued listen operation.
+    generation++
     enabled = false
-    disconnectClients()
-    const srv = server
-    server = null
-    if (srv) {
-      await new Promise(resolve => {
-        try {
-          srv.close(() => resolve())
-          srv.closeAllConnections?.()
-        } catch { resolve() }
-      })
-    }
-    notify()
-    return status()
+    cancelBind?.()
+    resetMedia()
+    return serialize(shutDown)
   }
 
   function pushFrame(jpeg) {
-    if (paused) return
+    if (paused || !enabled) return
     if (!jpeg || !jpeg.byteLength || jpeg.byteLength > 4 * 1024 * 1024) return
     const copy = Buffer.from(jpeg)
     latestJpeg = copy
@@ -236,19 +308,36 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
   }
 
   function pushAudio(chunk) {
-    if (paused) return
+    if (paused || !enabled) return
     if (!chunk?.pcm?.byteLength || ![16000, 48000].includes(chunk.sampleRateHz) || ![1, 2].includes(chunk.channels)) return
-    audioRateHz = chunk.sampleRateHz
-    audioChannels = chunk.channels
-    audioFormatKnown = true
+    const chunkSource = chunk.source === 'user_mic' ? 'user_mic' : 'camera_mic'
+    const hadCameraRecent = chunkSource === 'camera_mic' || (lastCameraAt !== null && Date.now() - lastCameraAt < 1000)
+    if (chunkSource === 'camera_mic') lastCameraAt = Date.now()
+    formats[chunkSource] = { rateHz: chunk.sampleRateHz, channels: chunk.channels, known: true }
+    if (chunkSource === 'camera_mic' || !hadCameraRecent) {
+      audioRateHz = chunk.sampleRateHz
+      audioChannels = chunk.channels
+      audioFormatKnown = true
+    }
     if (!enabled || !audioClients.size) return
     const data = Buffer.from(chunk.pcm.buffer, chunk.pcm.byteOffset, chunk.pcm.byteLength)
     for (const client of [...audioClients]) {
+      if (client.source === 'user_mic' && chunkSource !== 'user_mic') continue
+      if (client.source === 'camera_mic' && chunkSource !== 'camera_mic') continue
+      if (client.source === 'auto' && chunkSource === 'user_mic' && hadCameraRecent) continue
       const { res } = client
+      if (client.rateHz !== null && (client.rateHz !== chunk.sampleRateHz || client.channels !== chunk.channels)) {
+        audioClients.delete(client)
+        try { res.end(); res.destroy() } catch {}
+        notify()
+        continue
+      }
+      client.rateHz = chunk.sampleRateHz
+      client.channels = chunk.channels
       if (res.destroyed || res.writableEnded || res.writableNeedDrain) continue
       try {
         if (client.wav && !client.headerSent) {
-          res.write(streamingWaveHeader(audioRateHz, audioChannels))
+          res.write(streamingWaveHeader(chunk.sampleRateHz, chunk.channels))
           client.headerSent = true
         }
         res.write(data)
@@ -263,15 +352,13 @@ export function createLocalAvBridge({ defaultPort = DEFAULT_PORT, onChange, serv
     const flag = nextPaused === true
     if (paused === flag) return status()
     paused = flag
-    if (paused) latestJpeg = null
+    if (paused) resetMedia()
     notify()
     return status()
   }
 
   async function stopStream() {
     paused = false
-    latestJpeg = null
-    audioFormatKnown = false
     await disable()
   }
 

@@ -18,6 +18,8 @@ export interface StreamConfig {
   resolution: StreamResolution
   bitrateKbps?: number
   fps?: StreamFps
+  bitrateAdaptive?: boolean
+  copy2Sd?: boolean
   requireNewPair?: boolean
 }
 export type StreamState = 'idle' | 'registering' | 'pairing' | 'entering' | 'joining' | 'configuring' | 'starting' |
@@ -43,7 +45,10 @@ export function validateStreamConfig(c: StreamConfig): void {
   const defaultBitrate = c.resolution === '1080p' ? 4000 : c.resolution === '720p' ? 2000 : 1500
   const rate = c.bitrateKbps ?? defaultBitrate
   const fps = c.fps ?? 25
-  if (!['480p', '720p', '1080p'].includes(c.resolution) || !Number.isInteger(rate) || rate < 1000 || rate > 6000 || (fps !== 25 && fps !== 30))
+  if (!['480p', '720p', '1080p'].includes(c.resolution) || !Number.isInteger(rate) || rate < 1000 || rate > 20000 ||
+      (fps !== 25 && fps !== 30) ||
+      (c.bitrateAdaptive !== undefined && typeof c.bitrateAdaptive !== 'boolean') ||
+      (c.copy2Sd !== undefined && typeof c.copy2Sd !== 'boolean'))
     throw new Error('Unsupported livestream preset')
   const mode = c.networkMode ?? 'sta'
   if (mode !== 'sta' && mode !== 'ap') throw new Error('Invalid network mode')
@@ -60,8 +65,10 @@ function rtmpConfig(c: StreamConfig): Uint8Array {
   const url = text.encode('rtmp://' + c.receiver + ':1935/live/pocket')
   const rate = c.bitrateKbps ?? (c.resolution === '1080p' ? 4000 : c.resolution === '720p' ? 2000 : 1500)
   const resByte = c.resolution === '1080p' ? 0x0a : c.resolution === '720p' ? 0x04 : 0x47
+  const fovCopyByte = c.copy2Sd ? 0x03 : 0x02
+  const adaptiveByte = c.bitrateAdaptive ? 0x01 : 0x00
   const fpsByte = c.fps === 30 ? 0x03 : 0x02
-  return b(0, 11 + url.length, 0, resByte, rate & 255, rate >> 8, 2, 0, fpsByte, 0, 0, 0,
+  return b(0, 11 + url.length, 0, resByte, rate & 255, rate >> 8, fovCopyByte, adaptiveByte, fpsByte, 0, 0, 0,
     url.length, 0, ...url)
 }
 

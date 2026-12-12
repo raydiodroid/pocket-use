@@ -134,6 +134,8 @@ test('local 127.0.0.1 AV bridge enforces Host/Origin/GET guards, streams MJPEG +
   // Security guards: non-loopback Host, cross-origin Origin, non-GET, unknown path
   assert.equal(srv.dispatch({ path: '/health', host: 'evil.example:14444' }).res.statusCode, 404)
   assert.equal(srv.dispatch({ path: '/health', headers: { origin: 'https://evil.example' } }).res.statusCode, 403)
+  assert.equal(srv.dispatch({ path: '/video/mjpeg', headers: { 'sec-fetch-site': 'cross-site' } }).res.statusCode, 403)
+  assert.equal(srv.dispatch({ path: '/audio/wav', headers: { origin: 'http://localhost:14444' } }).res.statusCode, 403)
   assert.equal(srv.dispatch({ path: '/health', method: 'POST' }).res.statusCode, 405)
   assert.equal(srv.dispatch({ path: '/missing' }).res.statusCode, 404)
 
@@ -250,7 +252,7 @@ test('panel /api/local-stream respects loopback guards, body limits and hides st
   assert.equal(JSON.parse(off.body).enabled, false)
 })
 
-test('mac-console defaults maximumDelayMs to 2500, pipes live frames/audio into local AV bridge, and closes bridge on stop', async t => {
+test('mac-console leaves uncalibrated maximumDelayMs unknown, pipes live frames/audio into local AV bridge, and closes bridge on stop', async t => {
   const origin = 'http://127.0.0.1:39199'
   const target = '00000000-0000-4000-8000-000000000099'
   const mem = memoryServerFactory()
@@ -305,7 +307,7 @@ test('mac-console defaults maximumDelayMs to 2500, pipes live frames/audio into 
   assert.equal(ls.enabled, true)
   const srv = mem.current()
 
-  // Scan & connect WITHOUT maximumDelayMs -> verifies default 2500ms
+  // No calibrated maximumDelayMs is available.
   const scan = await (await post('scan', { generation: 0 })).json()
   const connecting = post('connect', {
     generation: scan.generation, scanGeneration: scan.scanGeneration,
@@ -313,7 +315,7 @@ test('mac-console defaults maximumDelayMs to 2500, pipes live frames/audio into 
     ssid: 'synthetic-wifi', password: 'synthetic-password', requireNewPairing: true,
   })
   await until(async () => (await getState()).connection.stage === 'pairing')
-  assert.equal(capturedLaunchChoice.maximumDelayMs, 2500)
+  assert.equal(capturedLaunchChoice.maximumDelayMs, undefined)
   approve()
   await until(async () => (await getState()).connection.stage === 'waiting')
 
@@ -393,4 +395,132 @@ test('pocket_zoom invokes platform cropImage and slim console HTML contains only
   for (const forbidden of ['companion-settings', 'companion-pill', 'watch-focus-form', 'test-tts', 'set-voice-mode', 'data-action="toggleLayout"', 'data-action="mute"', 'data-action="interrupt"', 'data-action="stopWatch"', 'id="source"', 'id="profile"']) {
     assert.ok(!html.includes(forbidden), `Did not expect removed companion control ${forbidden} in web/index.html`)
   }
+})
+
+test('local AV bridge filters ?source=user_mic and cleanly closes WAV clients on sample-rate switch', async t => {
+  const mem = memoryServerFactory()
+  const av = createLocalAvBridge({ defaultPort: 14446, serverFactory: mem.factory })
+  t.after(() => av.stopStream())
+  await av.enable(14446)
+  const srv = mem.current()
+
+  // Invalid source query rejected with 400
+  assert.equal(srv.dispatch({ path: '/audio/wav?source=other' }).res.statusCode, 400)
+
+  const userWav = srv.dispatch({ path: '/audio/wav?source=user_mic' })
+  const autoWav = srv.dispatch({ path: '/audio/wav' })
+  const camPcm = Uint8Array.of(0x11, 0x22, 0x33, 0x44)
+  const micPcm = Uint8Array.of(0x55, 0x66)
+
+  av.pushAudio({ source: 'camera_mic', channels: 2, sampleRateHz: 48000, pcm: camPcm })
+  av.pushAudio({ source: 'user_mic', channels: 1, sampleRateHz: 16000, pcm: micPcm })
+
+  assert.equal(userWav.res.statusCode, 200)
+  const userBody = userWav.res.body()
+  assert.equal(userBody.readUInt16LE(22), 1)
+  assert.equal(userBody.readUInt32LE(24), 16000)
+  assert.ok(userBody.subarray(44).equals(Buffer.from(micPcm)))
+
+  // In dual mode, 'auto' stays locked to 48kHz stereo camera_mic and ignores simultaneous 16kHz user_mic.
+  const autoBody = autoWav.res.body()
+  assert.equal(autoBody.readUInt16LE(22), 2)
+  assert.equal(autoBody.readUInt32LE(24), 48000)
+  assert.ok(autoBody.subarray(44).equals(Buffer.from(camPcm)))
+
+  // Explicit ?source=camera_mic receiving a new format resets cleanly so consumer re-reads RIFF header.
+  const camWav = srv.dispatch({ path: '/audio/wav?source=camera_mic' })
+  av.pushAudio({ source: 'camera_mic', channels: 1, sampleRateHz: 16000, pcm: micPcm })
+  assert.equal(camWav.res.destroyed, true)
+})
+
+test('concurrent local AV port changes leave one listener and never revive disabled or paused snapshots', async t => {
+  const mem = memoryServerFactory()
+  const av = createLocalAvBridge({serverFactory:mem.factory})
+  t.after(()=>av.stopStream())
+  await Promise.all([av.enable(14446),av.enable(14447)])
+  assert.equal(mem.servers.filter(s=>s.isListening()).length,1)
+  assert.equal(av.status().port,14447)
+  const jpeg=Buffer.from([255,216,255,217])
+  av.pushFrame(jpeg)
+  assert.equal(av.status().hasVideo,true)
+  const stop=av.disable()
+  assert.equal(mem.current().dispatch({path:'/snapshot.jpg'}).res.statusCode,503)
+  await stop
+  av.pushFrame(jpeg)
+  await av.enable(14446)
+  const srv=mem.current()
+  assert.equal(srv.dispatch({path:'/snapshot.jpg'}).res.statusCode,503)
+  av.pushFrame(jpeg)
+  const mjpeg=srv.dispatch({path:'/video/mjpeg'}).res
+  av.setPaused(true)
+  assert.equal(mjpeg.destroyed,true)
+  assert.equal(srv.dispatch({path:'/video/mjpeg'}).res.statusCode,503)
+  av.pushFrame(jpeg)
+  av.setPaused(false)
+  assert.equal(srv.dispatch({path:'/snapshot.jpg'}).res.statusCode,503)
+})
+
+test('stopping during a delayed bind revokes both the pending listener and queued restart',async()=>{
+  const mem=memoryServerFactory()
+  const bound=Promise.withResolvers(),resume=Promise.withResolvers()
+  const av=createLocalAvBridge({serverFactory(handler){
+    const srv=mem.factory(handler),listen=srv.listen
+    srv.listen=async opts=>{bound.resolve();await resume.promise;listen(opts)}
+    return srv
+  }})
+  const first=av.enable(14444)
+  await bound.promise
+  const second=av.enable(14445),stop=av.stopStream()
+  const [a,b]=await Promise.all([first,second,stop])
+  resume.resolve()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(a.enabled,false)
+  assert.equal(b.enabled,false)
+  assert.equal(mem.servers.length,1)
+  assert.equal(mem.current().isListening(),false)
+})
+
+test('auto WAV derives its format from the first selected block when both microphones alternate',async t=>{
+  const mem=memoryServerFactory(),av=createLocalAvBridge({serverFactory:mem.factory})
+  t.after(()=>av.stopStream())
+  await av.enable()
+  const camera={source:'camera_mic',sampleRateHz:48000,channels:2,pcm:Buffer.from([1,0,2,0])}
+  const user={source:'user_mic',sampleRateHz:16000,channels:1,pcm:Buffer.from([3,0])}
+  av.pushAudio(camera)
+  av.pushAudio(user)
+  const wav=mem.current().dispatch({path:'/audio/wav'}).res
+  av.pushAudio(user)
+  assert.equal(wav.body().length,0)
+  assert.equal(wav.headers['x-audio-sample-rate'],undefined)
+  av.pushAudio(camera)
+  assert.equal(wav.body().readUInt32LE(24),48000)
+  assert.equal(wav.body().readUInt16LE(22),2)
+  assert.deepEqual(wav.body().subarray(44),camera.pcm)
+  assert.equal(wav.destroyed,false)
+  av.setPaused(true)
+  assert.equal(wav.destroyed,true)
+  assert.equal(av.status().audioRateHz,null)
+})
+
+test('timed-out local AV bind cannot become active after recovery',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const mem=memoryServerFactory()
+  let lateBind
+  const av=createLocalAvBridge({serverFactory(handler){
+    const srv=mem.factory(handler),listen=srv.listen
+    if(!lateBind) srv.listen=opts=>{lateBind=()=>listen(opts)}
+    return srv
+  }})
+  t.after(()=>av.stopStream())
+  const first=av.enable(14444)
+  await Promise.resolve()
+  t.mock.timers.tick(10001)
+  await assert.rejects(first,/无法启动/)
+  assert.equal(av.status().enabled,false)
+  await av.enable(14445)
+  lateBind()
+  await Promise.resolve()
+  assert.equal(mem.servers[0].isListening(),false)
+  assert.equal(av.status().port,14445)
+  assert.equal(mem.current().isListening(),true)
 })

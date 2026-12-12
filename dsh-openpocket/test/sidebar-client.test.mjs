@@ -12,12 +12,12 @@ function source(value){
   const subs=new Set()
   return {getSnapshot:()=>value,subscribe:f=>{subs.add(f);return ()=>subs.delete(f)},set(v){value=v;for(const f of subs)f()}}
 }
-function client({origin='dsh-app://app',local=true}={}){
+function client({origin='dsh-app://app',local=true,remoteBoot=false}={}){
   let module,definition,focused,expanded=false,cleanup
   const graph=[],calls=[],slots=new Map(),watches=new Map(),starts=new Map(),opens=[],closes=[]
   const generation=source({id:1}),mounted=source('first'),openTabs=source([{sessionId:'first',tabId:'files',kind:'files'}])
   const React={createElement:(type,props,...children)=>({type,props,children}),useSyncExternalStore:(_on,get)=>get()}
-  const window={location:new URL(origin),__ModuleLoader__:{load(reg){graph.push(reg.id);module=reg.factory(name=>{
+  const window={location:new URL(origin),...(remoteBoot?{__DSH_REMOTE_CHANNEL_BOOT__:{}}:{}),__ModuleLoader__:{load(reg){graph.push(reg.id);module=reg.factory(name=>{
     assert.equal(name,'react');return React
   })}}}
   runInNewContext(code,{window,URL,AbortController,AbortSignal,setTimeout,clearTimeout,Promise})
@@ -163,4 +163,38 @@ test('non-null connection generation rollover preserves the iframe while restart
   assert.equal(c.body('first').type,'iframe')
   assert.equal(c.body('first').props.src,privateUrl)
   await c.dispose()
+})
+
+test('paired dsh-remote-web-ui shell maps loopback panel URL to same-origin /remote/sidebar/openpocket prefix',async()=>{
+  const c=client({origin:'https://pair.example.invalid',local:true,remoteBoot:true})
+  c.watches.get('first')({action:'open',revision:1,url:privateUrl})
+  await later()
+  assert.equal(c.body('first').type,'iframe')
+  assert.equal(c.body('first').props.src,'/remote/sidebar/openpocket/p/'+'a'.repeat(64)+'/')
+  await c.dispose()
+})
+
+test('client surfaces openpocket/busy error message cleanly in sidebar status',async()=>{
+  const calls=[]
+  let module,definition,cleanup,slots=new Map()
+  const generation=source({id:1}),mounted=source('first'),openTabs=source([{sessionId:'first',tabId:'files',kind:'files'}])
+  const React={createElement:(type,props,...children)=>({type,props,children}),useSyncExternalStore:(_on,get)=>get()}
+  const window={location:new URL('dsh-app://app'),__ModuleLoader__:{load(reg){module=reg.factory(()=>React)}}}
+  runInNewContext(code,{window,URL,AbortController,AbortSignal,setTimeout,clearTimeout,Promise})
+  module.apply({
+    effect(install){cleanup=install()},
+    slots:{inject(_n,fn){return fn()},register({name},body){slots.set(name,body);return ()=>slots.delete(name)}},
+    sidebarRightTabs:{register(v){definition=v;return ()=>{definition=undefined}}},
+    sidebarRight:{openTabs,mounted,openTabIn(s,k){openTabs.set([...openTabs.getSnapshot(),{sessionId:s,kind:k,tabId:k+'/'+s}])},closeIn(){},isExpanded:()=>false,toggleExpanded(){},focus(){}},
+    connection:{isLoopback:true,generation,rpc:{async call(_ch,endpoint){
+      calls.push(endpoint)
+      if(endpoint==='openpocket/start')return {ok:false,error:{code:'openpocket/busy',message:'控制台正由另一个会话占用，请先关闭原会话的 OpenPocket 标签或运行 /pocket close。'}}
+      return new Promise(()=>{})
+    }}},
+  })
+  openTabs.set([...openTabs.getSnapshot(),{sessionId:'first',kind,tabId:kind+'/first'}])
+  await later();await later()
+  const tree=slots.get('sidebar.right.pane.tab')({sessionId:'first',useTabInfo:()=>({tab:{actions:{close(){}}}}) })
+  assert.match(JSON.stringify(tree),/控制台正由另一个会话占用/)
+  await cleanup()
 })
