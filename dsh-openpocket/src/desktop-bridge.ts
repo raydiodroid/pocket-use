@@ -128,6 +128,7 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
       return
     }
     if (e.name === 'datagram' && age > 250) return
+    if (e.name === 'lifecycle' && d.type === 'link' && d.link === 'ble' && d.connected === false) connected = false
     if (['frame','camera','mic'].includes(e.name)) enqueue(e)
     else dispatch(e)
   })

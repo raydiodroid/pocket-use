@@ -271,15 +271,19 @@ test('manualJoystick reports async limit faults and soft-boundary notices, and S
     { execute: true, confirmRisk: true, controlRoute: 'sta', delayMs: 0, jitterMs: 0 })
   t.after(() => app.stop(false))
 
-  // Soft-boundary near +58° publishes a friendly soft-boundary notice.
+  // Soft-boundary near +58° publishes a friendly soft-boundary notice, and releasing stick does NOT clobber it.
   peer.sendFrame(pose(1, { yaw: 57.5 }), 1)
   app.manualJoystick(-1, 0) // UI -x => +yaw (left toward +58°)
   await tick(40)
   peer.sendFrame(pose(2, { yaw: 57.5 }), 2)
   await tick(20)
   assert.ok(views.some(v => /已到达行程边界/.test(v.gimbalNotice || '')), 'expected soft-boundary gimbalNotice')
-
-  // Hardware limit flag mid-joystick-motion triggers onEnd fault notice.
+  fake.action('steerStop')
+  await tick(20)
+  assert.match(views.at(-1)?.gimbalNotice || '', /已到达行程边界/)
+  // Re-engaging joystick at +57.5° and hitting hardware limit mid-motion triggers onEnd fault notice.
+  app.manualJoystick(-1, 0)
+  await tick(20)
   peer.sendFrame(pose(3, { yaw: 58.0, flags: 0x04 }), 3)
   await tick(20)
   assert.ok(views.some(v => /已到达.*限位/.test(v.gimbalNotice || '')), 'expected hardware limit gimbalNotice')

@@ -1641,7 +1641,7 @@ test('multi-step move retries 0xD7 BUSY and rejects zero-travel settle', async (
   }
 })
 
-test('04/0C soft-boundary detection notifies near travel end and clears on reverse', async t => {
+test('04/0C soft-boundary detection latches until escape and catches outer-zone firmware soft-stops', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
   let at = 1000
   t.mock.method(performance, 'now', () => at)
@@ -1650,7 +1650,7 @@ test('04/0C soft-boundary detection notifies near travel end and clears on rever
   a.setTime(at)
   await a.session.gimbalSettings({ rotationSpeedDegPerSec: 60, steerCurve: 'linear' }, forever())
 
-  // Soft-boundary detection near +58° left end-of-travel (without hardware limit bit set).
+  // 1) Direct end-zone soft-boundary near +58° left stop.
   a.push(at, 57.2)
   a.session.manualSteer(1, 0, undefined, info => softEvents.push(info))
   await drain()
@@ -1660,11 +1660,39 @@ test('04/0C soft-boundary detection notifies near travel end and clears on rever
   assert.equal(softEvents.length, 1)
   assert.deepEqual(softEvents[0].axes, ['yaw'])
 
-  // Reversing direction clears softLimitAxes immediately.
-  a.session.manualSteer(-1, 0, undefined, info => softEvents.push(info))
+  // Releasing stick keeps softLimitAxes latched while parked at +57.2°, and returns it on SteerSummary.
+  const stopSummary = a.session.stopSteer()
+  assert.deepEqual(stopSummary?.softLimitAxes, ['yaw'])
+  assert.deepEqual(a.session.status().softLimitAxes, ['yaw'])
+  await drain()
+  a.accept()
+  await drain()
+
+  // Moving >= 2° away from +57.2° while idle clears the latched soft-boundary cleanly.
+  at += 80
+  a.push(at, 55.0)
+  assert.equal(a.session.status().softLimitAxes, undefined)
+
+  // 2) Outer-zone pitch firmware soft-stop (e.g. portrait tilt stopping at +70°, well before +120°).
+  at += 80
+  a.push(at, 0, { pitch: 70 })
+  a.session.manualSteer(0, 1, undefined, info => softEvents.push(info))
+  await drain()
+  for (let i = 1; i <= 5; i++) {
+    at += 100
+    a.push(at, 0, { pitch: 70 })
+    if (i % 2 === 0) a.session.manualSteer(0, 1, undefined, info => softEvents.push(info))
+    t.mock.timers.tick(100)
+    await drain()
+  }
+  assert.deepEqual(a.session.status().softLimitAxes, ['pitch'])
+  assert.equal(softEvents.at(-1)?.axes.join(','), 'pitch')
+
+  // Reversing pitch clears softLimitAxes immediately.
+  a.session.manualSteer(0, -1, undefined, info => softEvents.push(info))
   await drain()
   at += 50
-  a.push(at, 54.0)
+  a.push(at, 0, { pitch: 67 })
   assert.equal(a.session.status().softLimitAxes, undefined)
   a.session.stopSteer()
   a.session.dispose()

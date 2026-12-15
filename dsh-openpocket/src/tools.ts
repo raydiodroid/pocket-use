@@ -104,6 +104,7 @@ export interface SteerSummary {
   dYawRel: number
   dI16At20?: number
   fault?: GimbalFault
+  softLimitAxes?: readonly GimbalLimitAxis[]
 }
 
 function displayAttitude(attitude: Pose) {
@@ -219,6 +220,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   let activeInitialLimits = { yaw: false, pitch: false, roll: false, any: false }
   let activeLimitCtx: { origin: Pose; requested?: { yawDeg: number; pitchDeg: number; rollDeg: number } } | undefined
   let softLimitAxes: GimbalLimitAxis[] = []
+  let softLimitLatch: Partial<Record<'yaw' | 'pitch', { atDeg: number; dir: 1 | -1 }>> = {}
   const pendingControls = new Map<string, (reply: { status: number | undefined; payload: Uint8Array }) => void>()
   let lastEmittedDeviceKey = ''
   let lastDevicePose: Pose | undefined
@@ -259,6 +261,26 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
         pitchDeg: levelPitchDeg(p),
       })
     }
+  }
+  function clearSoftLimits() {
+    softLimitLatch = {}
+    setSoftLimits([])
+  }
+  function reconcileSoftLimitLatch(p: Pose) {
+    if (!softLimitLatch.yaw && !softLimitLatch.pitch) return
+    if (p.limit) { clearSoftLimits(); return }
+    const yawRel = normalizeYawTravel(p.yawRelativeDeg)
+    const pitchVal = levelPitchDeg(p)
+    if (softLimitLatch.yaw && (yawRel - softLimitLatch.yaw.atDeg) * -softLimitLatch.yaw.dir >= 2.0) {
+      delete softLimitLatch.yaw
+    }
+    if (softLimitLatch.pitch && (pitchVal - softLimitLatch.pitch.atDeg) * -softLimitLatch.pitch.dir >= 2.0) {
+      delete softLimitLatch.pitch
+    }
+    const next: GimbalLimitAxis[] = []
+    if (softLimitLatch.yaw) next.push('yaw')
+    if (softLimitLatch.pitch) next.push('pitch')
+    setSoftLimits(next)
   }
 
   function presetPosesSnapshot(): Partial<Record<PresetSlot, PresetPose>> | undefined {
@@ -415,7 +437,8 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     const s = steer
     if (!s) return null
     steer = undefined
-    setSoftLimits([])
+    if (fault) clearSoftLimits()
+    const latchedSoft = !fault && softLimitAxes.length ? [...softLimitAxes] : undefined
     if (s.timer !== undefined) clearTimeout(s.timer)
     clearTimeout(s.watchdog)
     s.controller.abort(fault)
@@ -443,6 +466,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
       steps: s.steps, acked: s.acked, busy: s.busy, ms, dYawRel,
       ...(dI16At20 !== undefined ? { dI16At20 } : {}),
       ...(fault ? { fault } : {}),
+      ...(latchedSoft ? { softLimitAxes: latchedSoft } : {}),
     }
     if (!silent) s.onEnd?.(summary)
     return summary
@@ -480,6 +504,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     if (lifetime.signal.aborted) return
     const wasMoving = Boolean(active || steer)
     clearTrackingTimer()
+    clearSoftLimits()
     lifetime.abort(reason)
     active?.abort(reason)
     if (steer) endSteer(reason instanceof GimbalFault ? reason : undefined, true)
@@ -545,40 +570,58 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
             if (steer && !steer.centering) {
               const yawRel = normalizeYawTravel(pose.yawRelativeDeg)
               const pitchVal = levelPitchDeg(pose)
-              const nextSoft: GimbalLimitAxis[] = []
-              // Direct boundary zone or firmware soft-stop stall within 8° of physical travel end.
-              if (steer.yawDps > 0 && yawRel >= motionLimits.maxTargetYawDeg - 1.5) nextSoft.push('yaw')
-              else if (steer.yawDps < 0 && yawRel <= motionLimits.minTargetYawDeg + 1.5) nextSoft.push('yaw')
-              else if (Math.abs(steer.yawDps) >= 8 && (
-                (steer.yawDps > 0 && yawRel >= motionLimits.maxTargetYawDeg - 8) ||
-                (steer.yawDps < 0 && yawRel <= motionLimits.minTargetYawDeg + 8)
+              if (softLimitLatch.yaw && (steer.yawDps * softLimitLatch.yaw.dir < 0 ||
+                  (yawRel - softLimitLatch.yaw.atDeg) * -softLimitLatch.yaw.dir >= 2.0)) {
+                delete softLimitLatch.yaw
+              }
+              if (softLimitLatch.pitch && (steer.pitchDps * softLimitLatch.pitch.dir < 0 ||
+                  (pitchVal - softLimitLatch.pitch.atDeg) * -softLimitLatch.pitch.dir >= 2.0)) {
+                delete softLimitLatch.pitch
+              }
+              // Direct endpoint band (1.5°) or active stall against firmware soft-stop in outer travel zone.
+              let yawSoftDir: 1 | -1 | 0 = 0
+              if (steer.yawDps > 0 && yawRel >= motionLimits.maxTargetYawDeg - 1.5) yawSoftDir = 1
+              else if (steer.yawDps < 0 && yawRel <= motionLimits.minTargetYawDeg + 1.5) yawSoftDir = -1
+              else if (steer.steps > 0 && Math.abs(steer.yawDps) >= 8 && (
+                (steer.yawDps > 0 && yawRel >= 40) ||
+                (steer.yawDps < 0 && yawRel <= -215)
               )) {
-                const dir = Math.sign(steer.yawDps)
+                const dir: 1 | -1 = steer.yawDps > 0 ? 1 : -1
                 if (!steer.stallYaw || steer.stallYaw.dir !== dir || (yawRel - steer.stallYaw.deg) * dir >= 0.4) {
                   steer.stallYaw = { sinceMs: pose.atMs, deg: yawRel, dir }
-                } else if (pose.atMs - steer.stallYaw.sinceMs >= 260) {
-                  nextSoft.push('yaw')
+                } else if (pose.atMs - steer.stallYaw.sinceMs >= 350) {
+                  yawSoftDir = dir
                 }
               } else {
                 steer.stallYaw = undefined
               }
-              if (steer.pitchDps > 0 && pitchVal >= motionLimits.maxTargetPitchDeg - 1.5) nextSoft.push('pitch')
-              else if (steer.pitchDps < 0 && pitchVal <= motionLimits.minTargetPitchDeg + 1.5) nextSoft.push('pitch')
-              else if (Math.abs(steer.pitchDps) >= 8 && (
-                (steer.pitchDps > 0 && pitchVal >= motionLimits.maxTargetPitchDeg - 8) ||
-                (steer.pitchDps < 0 && pitchVal <= motionLimits.minTargetPitchDeg + 8)
+              if (yawSoftDir !== 0) softLimitLatch.yaw = { atDeg: yawRel, dir: yawSoftDir }
+
+              let pitchSoftDir: 1 | -1 | 0 = 0
+              if (steer.pitchDps > 0 && pitchVal >= motionLimits.maxTargetPitchDeg - 1.5) pitchSoftDir = 1
+              else if (steer.pitchDps < 0 && pitchVal <= motionLimits.minTargetPitchDeg + 1.5) pitchSoftDir = -1
+              else if (steer.steps > 0 && Math.abs(steer.pitchDps) >= 8 && (
+                (steer.pitchDps > 0 && pitchVal >= 55) ||
+                (steer.pitchDps < 0 && pitchVal <= -45)
               )) {
-                const dir = Math.sign(steer.pitchDps)
+                const dir: 1 | -1 = steer.pitchDps > 0 ? 1 : -1
                 if (!steer.stallPitch || steer.stallPitch.dir !== dir || (pitchVal - steer.stallPitch.deg) * dir >= 0.4) {
                   steer.stallPitch = { sinceMs: pose.atMs, deg: pitchVal, dir }
-                } else if (pose.atMs - steer.stallPitch.sinceMs >= 260) {
-                  nextSoft.push('pitch')
+                } else if (pose.atMs - steer.stallPitch.sinceMs >= 350) {
+                  pitchSoftDir = dir
                 }
               } else {
                 steer.stallPitch = undefined
               }
+              if (pitchSoftDir !== 0) softLimitLatch.pitch = { atDeg: pitchVal, dir: pitchSoftDir }
+
+              const nextSoft: GimbalLimitAxis[] = []
+              if (softLimitLatch.yaw) nextSoft.push('yaw')
+              if (softLimitLatch.pitch) nextSoft.push('pitch')
               setSoftLimits(nextSoft, steer.onSoftLimit, pose)
             }
+          } else {
+            reconcileSoftLimitLatch(pose)
           }
           onPose?.(pose)
           continue
@@ -799,6 +842,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     const controller = new AbortController()
     const combined = AbortSignal.any([signal, controller.signal, lifetime.signal])
     active = controller
+    clearSoftLimits()
     resetInitialLimits(origin)
     activeLimitCtx = {
       origin,
@@ -897,8 +941,8 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
         level: 'info', category: 'gimbal', event: 'gimbal.settled',
         fields: {
           source, route, cmd: cmdHex, seq: seqHex, ms: Math.round(performance.now() - wallStart),
-          endYawRel: endPose.yawRelativeDeg, endPitch: endPose.pitchDeg,
-          dYawRel: Math.round((endPose.yawRelativeDeg - origin.yawRelativeDeg) * 10) / 10,
+          endYawRel: Math.round(normalizeYawTravel(endPose.yawRelativeDeg) * 10) / 10, endPitch: endPose.pitchDeg,
+          dYawRel: Math.round(yawDeltaWithinTravel(endPose.yawRelativeDeg, origin.yawRelativeDeg) * 10) / 10,
           dPitch: Math.round((endPose.pitchDeg - origin.pitchDeg) * 10) / 10,
           ...(endPose.i16At20Deg !== undefined && origin.i16At20Deg !== undefined
             ? { endI16At20: endPose.i16At20Deg, dI16At20: Math.round((endPose.i16At20Deg - origin.i16At20Deg) * 10) / 10 }
@@ -1408,6 +1452,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     const controller = new AbortController()
     const combined = AbortSignal.any([signal, controller.signal, lifetime.signal, AbortSignal.timeout(opts.timeoutMs)])
     active = controller
+    clearSoftLimits()
     resetInitialLimits(origin)
     activeLimitCtx = { origin, ...(opts.requested ? { requested: opts.requested } : {}) }
     lastWriteMs = now
@@ -2218,7 +2263,7 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
         : 45000
       const absTimeoutMs = Math.min(90000, Math.max(35000, estAbsMs))
       return runExclusiveMotion({ timeoutMs: absTimeoutMs, enforceThrottle: true }, signal, async (_c, combined, origin) => {
-        const goalYaw = target.yawRelativeDeg ?? Math.round(origin.yawRelativeDeg * 10) / 10
+        const goalYaw = target.yawRelativeDeg ?? Math.round(normalizeYawTravel(origin.yawRelativeDeg) * 10) / 10
         const goalPitch = target.pitchDeg ?? levelPitchDeg(origin)
         const goalRoll = target.rollDeg
         const dY = yawDeltaWithinTravel(goalYaw, origin.yawRelativeDeg)

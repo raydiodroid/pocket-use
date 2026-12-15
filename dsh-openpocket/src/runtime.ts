@@ -530,9 +530,11 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         try {
           raw.manualSteer(y, p, summary => {
             if (!active) return
-            publishGimbalNotice(summary.fault
-              ? manualFailure(summary.fault, {kind:'gimbalVelocity', yawDps:y, pitchDps:p, enable:true}, route)
-              : '已请求停止云台。')
+            if (summary.fault) {
+              publishGimbalNotice(manualFailure(summary.fault, {kind:'gimbalVelocity', yawDps:y, pitchDps:p, enable:true}, route))
+            } else if (!summary.softLimitAxes?.length) {
+              publishGimbalNotice('已请求停止云台。')
+            }
           }, info => { publishGimbalNotice(formatSoftLimitNotice(info)) })
         } catch (error) {
           publishGimbalNotice(manualFailure(error, {kind:'gimbalVelocity', yawDps:y, pitchDps:p, enable:true}, route))
@@ -541,7 +543,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       }
       if (action === 'steerStop') {
         const summary = raw.stopSteer()
-        if (summary) publishGimbalNotice('已请求停止云台。')
+        if (summary && !summary.softLimitAxes?.length) publishGimbalNotice('已请求停止云台。')
         return
       }
       render()
