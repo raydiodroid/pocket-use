@@ -282,6 +282,42 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
     if (softLimitLatch.pitch) next.push('pitch')
     setSoftLimits(next)
   }
+  function updateAxisSoftLimit(
+    s: NonNullable<typeof steer>,
+    p: Pose,
+    cfg: {
+      axis: 'yaw' | 'pitch'
+      dps: number
+      deg: number
+      minEnd: number
+      maxEnd: number
+      minOuter: number
+      maxOuter: number
+      stallKey: 'stallYaw' | 'stallPitch'
+    },
+  ) {
+    const latched = softLimitLatch[cfg.axis]
+    if (latched && (cfg.dps * latched.dir < 0 || (cfg.deg - latched.atDeg) * -latched.dir >= 2.0)) {
+      delete softLimitLatch[cfg.axis]
+    }
+    // Direct endpoint band (1.5°) or active stall against firmware soft-stop in outer travel zone.
+    let dir: 1 | -1 | 0 = 0
+    if (cfg.dps > 0 && cfg.deg >= cfg.maxEnd - 1.5) dir = 1
+    else if (cfg.dps < 0 && cfg.deg <= cfg.minEnd + 1.5) dir = -1
+    else if (s.steps > 0 && Math.abs(cfg.dps) >= 8 &&
+        ((cfg.dps > 0 && cfg.deg >= cfg.maxOuter) || (cfg.dps < 0 && cfg.deg <= cfg.minOuter))) {
+      const pushDir: 1 | -1 = cfg.dps > 0 ? 1 : -1
+      const prev = s[cfg.stallKey]
+      if (!prev || prev.dir !== pushDir || (cfg.deg - prev.deg) * pushDir >= 0.4) {
+        s[cfg.stallKey] = { sinceMs: p.atMs, deg: cfg.deg, dir: pushDir }
+      } else if (p.atMs - prev.sinceMs >= 350) {
+        dir = pushDir
+      }
+    } else {
+      s[cfg.stallKey] = undefined
+    }
+    if (dir !== 0) softLimitLatch[cfg.axis] = { atDeg: cfg.deg, dir }
+  }
 
   function presetPosesSnapshot(): Partial<Record<PresetSlot, PresetPose>> | undefined {
     if (!presets.size) return undefined
@@ -568,53 +604,16 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
               }
             }
             if (steer && !steer.centering) {
-              const yawRel = normalizeYawTravel(pose.yawRelativeDeg)
-              const pitchVal = levelPitchDeg(pose)
-              if (softLimitLatch.yaw && (steer.yawDps * softLimitLatch.yaw.dir < 0 ||
-                  (yawRel - softLimitLatch.yaw.atDeg) * -softLimitLatch.yaw.dir >= 2.0)) {
-                delete softLimitLatch.yaw
-              }
-              if (softLimitLatch.pitch && (steer.pitchDps * softLimitLatch.pitch.dir < 0 ||
-                  (pitchVal - softLimitLatch.pitch.atDeg) * -softLimitLatch.pitch.dir >= 2.0)) {
-                delete softLimitLatch.pitch
-              }
-              // Direct endpoint band (1.5°) or active stall against firmware soft-stop in outer travel zone.
-              let yawSoftDir: 1 | -1 | 0 = 0
-              if (steer.yawDps > 0 && yawRel >= motionLimits.maxTargetYawDeg - 1.5) yawSoftDir = 1
-              else if (steer.yawDps < 0 && yawRel <= motionLimits.minTargetYawDeg + 1.5) yawSoftDir = -1
-              else if (steer.steps > 0 && Math.abs(steer.yawDps) >= 8 && (
-                (steer.yawDps > 0 && yawRel >= 40) ||
-                (steer.yawDps < 0 && yawRel <= -215)
-              )) {
-                const dir: 1 | -1 = steer.yawDps > 0 ? 1 : -1
-                if (!steer.stallYaw || steer.stallYaw.dir !== dir || (yawRel - steer.stallYaw.deg) * dir >= 0.4) {
-                  steer.stallYaw = { sinceMs: pose.atMs, deg: yawRel, dir }
-                } else if (pose.atMs - steer.stallYaw.sinceMs >= 350) {
-                  yawSoftDir = dir
-                }
-              } else {
-                steer.stallYaw = undefined
-              }
-              if (yawSoftDir !== 0) softLimitLatch.yaw = { atDeg: yawRel, dir: yawSoftDir }
-
-              let pitchSoftDir: 1 | -1 | 0 = 0
-              if (steer.pitchDps > 0 && pitchVal >= motionLimits.maxTargetPitchDeg - 1.5) pitchSoftDir = 1
-              else if (steer.pitchDps < 0 && pitchVal <= motionLimits.minTargetPitchDeg + 1.5) pitchSoftDir = -1
-              else if (steer.steps > 0 && Math.abs(steer.pitchDps) >= 8 && (
-                (steer.pitchDps > 0 && pitchVal >= 55) ||
-                (steer.pitchDps < 0 && pitchVal <= -45)
-              )) {
-                const dir: 1 | -1 = steer.pitchDps > 0 ? 1 : -1
-                if (!steer.stallPitch || steer.stallPitch.dir !== dir || (pitchVal - steer.stallPitch.deg) * dir >= 0.4) {
-                  steer.stallPitch = { sinceMs: pose.atMs, deg: pitchVal, dir }
-                } else if (pose.atMs - steer.stallPitch.sinceMs >= 350) {
-                  pitchSoftDir = dir
-                }
-              } else {
-                steer.stallPitch = undefined
-              }
-              if (pitchSoftDir !== 0) softLimitLatch.pitch = { atDeg: pitchVal, dir: pitchSoftDir }
-
+              updateAxisSoftLimit(steer, pose, {
+                axis: 'yaw', dps: steer.yawDps, deg: normalizeYawTravel(pose.yawRelativeDeg),
+                minEnd: motionLimits.minTargetYawDeg, maxEnd: motionLimits.maxTargetYawDeg,
+                minOuter: -215, maxOuter: 40, stallKey: 'stallYaw',
+              })
+              updateAxisSoftLimit(steer, pose, {
+                axis: 'pitch', dps: steer.pitchDps, deg: levelPitchDeg(pose),
+                minEnd: motionLimits.minTargetPitchDeg, maxEnd: motionLimits.maxTargetPitchDeg,
+                minOuter: -45, maxOuter: 55, stallKey: 'stallPitch',
+              })
               const nextSoft: GimbalLimitAxis[] = []
               if (softLimitLatch.yaw) nextSoft.push('yaw')
               if (softLimitLatch.pitch) nextSoft.push('pitch')

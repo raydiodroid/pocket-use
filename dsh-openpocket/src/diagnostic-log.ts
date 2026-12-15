@@ -94,7 +94,7 @@ function sanitizeRuntime(base: DiagnosticRuntime, patch: Partial<DiagnosticRunti
   })
 }
 
-export function formatTimeShort(iso: string): string {
+function formatTimeShort(iso: string): string {
   const match = /T(\d{2}:\d{2}:\d{2}(?:\.\d{3})?)/.exec(iso)
   return match ? match[1] : iso
 }
@@ -108,7 +108,7 @@ export function formatEntryLine(entry: DiagnosticEntry): string {
   return parts.length ? head + ' ' + parts.join(' ') : head
 }
 
-export function formatDiagnosticsText(runtime: DiagnosticRuntime, entries: readonly DiagnosticEntry[]): string {
+function formatDiagnosticsText(runtime: DiagnosticRuntime, entries: readonly DiagnosticEntry[]): string {
   const helper = runtime.helperReady === undefined ? 'unknown'
     : runtime.helperReady ? 'ready' + (runtime.helperMtime ? '@' + runtime.helperMtime : '') : 'missing'
   const header = `# OpenPocket Diagnostics | v${runtime.version} | build=${runtime.buildTag} | pid=${runtime.pid ?? 'n/a'} | started=${runtime.startedAt} | helper=${helper}`

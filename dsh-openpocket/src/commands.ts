@@ -53,10 +53,6 @@ export const defaultSteerCurve: GimbalSteerCurve = 'progressive'
 export const gimbalRotationPresets: Readonly<Record<GimbalRotationPreset, number>> = Object.freeze({
   slow: 30, normal: 60, fast: 90, turbo: 120,
 })
-/** Live-calibrated on Pocket 3 (01.07.05.01, yaw raw 250..3000 & pitch ±1000): 04/0C wire speed units
- *  scale linearly at ~21.6 int16 units per 1.0 deg/s physical angular rate (120 deg/s => 2592 wire units). */
-export const gimbalVelocityWireUnitsPerDps = 21.6
-export const gimbalVelocityMaxWire = 2592
 
 export function validateRotationSpeed(value: unknown, label = 'rotationSpeedDegPerSec'): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -884,7 +880,7 @@ export function parseAeLockReply(payload: Uint8Array): boolean | null {
 }
 
 /** Parse 02/8E keyed parameter GET reply: [status=00, op, count, pidLo, pidHi, len, value...]. */
-export function parseCameraParamReply(payload: Uint8Array, expectedPid: 0x000f | 0x003b): Uint8Array | null {
+function parseCameraParamReply(payload: Uint8Array, expectedPid: 0x000f | 0x003b): Uint8Array | null {
   if (payload.length < 6 || payload[0] !== 0) return null
   for (let i = 1; i <= payload.length - 4; i++) {
     const pid = payload[i] | (payload[i + 1] << 8)

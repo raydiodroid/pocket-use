@@ -5,7 +5,7 @@ type RpcHandler = (endpoint:string, payload:unknown, signal:AbortSignal)=>Promis
 export interface SidebarConnection {
   fetch:{register(route:{path:string; methods:['POST']; requestBody:'buffered'; fetch(req:Request):Promise<Response>}):()=>Promise<void>}
 }
-export const sidebarEndpoints = new Set(['openpocket/watch','openpocket/start','openpocket/release'])
+const sidebarEndpoints = new Set(['openpocket/watch','openpocket/start','openpocket/release'])
 
 export function createSidebarRelay() {
   interface Seat {

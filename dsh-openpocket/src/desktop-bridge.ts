@@ -32,7 +32,7 @@ export function checkSelection(s: BridgeSelection) {
     throw new Error('Select a device and explicitly enable this bridge.')
   validateStreamConfig({receiver:s.localAddress, resolution:'480p', ssid:'validation',password:''})
 }
-export function packBytes(bytes: Uint8Array) {
+function packBytes(bytes: Uint8Array) {
   let out = ''
   for (let i=0;i<bytes.length;i+=8192) out += String.fromCharCode(...bytes.subarray(i,i+8192))
   return btoa(out)

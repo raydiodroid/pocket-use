@@ -160,18 +160,6 @@ export function yawDeltaWithinTravel(targetYawRel: number, currentYawRel: number
   return normalizeYawTravel(targetYawRel) - normalizeYawTravel(currentYawRel)
 }
 
-// On Pocket 3 (01.07.05.01), 04/05 payload[6] bit 1 stays 0 even when actively
-// stabilizing during livestream. Enforce real fault bits (blocked/limit/resetting)
-// plus ACK and post-motion 04/05 displacement verification instead.
-export function unsafePose(p: Pose) {
-  return p.blocked || p.limit
-}
-
-export function poseFault(p: Pose) {
-  if (p.blocked) return new GimbalFault('blocked')
-  if (p.limit) return makeLimitFault(p)
-}
-
 /** Check whether starting `command` from `p` is blocked or pushing further into an active axis limit.
  * Escaping an active limit (recenter, or moving opposite the limit edge) is permitted so the gimbal never traps. */
 export function motionPoseFault(p: Pose, command: Motion): GimbalFault | undefined {

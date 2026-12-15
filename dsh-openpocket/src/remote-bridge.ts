@@ -306,7 +306,7 @@ export async function connectBridgeWire(wire:Wire,token:string,signal:AbortSigna
 }
 
 /** A connected WebSocket adapted without a third-party library. */
-export function webSocketWire(socket: WebSocket):Wire {
+function webSocketWire(socket: WebSocket):Wire {
   return {send(s){if(socket.readyState!==1||socket.bufferedAmount>maximum)throw fail();socket.send(s)},
     receive(fn,closed){
       const incoming=(e:MessageEvent)=>{if(typeof e.data==='string')fn(e.data);else closed()}
