@@ -22,8 +22,12 @@ import type { PanelOptions, PanelProgress } from './ui-server.js'
 import { prepareVisionInput, selectVisionFrames } from './vision.js'
 import type { VisionEndpoint } from './vision.js'
 
-export interface PluginConfig {
-  helperPath?: string
+import { platformFields, validatePlatformConfig } from './platform-config.js'
+import type { PlatformConfig } from './platform-config.js'
+export { validateWindowsPaths } from './platform-config.js'
+export type { WindowsPaths } from './platform-config.js'
+
+export interface PluginConfig extends PlatformConfig {
   speech?: OpenAICompatibleSpeechConfig
   vision?: VisionEndpoint & {baseUrl: string}
   controlRoute?: 'ble'|'sta'
@@ -55,6 +59,7 @@ export interface HostContext extends CordisSessionContext {
 type Activate = DeviceConsent & {sessionId: string; signal?: AbortSignal}
 export type StartOptions = Activate & Omit<StreamConfig,'resolution'> & {deviceId: string; resolution?: '480p'|'720p'|'1080p'}
 export interface ConnectionHooks {
+  autoPublisher?: boolean
   controlRoute: 'ble'|'sta'
   localConsole: boolean
   frameDelayMs?: number
@@ -79,9 +84,8 @@ function fields(value: unknown, allowed: readonly string[]) {
 }
 function required(value: unknown) { return typeof value === 'string' && value.trim().length > 0 }
 export function validatePluginConfig(config: PluginConfig) {
-  fields(config, ['helperPath','speech','vision','controlRoute','input','profile','sessionScope','delayMs','jitterMs','watchOptions'])
-  if (config.helperPath !== undefined && (typeof config.helperPath !== 'string' ||
-      !config.helperPath.startsWith('/') || config.helperPath.includes('\0'))) throw Error('Expected an absolute Mac helper path.')
+  fields(config, [...platformFields,'speech','vision','controlRoute','input','profile','sessionScope','delayMs','jitterMs','watchOptions'])
+  validatePlatformConfig(config)
   if (!['ble','sta'].includes(config.controlRoute ?? 'ble') || !['camera_mic','user_mic','both'].includes(config.input ?? 'camera_mic')
     || !['480p','720p','1080p'].includes(config.profile ?? '480p')
     || !['bound','shared'].includes(config.sessionScope ?? 'bound')
@@ -297,10 +301,17 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             }
             for (const fn of off.splice(0)) fn()
           } else {
+            // A stream already present during BLE setup cannot belong to our start request.
+            let startIssued=false
             offStartupLifecycle=bridge.lifecycle.onEvent(e => {
               if (e.epoch === startingEpoch && e.type==='rtmpPhase') {
                 diagnostics.record(e.phase==='failed'?'error':'info', 'rtmp', 'rtmp.phase',
                   {phase:e.phase, ...(e.phase==='failed' && e.code ? {code:e.code} : {})})
+                if(gui?.autoPublisher && !startIssued && e.phase!=='failed' && !terminal) {
+                  terminal=new StartupError('RTMP_EARLY')
+                  owner.abort.abort()
+                  return
+                }
                 if(e.phase==='tcp') reception.tcp=true
                 if(e.phase==='published') {reception.tcp=true;reception.published=true}
                 if(e.phase==='failed' && !terminal) {
@@ -367,6 +378,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             gui?.progress('arming')
             live = createLivestream(link, phase=>{
               if (!gui || signal.aborted) return
+              if (phase==='starting') startIssued=true
               if (phase==='registering') gui.progress('pair-request')
               if (phase==='entering') gui.progress('entering')
               if (phase==='starting') gui.progress('starting')
@@ -405,7 +417,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           const signal = AbortSignal.any([caller, privacyAbort.signal])
           function check() {
             if (privacyPaused || startEpoch !== privacyEpoch)
-              throw new Error('宿主隐私暂停已取消本次画面请求。')
+              throw new Error('隐私暂停已取消本次画面请求。')
             signal.throwIfAborted()
           }
           check()
@@ -428,6 +440,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         }
         const stream = live
         let meterAt=-Infinity
+        let displayedPose: Status['attitude'] = null
         let poseTimer: ReturnType<typeof setTimeout> | undefined, meterTimer: ReturnType<typeof setTimeout> | undefined
         if (gui) off.push(() => { clearTimeout(meterTimer); clearTimeout(poseTimer) })
         const handleGuiAudio = (chunk: PcmChunk) => {
@@ -441,14 +454,10 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           meterTimer = setTimeout(() => panel.telemetry({ dbfs: null }), 1000)
         }
         failureCode=route==='sta'?'STA_CONTROL':'SESSION_START'
-        ownedByRuntime=true
         mounted=await mountPocket({...bridge,display},link,media,{
-          emit(type,value) {
-            if (type === 'input' && value && typeof value === 'object' && 'pcm' in value) {
-              handleGuiAudio(value as PcmChunk)
-            }
-            ctx.emit?.('openpocket/audio-'+type,value)
-          },
+          onOwned(){ ownedByRuntime=true },
+          cameraInput: gui ? handleGuiAudio : undefined,
+          emit(type,value) { ctx.emit?.('openpocket/audio-'+type,value) },
           reply(source,transcript,s) { return conversation.reply([{type:'text',text:'['+source+'] '+transcript}],s) },
           async wake(frames,caller) {
             const {signal, check, attach} = beginImageOperation(caller)
@@ -523,9 +532,19 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             model:platform.acceptsImages(owner.id)?'image':vision?'vl-fallback':'text',
             attitude:null,batteryPercent:null,temperatureC:null,overheat:null}),
           attitudeChanged:gui ? attitude=>{
-            panel.telemetry({attitude})
+            // Stationary 04/05 pushes renew the stale-reading deadline even
+            // when all displayed fields are unchanged.
+            if (!displayedPose || displayedPose.yawDeg!==attitude.yawDeg ||
+                displayedPose.pitchDeg!==attitude.pitchDeg || displayedPose.rollDeg!==attitude.rollDeg ||
+                displayedPose.blocked!==attitude.blocked || displayedPose.limit!==attitude.limit) {
+              displayedPose=attitude
+              panel.telemetry({attitude})
+            }
             clearTimeout(poseTimer)
-            poseTimer=setTimeout(()=>panel.telemetry({attitude:null}),motionLimits.telemetryAgeMs)
+            poseTimer=setTimeout(()=>{
+              displayedPose=null
+              panel.telemetry({attitude:null})
+            },motionLimits.telemetryAgeMs)
           } : undefined,
           deviceTelemetryChanged:gui ? device=>{
             panel.telemetry({device})
@@ -559,7 +578,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
                 return { applied: res.applied, status: res.status }
               }
               if ('joystick' in req) {
-                const moving = mounted!.manualJoystick(req.joystick.x, req.joystick.y)
+                const moving = mounted!.manualJoystick(req.joystick.x, req.joystick.y, s)
                 return { applied: [moving ? 'joystick=steer' : 'joystick=stop'], status: mounted!.session.status() }
               }
               return mounted!.manualSettings(req.input, s)

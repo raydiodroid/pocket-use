@@ -28,6 +28,17 @@ export type StreamState = 'idle' | 'registering' | 'pairing' | 'entering' | 'joi
 const text = new TextEncoder()
 const b = Uint8Array.of.bind(Uint8Array)
 const register = b(65, 80, 80, 0, 0, 0, 0, 0, 2, ...new Uint8Array(8), 2, 8, ...new Uint8Array(11))
+// Preserve the original API defaults when a caller omits the target. The
+// workbench sends an explicit rate and can recommend a different preset.
+const defaultBitrateKbps: Record<StreamResolution, number> = { '480p': 1500, '720p': 2000, '1080p': 4000 }
+function targetBitrateKbps(c: StreamConfig): number {
+  return c.bitrateKbps === undefined ? defaultBitrateKbps[c.resolution] : c.bitrateKbps
+}
+
+export function validBitrateKbps(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1000 && value <= 20000
+}
+
 function stringField(value: string, limit = 255) {
   if (typeof value !== 'string') throw new Error('Invalid string field')
   const raw = text.encode(value)
@@ -42,10 +53,8 @@ export function validateStreamConfig(c: StreamConfig): void {
   const [a, n] = address.map(Number)
   if (!(a === 10 || a === 172 && n >= 16 && n <= 31 || a === 192 && n === 168))
     throw new Error('Expected a private receiver IPv4')
-  const defaultBitrate = c.resolution === '1080p' ? 4000 : c.resolution === '720p' ? 2000 : 1500
-  const rate = c.bitrateKbps ?? defaultBitrate
   const fps = c.fps ?? 25
-  if (!['480p', '720p', '1080p'].includes(c.resolution) || !Number.isInteger(rate) || rate < 1000 || rate > 20000 ||
+  if (!['480p', '720p', '1080p'].includes(c.resolution) || !validBitrateKbps(targetBitrateKbps(c)) ||
       (fps !== 25 && fps !== 30) ||
       (c.bitrateAdaptive !== undefined && typeof c.bitrateAdaptive !== 'boolean') ||
       (c.copy2Sd !== undefined && typeof c.copy2Sd !== 'boolean'))
@@ -63,7 +72,8 @@ export function validateStreamConfig(c: StreamConfig): void {
 
 function rtmpConfig(c: StreamConfig): Uint8Array {
   const url = text.encode('rtmp://' + c.receiver + ':1935/live/pocket')
-  const rate = c.bitrateKbps ?? (c.resolution === '1080p' ? 4000 : c.resolution === '720p' ? 2000 : 1500)
+  // 08/78 carries both the u16le target (bytes 4–5) and adaptive flag (byte 7).
+  const rate = targetBitrateKbps(c)
   const resByte = c.resolution === '1080p' ? 0x0a : c.resolution === '720p' ? 0x04 : 0x47
   const fovCopyByte = c.copy2Sd ? 0x03 : 0x02
   const adaptiveByte = c.bitrateAdaptive ? 0x01 : 0x00

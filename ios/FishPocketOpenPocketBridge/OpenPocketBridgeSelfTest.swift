@@ -7,6 +7,57 @@ import CoreVideo
 import ImageIO
 
 @main enum OpenPocketBridgeSelfTest {
+    static func testJPEGSampling() {
+        let step = PocketJPEGSampler.desktopInterval
+        func take(_ clock:inout PocketJPEGSampler, _ now:Double, interval:Double = PocketJPEGSampler.desktopInterval) -> Bool {
+            guard clock.ready(at:now, interval:interval) else { return false }
+            clock.sampled(at:now, interval:interval)
+            return true
+        }
+        // Integer milliseconds, alternating decode jitter and a large uptime.
+        // Normal 25/30 fps input should pass in full, faster input is capped.
+        let jitter: [Double] = [0, 2, -2, 1, -1]
+        for fps in [25, 30, 60, 120] {
+            var clock = PocketJPEGSampler()
+            var accepted = 0
+            for i in 0..<(fps * 20) {
+                let stamp = 123_456_789_123.0 + (Double(i) * 1000 / Double(fps)).rounded() + jitter[i % jitter.count]
+                clock.setPreviewEnabled(true)
+                if take(&clock, stamp) { accepted += 1 }
+            }
+            precondition(accepted == min(fps, 30) * 20)
+        }
+
+        var clock = PocketJPEGSampler()
+        precondition(take(&clock, 0)) // Startup is waiting for its first JPEG.
+        clock.setPreviewEnabled(true)
+        precondition(take(&clock, 29))
+        precondition(!take(&clock, 58)) // Early frames do not advance future deadlines.
+        precondition(take(&clock, 66))
+        precondition(take(&clock, 60_000))
+        precondition(!take(&clock, 60_001))
+        precondition(!take(&clock, 60_020))
+        precondition(take(&clock, 60_000 + step))
+        clock.setPreviewEnabled(false)
+        clock.setPreviewEnabled(true)
+        precondition(take(&clock, 90_000))
+        precondition(!take(&clock, 90_001))
+        clock = PocketJPEGSampler() // A new publisher gets a new clock.
+        precondition(take(&clock, 90_001))
+
+        // No early tolerance on the low-power paths. A failed JPEG conversion
+        // must not consume a sampling opportunity.
+        for interval in [250.0, 500.0, 1000.0, 1200.0, 1500.0] {
+            var limited = PocketJPEGSampler()
+            precondition(take(&limited, 0))
+            precondition(!take(&limited, interval - 1, interval:interval))
+            precondition(limited.ready(at:interval, interval:interval))
+            precondition(take(&limited, interval, interval:interval))
+            precondition(!take(&limited, interval + 1))
+            precondition(take(&limited, interval + step))
+        }
+    }
+
     static func testMediaPrivacy() {
         let queue = PocketMediaQueue()
         precondition(queue.offer(PocketMediaEvent(name:"camera",data:[:],at:8)))
@@ -267,6 +318,7 @@ import ImageIO
     static func main() throws {
         guard CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) else { exit(2) }
         testGattTransfers()
+        testJPEGSampling()
         testMediaPrivacy()
         let raw = Data([0x55,0x15,4,0xa9,2,4,0x55,0x70,0x40,4,0x14,0x32,0,0,0,0,0,4,10,1,0x46])
         var channels = PocketNotificationChannels(), arm = PocketArmGate()

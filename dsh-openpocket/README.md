@@ -4,11 +4,23 @@
 
 本包采用 [Apache-2.0](LICENSE) 许可证。
 
+## 核对版本与构建号
+
+当前源码对应 **1.0.0 本地候选版**。版本号来自 [package.json](package.json)。仓库保留 `private: true`，本地打包不会发布到 npm。此前的相机实测与合成媒体验证都有各自的适用范围，本次构建仍需分平台验收。
+
+本机工作台和获授权的调试页会显示版本与 20 位十六进制构建号。诊断文本中的 `build`、模块导出的 `buildId` 和随发行件生成的 `release.json` 应一致。宿主可从 `dsh-openpocket/release` 导入 `version` 和 `buildId`。构建号取自插件交付内容的 SHA-256 摘要，原生桥源码包需分别核对完整校验值。
+
 ## Mac 控制台与安装
 
-在 OpenPocket 仓库根目录运行 `sh tools/openpocket-mac-gui.sh --build-only` 编译 Apple 原生助手（默认路径 `~/.local/share/openpocket/bin/openpocket-mac`）。在本目录执行 `npm pack` 生成 `.tgz` 后，在官方 Mac DSH 的插件管理页安装并启用。
+在 OpenPocket 仓库根目录运行 `sh tools/openpocket-mac-gui.sh --build-only` 编译 Apple 原生助手（默认路径 `~/.local/share/openpocket/bin/openpocket-mac`）。在官方 Mac DSH 的插件管理页导入核验过的 `dsh-openpocket-1.0.0.tgz` 并启用。
 
-在对话中输入 `/pocket`，或在原生右侧栏 Guide 点击 **OpenPocket** 卡片启动面板；关闭标签或 `/pocket close` 自动释放会话。也可直接运行 `node bin/openpocket-console.mjs` 启动独立本机控制台。完整仓库中的操作说明见 `docs/MAC_GUI_QUICKSTART.md`。安装包不含 Mac 助手和仓库文档。
+在对话中输入 `/pocket`，或在原生右侧栏 Guide 点击 **OpenPocket** 卡片启动面板；关闭标签或 `/pocket close` 自动释放会话。也可直接运行 `node bin/openpocket-console.mjs` 启动独立本机控制台，或运行 `node bin/openpocket-mcp.mjs` 启动零依赖标准 stdio MCP Server（向 Antigravity / Codex / Claude Code / Cursor 暴露全部 12 个 `pocket_*` 工具与 `pocket_console`）。完整仓库中的操作说明见 `docs/MAC_GUI_QUICKSTART.md`。安装包不含 Mac 助手和仓库文档。
+
+## Windows 桌面 DSH
+
+导入同一 tgz 后，用 `/pocket` 或 Guide 卡片打开侧栏。设备接入还需完整解压 `WindowsOpenPocketBridge-1.0.0-src.zip` 并用 Windows SDK 编译 `OpenPocketBLE.exe`。按源码包中的 `desktop/windows/README.md` 配置 `windowsPaths`，提供 Python、worker.py、WinRT 助手和 FFmpeg 的本机绝对路径。缺少关键桥文件时仍可打开面板，扫描和连接保持关闭。
+
+Windows 使用 STA 模式。本机可选择已保存的 Wi-Fi 名称，也可手填。首次需要手动输入密码，插件不会读取 Windows 保存的 WLAN 密码。勾选「记住此次 Wi-Fi」后，起播成功时保存到 Windows 凭据管理器。点击「清除已保存的 Wi-Fi」即可移除该记录。相机推流 IPv4 留空时工作台自动校验并回填本次推流来源，也可手填固定地址。
 
 ## 离线构建与测试
 
@@ -21,6 +33,16 @@ node --test test/*.test.mjs
 
 包入口为 `lib/index.js`，随包分发 `cordis.patch.yml`、`web/` 与 `native/`。
 
+在完整仓库根目录运行 `python3 -B tools/package_openpocket.py ./outputs/release`，可离线重建插件和两份原生桥源码包。脚本同时生成 `release.json` 与 `SHA256SUMS`，遇到同名不同内容会停止。单独打包插件可在本目录执行 `npm pack --offline`，请自行选用空输出目录避免覆盖。
+
+## 预览和码率
+
+桌面工作台通过 `/api/preview-stream` 持续 MJPEG 流按视频源的 25 或 30 fps 实时更新预览，背压时只保留最新待发画面；若经外网代理发生缓冲停顿，会自动回退至 `/api/preview` 单帧获取。向下滚动到主画面大部分离开视野时，同一画面会自动移至右上角悬浮小窗（竖屏流自动适配竖向比例），支持拖拽移动位置，也可在取景栏点击「小窗」手动固定。点击小窗返回取景，点 × 可关闭本次小窗。
+
+拖动摇杆与方向键长按直接发送连续 `04/0C` 速度指令（经 Pocket 3 实机线性标定为 `21.6` 协议单位每 `1°/s`，`30 / 60 / 90 / 120°/s` 与真实物理转速 1:1 对齐，默认 `60°/s`；75 ms 稳态保活、35 ms 变速、0 ms 即时反向，STA 同步撤销未确认旧槽位重试），结合机身约 500 ms 固件自动停稳看门狗，松手、回到中心或点「停止云台」立即请求零速制动，图传继续。顶部电量实时区分充电状态（`⚡ xx%`）；机身端取消 ActiveTrack 跟随后，工作台在 `02/89` 停推后自动同步清除绿框。「隐私暂停」立即关闭预览流并暂停向 DSH、AI 和本机流提供音视频，机身仍可录卡。「停止直播」按正常流程停播并断开。「紧急停播」先撤销控制指令再请求制动及停播。若显示「停播未确认」，请检查机身直播状态。
+
+在 STA 模式下，码率菜单的第一项为「自适应」，固定目标精简为 6 档真机实测可稳跑满帧的档位（`1 / 1.5 / 2 / 3 / 4 / 6 Mbps`）。切换分辨率时，480p、720p 和 1080p 的工作台建议值分别为 `1.5`、`3` 和 `4 Mbps`，默认 `720p · 30 fps · 3 Mbps`。底层协议 API 仍支持程序指定 `1000–20000 kbps`，但 5 GHz STA 真机实测吞吐上限约 `10.5 Mbps`、`8 Mbps` 及以上可能掉帧，因此不再在界面菜单暴露。AP 直连时工作台不发送 RTMP 码率、帧率和录卡选项。
+
 ## 注册的 12 个 AI 工具
 
 | 工具名 | 能力说明 |
@@ -30,18 +52,18 @@ node --test test/*.test.mjs
 | `pocket_zoom` | 对最新画面的归一化 ROI 局部放大裁剪，便于读清文字与细节。 |
 | `pocket_compare_frames` | 曝光补偿 `16×9` 亮度网格变化检测，只返回纯 JSON 变化指标与热点 ROI（不吐原图，大幅节省 VLM Token）。 |
 | `pocket_privacy_pause` | 暂停或恢复向宿主、AI 和本机流提供画面与麦克风音频。机身 SD 卡录制由相机独立控制。 |
-| `pocket_move_gimbal` | 三轴相对转角（yaw ±240° / pitch ±120° / roll ±45°，自动分段）、绝对角度目标或 `04/0C` 定时速度扫拍（5–90°/s），转稳取帧并在触限时返回明确轴向诊断。 |
+| `pocket_move_gimbal` | 三轴相对转角（yaw ±240° / pitch ±120° / roll ±45°，自动分段）、绝对角度目标或 `04/0C` 定时速度扫拍（5–120°/s），转稳取帧并在触限时返回明确轴向诊断。 |
 | `pocket_stop_gimbal` | 立即刹停当前云台转动（可选同时取消 ActiveTrack），不断直播流。 |
 | `pocket_gimbal_path` | 按已存 A/B/C 机位或自定义航点（含 `roll_deg`）执行多点平滑巡航。 |
 | `pocket_recenter` | `center` 全轴回中、`selfie` 180° 翻转、`pitch_and_yaw` 或单轴复位（`pitch_only`/`yaw_only`/`roll_only`）。 |
-| `pocket_gimbal_settings` | 切换 4 种云台模式（`follow`/`tilt_locked`/`fpv`/`lock`）、手柄跟随速度（`speed`）、远程转速（5–90°/s）、渐进/线性曲线及 A/B/C 机位读写。 |
+| `pocket_gimbal_settings` | 切换 4 种云台模式（`follow`/`tilt_locked`/`fpv`/`lock`）、手柄跟随速度（`speed`）、远程转速（5–120°/s）、渐进/线性曲线及 A/B/C 机位读写。 |
 | `pocket_camera_control` | 调节或只读回读相机参数。**纯 RTMP 直播态实测生效**：变焦 `1.0–4.0×`（20–80mm 等效焦距）、对焦（AF-C/AF-S）、产品展示、曝光（AE/M + 手动快门/ISO）、EV、ISO 上限、AE 锁、白平衡、抗频闪、`sync_params=true`、录卡（`record_start`/`record_stop`）。**ActiveTrack 6.0 锁定期间互斥（报 `0xe3`，先停跟随即可用）**：`exposure_mode="manual"`、`focus_mode="single"`、`product_showcase=true`。**仅非直播态支持**：`action="photo"`（直播报 `0xd9`）、`med_tele`、`hlg/dlog_m`、`photo_countdown`、`photo_ratio`。 |
 | `pocket_track_subject` | 控制机身原生 ActiveTrack 6.0 目标锁定（`start`）、取消（`stop`）与状态查询（`status`）。 |
 
 ## 自定义宿主接入
 
 1. 宿主提供 `ctx.tools`、`ctx.attachments`、DSH 主会话服务并注入 `ctx.openpocketPlatform`（包含 `ble`、`rtmp`、`audioOut`、`display`、`lifecycle` 五原语及 `acceptsImages`、`resolveCredential`）。
-2. 插件配置支持 `controlRoute`（`sta` 或 `ble`）、`input`（`camera_mic` / `user_mic` / `both`）、`profile`（`480p` / `720p` / `1080p`，可选 `fps: 25 | 30`、`bitrateKbps: 1000..20000`）。音频处理不内置语音识别逻辑，通过 `SpeechProvider` 与 `openpocket/audio-input` 事件留出接口。
+2. 插件配置支持 `controlRoute`（`sta` 或 `ble`）、`input`（`camera_mic` / `user_mic` / `both`）、`profile`（`480p` / `720p` / `1080p`，可选 `fps: 25 | 30`、`bitrateKbps: 1000..20000`）。工作台和机身麦电平固定使用 Pocket 3 音频，宿主可通过 `input` 和 `setInputMode` 独立选流。音频处理不内置语音识别逻辑，通过 `SpeechProvider` 与 `openpocket/audio-input` 事件留出接口。
 3. 单次连接凭据默认只在内存中使用。macOS 与 iOS 用户可勾选「记住此次 Wi-Fi」将网络名称和密码保存到系统钥匙串。若检测到旧版文件，请先清除旧记录并重新输入。没有系统存储能力时不会改用文件保存。
 4. 未注入语音提供方也可以使用 `start` 和 `attach`。如需转写或播报，可在运行中调用 `setSpeechProvider`。宿主可在 `saveImage(input, {signal})` 中响应取消并中止尚未完成的附件写入。
 5. 默认 Cordis 补丁允许共享相机。面板转交后，原会话仍接收主动观察。工具只可恢复本会话发起的暂停，人工暂停要由操作者在面板恢复。
@@ -62,7 +84,8 @@ async function openWebPanel(ctx) {
 
 ## 平台交付
 
-- 核心入口：[src/index.ts](src/index.ts)、[src/tools.ts](src/tools.ts)、[src/desktop-bridge.ts](src/desktop-bridge.ts)、[src/edge-policy.ts](src/edge-policy.ts)。
-- 桌面端：`macOS` 通过 `launchDesktopBridge` 连接 Apple Swift 助手；`Windows` 通过 `listWindowsPocketCameras` / `launchWindowsBridge` 对接 WinRT 与 WASAPI。
+- [bootstrap.ts](src/bootstrap.ts) 管理 DSH 命令和侧栏会话，[console.ts](src/console.ts) 统一执行连接、隐私控制与清理流程。[platform.ts](src/platform.ts) 选择本机桥接、网络与凭据接口，[capabilities.ts](src/capabilities.ts) 按实际可用功能和访问身份控制面板与请求权限。
+- 核心入口：[src/index.ts](src/index.ts)、[src/mcp.ts](src/mcp.ts)、[src/tools.ts](src/tools.ts)、[src/desktop-bridge.ts](src/desktop-bridge.ts)、[src/edge-policy.ts](src/edge-policy.ts)。
+- 桌面端：`macOS` 通过 `launchDesktopBridge` 连接 Apple Swift 助手；`Windows` 通过 `listWindowsPocketCameras` / `launchWindowsBridge` 对接 WinRT、FFmpeg 与 WinMM。
 - 移动端：iOS Fish Pocket 共享 `ios/FishPocketOpenPocketBridge/` 核心；Android 适配契约见仓库 `docs/ANDROID_DSH_GO_BRIDGE.md`。
 - 完整仓库索引见 `docs/OPENPOCKET_DELIVERY.md`。

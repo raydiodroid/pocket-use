@@ -1,4 +1,6 @@
 // Bounded, zero-secret runtime diagnostics for OpenPocket.
+import { version, buildId } from './release.js'
+
 export type DiagnosticLevel = 'info' | 'warn' | 'error'
 export type DiagnosticCategory =
   | 'runtime' | 'wifi' | 'keychain' | 'ble' | 'duml' | 'rtmp' | 'media' | 'sta' | 'gimbal' | 'session'
@@ -119,8 +121,8 @@ type RecordListener = ((entry?: DiagnosticEntry) => void) & { clear?(): Promise<
 export function createDiagnosticLog(initial?: Partial<DiagnosticRuntime>) {
   const proc = (globalThis as { process?: { pid?: number } }).process
   let runtime: DiagnosticRuntime = sanitizeRuntime({
-    version: '0.0.1',
-    buildTag: 'dev',
+    version,
+    buildTag: buildId,
     pid: typeof proc?.pid === 'number' && Number.isSafeInteger(proc.pid) ? proc.pid : null,
     startedAt: new Date().toISOString(),
   }, initial ?? {})

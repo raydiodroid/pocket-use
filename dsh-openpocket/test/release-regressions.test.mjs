@@ -173,20 +173,22 @@ test('相机参数回读和转速曲线应能传给面板',async t=>{
   assert.deepEqual([d.cameraParams?.iso,d.cameraParams?.aeLock,d.steerCurve],[800,true,'linear'])
 })
 
-test('已配对侧栏可以读取网页实际生成的带版本号预览 URL',async t=>{
+for (const platform of ['darwin','win32']) test(`已配对侧栏可以读取网页实际生成的带版本号预览 URL (${platform})`,async t=>{
   const panel=createPocketPanel()
   panel.display.update({...panel.snapshot(),rtmp:'streaming',previewId:'synthetic'})
   panel.setPreview('synthetic',Uint8Array.of(255,216,255,217))
   let handler,command
   const prefix='/p/'+'b'.repeat(64)+'/'
   const mac=bindMacCommands({
+    connection:platform==='win32'?{fetch:{register(){return async()=>{}}}}:undefined,
     get:key=>key==='webServer'?{register:r=>{handler=r.handler;return ()=>{}}}:
       key==='remoteWebUiPairing'?{isPairedDevice:()=>true}:undefined,
     commands:{register:c=>command=c}
-  }, {panel},'/synthetic/pocket',{mac:true,
-    listen:async()=>({url:'http://127.0.0.1:31000'+prefix,close:async()=>{}}),open:async()=>{}})
+  }, {panel},'/synthetic/pocket',{platform,
+    listen:async()=>({url:'http://127.0.0.1:31000'+prefix,close:async()=>{}}),open:async()=>{assert.equal(platform,'darwin')}})
   t.after(async()=>{await mac.dispose();panel.close()})
-  await command.handler({agent:{id:'fixture'},signal:signal(),rawInput:''})
+  const result=await command.handler({agent:{id:'fixture'},signal:signal(),rawInput:''})
+  assert.equal(result.kind,'success')
   const get=path=>new Promise(resolve=>{
     let status
     const res=Object.assign(new EventEmitter(),{writeHead(s){status=s},write(){return true},end(){resolve(status)}})

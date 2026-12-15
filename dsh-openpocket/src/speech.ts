@@ -10,6 +10,8 @@ export interface SpeechProvider {
   outputRateHz: number
 }
 export interface SpeechHooks {
+  /** Validated camera audio for the workbench, independent of the host's STT source. */
+  cameraInput?(chunk: PcmChunk): void
   emit(event: 'input' | 'output', payload: object): void
   caption?(text: string): void
   onActivity?(state: 'idle' | 'listening' | 'thinking' | 'speaking'): void
@@ -201,9 +203,11 @@ export class VoicePipeline {
     const { source, received, channels, sampleRateHz } = chunk
     if (!this.active || this.privacyPaused || received.epoch !== this.epoch || !Number.isFinite(received.atMs) ||
       received.atMs <= (this.last.get(source) ?? -Infinity) ||
-      (this.mode !== 'both' && source !== this.mode) || ![1, 2].includes(channels)
+      ![1, 2].includes(channels)
       || ![16000, 48000].includes(sampleRateHz) || !chunk.pcm.length || chunk.pcm.length % (2 * channels)) return
     this.last.set(source, received.atMs)
+    if (source === 'camera_mic') this.hooks.cameraInput?.(chunk)
+    if (this.mode !== 'both' && source !== this.mode) return
     const owner = this.owners[source].signal
     this.hooks.emit('input', chunk)
     if (!this.provider || owner.aborted) return

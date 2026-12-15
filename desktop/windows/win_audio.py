@@ -40,7 +40,7 @@ class Endpoint:
     def __init__(self, driver, side, rate):
         self.driver, self.side, self.handle = driver, side, PTR()
         self.queue = deque()
-        self.stopped = self.ending = self.started = self.done = self.error = False
+        self.stopped = self.ending = self.started = self.closing = self.done = self.error = False
         fmt = Format(1, 1, rate, 2 * rate, 2, 16, 0)
         check(getattr(driver, 'wave' + side + 'Open')(C.byref(self.handle), 0xffffffff, C.byref(fmt), 0, 0, 0))
 
@@ -90,7 +90,7 @@ class WindowsAudio:
             state.id = utterance
             state.first = True
             threading.Thread(target=self.play, args=(state,), daemon=True).start()
-            self.emit('lifecycle', dict(type='audioRoute', output='speaker', userMic='unavailable'))
+        self.emit('lifecycle', dict(type='audioRoute', output='speaker', userMic='unavailable'))
 
     def chunk(self, utterance, pcm):
         if not 0 < len(pcm) <= 65536 or len(pcm) % 2:
@@ -99,8 +99,8 @@ class WindowsAudio:
             s = self.output
             if not s or s.id != utterance:
                 raise RuntimeError('Playback unavailable')
-            self.cv.wait_for(lambda: s.stopped or s.ending or s.done or len(s.queue) < 3)
-            if s.stopped or s.ending or s.done:
+            self.cv.wait_for(lambda: s.stopped or s.ending or s.closing or s.done or len(s.queue) < 3)
+            if s.stopped or s.ending or s.closing or s.done:
                 raise RuntimeError('Playback stopped')
             try:
                 if s.first:
@@ -136,28 +136,41 @@ class WindowsAudio:
     def play(self, s):
         def report(phase):
             self.emit('playback', dict(utteranceId=s.id, phase=phase, route='speaker'))
-        with self.cv:
-            try:
-                while not s.stopped:
+        try:
+            while True:
+                emit_start = False
+                with self.cv:
+                    if s.stopped:
+                        break
                     while s.queue and s.queue[0][1].flags & 1:
                         _, header, marker = s.queue[0]
                         s.call('UnprepareHeader', C.byref(header), C.sizeof(header))
                         s.queue.popleft()
                         if marker:
                             s.started = True
-                            report('start')
+                            emit_start = True
                         self.cv.notify_all()
-                    if s.ending and not s.queue:
-                        break
-                    self.cv.wait(0.004 if s.queue else None)
-            except Exception:
+                    if not emit_start:
+                        if s.ending and not s.queue:
+                            break
+                        self.cv.wait(0.004 if s.queue else None)
+                if emit_start:
+                    report('start')
+        except Exception:
+            with self.cv:
                 s.error = True
-            finally:
-                s.release()
-                self.output = None
+        finally:
+            with self.cv:
+                s.closing = True
                 self.cv.notify_all()
-                if s.started:
-                    report('end')
+            s.release()
+            with self.cv:
+                if self.output is s:
+                    self.output = None
+                self.cv.notify_all()
+                started = s.started
+            if started:
+                report('end')
 
     def open_mic(self):
         with self.cv:
@@ -175,11 +188,15 @@ class WindowsAudio:
             threading.Thread(target=self.capture, args=(s,), daemon=True).start()
 
     def capture(self, s):
-        with self.cv:
-            try:
-                while not s.stopped:
+        try:
+            while True:
+                gap = False
+                frames = []
+                with self.cv:
+                    if s.stopped:
+                        break
                     if all(h.flags & 1 for _, h, _ in s.queue):
-                        self.emit('lifecycle', dict(type='mediaGap', stream='user_mic', dropped=1))
+                        gap = True
                     for _ in range(len(s.queue)):
                         buf, h, _ = s.queue[0]
                         if not h.flags & 1:
@@ -188,19 +205,31 @@ class WindowsAudio:
                         if n > h.capacity or n % 2:
                             raise ValueError('Invalid input PCM')
                         if n:
-                            self.emit('mic', dict(sampleRateHz=16000, channels=1, pcm=base64.b64encode(buf.raw[:n]).decode('ascii')))
+                            frames.append(base64.b64encode(buf.raw[:n]).decode('ascii'))
                         h.recorded = 0
                         s.call('AddBuffer', C.byref(h), C.sizeof(h))
                         s.queue.rotate(-1)
-                    self.cv.wait(0.004)
-            except Exception:
-                s.error = True
-            finally:
-                s.release()
-                self.mic = None
-                self.cv.notify_all()
-                if s.error:
+                    if not gap and not frames:
+                        self.cv.wait(0.004)
+                if gap:
                     self.emit('lifecycle', dict(type='mediaGap', stream='user_mic', dropped=1))
+                for pcm_b64 in frames:
+                    self.emit('mic', dict(sampleRateHz=16000, channels=1, pcm=pcm_b64))
+        except Exception:
+            with self.cv:
+                s.error = True
+        finally:
+            with self.cv:
+                s.closing = True
+                self.cv.notify_all()
+            s.release()
+            with self.cv:
+                if self.mic is s:
+                    self.mic = None
+                self.cv.notify_all()
+                had_error = s.error
+            if had_error:
+                self.emit('lifecycle', dict(type='mediaGap', stream='user_mic', dropped=1))
 
     def close(self):
         with self.cv:

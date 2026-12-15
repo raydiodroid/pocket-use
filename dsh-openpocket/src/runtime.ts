@@ -33,6 +33,7 @@ export interface Services extends SpeechHooks {
   staControlOpened?(): void
   report(message: string, source?: 'gimbal'): void
   trace?(entry: DiagnosticRecord): void
+  onOwned?(): void
   attitudeChanged?(attitude: NonNullable<Status['attitude']>): void
   deviceTelemetryChanged?(telemetry: DeviceTelemetrySnapshot): void
   closed?(): void
@@ -56,9 +57,12 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   let awaitingBrake = false
   options.signal?.throwIfAborted()
   const route = options.controlRoute ?? 'ble'
-  let sta: Awaited<ReturnType<typeof openDatalink>> | undefined
+  let sta: Awaited<ReturnType<typeof openDatalink>> | undefined = options.existingSta
   const gate = new ObservationGate(epoch, options.watchOptions)
   const unsubscribe: (() => void)[] = []
+  if (sta) {
+    unsubscribe.push(() => { void sta?.close().catch(() => services.report('STA close unconfirmed')); sta = undefined })
+  }
   const taps = new Set<(bytes: Uint8Array, channel?: 'FFF4' | 'FFF5', received?: Stamp) => void>()
   let active = true, watching = options.observe === true, ticket: number | null = null
   let wakeAbort: AbortController | undefined
@@ -71,6 +75,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   let operatorPaused = view.privacyPaused === true
   let pausedBy: string | undefined
   const voice = new VoicePipeline(bridge, provider, {
+    cameraInput: services.cameraInput,
     emit: (event, payload) => services.emit(event, payload),
     reply: (source, text, signal) => services.reply(source, text, signal),
     caption(text) { if (active) { view.subtitle = text; render(); services.caption?.(text) } },
@@ -116,7 +121,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     epoch, status: (): Status => {
       const state = raw.status()
       return active ? { ...state, activeInputs: view.activeInputs } : { ...state, ble: 'disconnected', rtmp: 'stopped', control: 'none',
-        attitude: null, activeInputs: [], batteryPercent: null, temperatureC: null, overheat: null }
+        attitude: null, activeInputs: [], batteryPercent: null, batteryCharging: null, temperatureC: null, overheat: null }
     },
     look: (v: 'stable'|'recent', s: AbortSignal) => raw.look(v, AbortSignal.any([s, abort.signal])),
     zoom: (r: CropRegion, s: AbortSignal) => raw.zoom!(r, AbortSignal.any([s, abort.signal])),
@@ -313,6 +318,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   options.signal?.addEventListener('abort', externalStop, {once: true})
   unsubscribe.push(() => options.signal?.removeEventListener('abort', externalStop))
   try {
+    services.onOwned?.()
     unsubscribe.push(bridge.lifecycle.onEvent(e => {
       if (!active) return
       if (e.epoch !== epoch) {
@@ -329,10 +335,16 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
           level: 'warn', category: 'lifecycle', event: 'lifecycle.stop',
           fields: { reason: 'link_lost', link: e.link, ...(e.error?.code ? { code: e.error.code } : {}) },
         })
-        void stop(false)
+        const gracefulBleStop = e.link === 'sta' && !options.apDirect && services.status().ble === 'connected'
+        void stop(gracefulBleStop)
         return
       }
-      if (e.type === 'foreground' && !e.active) {
+        if (e.type === 'link' && e.link === 'ble') {
+          view.ble = e.connected ? 'connected' : 'disconnected'
+          render()
+          return
+        }
+        if (e.type === 'foreground' && !e.active) {
         services.trace?.({ level: 'info', category: 'lifecycle', event: 'lifecycle.stop', fields: { reason: 'backgrounded' } })
         void stop(true)
         return
@@ -389,7 +401,6 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
           }, 1500)
           unsubscribe.push(() => clearInterval(refresh))
         }
-        unsubscribe.push(() => { void sta?.close().catch(() => services.report('STA close unconfirmed')); sta = undefined })
       } else {
         if (!media.openStaControl) throw new Error('STA transport unavailable')
         const staStart = performance.now()
@@ -397,7 +408,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         const socket = await media.openStaControl(abort.signal)
         const control = await openDatalink(socket, options, transport.signal, (bytes,received) => {
           if (active || awaitingBrake) for (const tap of taps) tap(bytes,undefined,received)
-        }, () => stop(), services.trace)
+        }, () => { void stop(!options.apDirect && services.status().ble === 'connected') }, services.trace)
         if (!active) { await control.close(); abort.signal.throwIfAborted() }
         sta = control
         services.trace?.({level:'info', category:'sta', event:'sta.ready', fields:{ms:Math.round(performance.now()-staStart)}})
@@ -447,6 +458,17 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     unsubscribe.push(media.onCameraPcm(input))
     await selectInput(inputMode)
     abort.signal.throwIfAborted()
+    const publishGimbalNotice = (notice: string) => {
+      if (!active) return
+      view.gimbalNotice = notice
+      view.subtitle = notice
+      render()
+      services.report(notice, 'gimbal')
+    }
+    const formatSoftLimitNotice = (info: { axes: readonly ('yaw' | 'pitch' | 'roll')[]; yawRelativeDeg: number; pitchDeg: number }) => {
+      const names = info.axes.map(a => a === 'yaw' ? '水平(yaw)' : a === 'pitch' ? '俯仰(pitch)' : '横滚(roll)').join('、')
+      return `云台${names || ''}已到达行程边界（yaw=${info.yawRelativeDeg}°, pitch=${info.pitchDeg}°），向反方向推动即可退回。`
+    }
     unsubscribe.push(bridge.display.onAction(action => {
       if (!active || action === 'emergencyStop') return
       if (action === 'interrupt') voice.interrupt()
@@ -454,6 +476,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       if (action === 'startWatch' || action === 'stopWatch') {
         if (options.localConsole) services.report('请在 DSH 对话中打开面板以使用主动观察。')
         else if (watching !== (action === 'startWatch')) watch(action === 'startWatch')
+        return
       }
       if (action === 'toggleLayout') view.layout = view.layout === 'embodied' ? 'viewfinder' : 'embodied'
       if (action === 'togglePreview') view.previewVisible = !view.previewVisible
@@ -464,18 +487,9 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       // tools.ts pose-aligned signs (+yaw = +dYawRel left, +pitch = +dLevelPitch up); wire signs are handled in tools.ts.
       const nudge = { nudgeLeft: [5, 0], nudgeRight: [-5, 0], nudgeUp: [0, 5], nudgeDown: [0, -5] }
       const steer = { steerLeft: [1, 0], steerRight: [-1, 0], steerUp: [0, 1], steerDown: [0, -1] }
-      const source = action === 'inputCamera' ? 'camera_mic' : action === 'inputUser' ? 'user_mic' : action === 'inputBoth' ? 'both' : undefined
-      if (source) { void selectInput(source).catch(() => services.report('Microphone selection unavailable')); return }
       if (action === 'profile480' || action === 'profile720') {
         view.profile = action === 'profile480' ? '480p' : '720p'
         services.profileChanged?.(view.profile)
-      }
-      const publishGimbalNotice = (notice: string) => {
-        if (!active) return
-        view.gimbalNotice = notice
-        view.subtitle = notice
-        render()
-        services.report(notice, 'gimbal')
       }
       const manual = async (command: Extract<Motion, { kind: 'angle' | 'recenter' }>) => {
         let notice: string
@@ -500,11 +514,16 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         }
         publishGimbalNotice(notice)
       }
-      if (action === 'center' || action === 'selfie')
+      // Motion commands update the display on completion or failure. A held
+      // button's keepalive has no view change to send to the web or native UI.
+      if (action === 'center' || action === 'selfie') {
         void manual({kind:'recenter',mode:action})
+        return
+      }
       if (action in nudge) {
         const [y, p] = nudge[action as keyof typeof nudge]
         void manual({kind:'angle',yawDeg:y,pitchDeg:p,maxRateDps:raw.getRotationSpeed()})
+        return
       }
       if (action in steer) {
         const [y, p] = steer[action as keyof typeof steer]
@@ -512,34 +531,47 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
           raw.manualSteer(y, p, summary => {
             if (!active) return
             publishGimbalNotice(summary.fault
-              ? manualFailure(summary.fault, {kind:'angle', yawDeg:y, pitchDeg:p}, route)
-              : '连续转向已停止。')
-          })
+              ? manualFailure(summary.fault, {kind:'gimbalVelocity', yawDps:y, pitchDps:p, enable:true}, route)
+              : '已请求停止云台。')
+          }, info => { publishGimbalNotice(formatSoftLimitNotice(info)) })
         } catch (error) {
-          publishGimbalNotice(manualFailure(error, {kind:'angle', yawDeg:y, pitchDeg:p}, route))
+          publishGimbalNotice(manualFailure(error, {kind:'gimbalVelocity', yawDps:y, pitchDps:p, enable:true}, route))
         }
+        return
       }
       if (action === 'steerStop') {
         const summary = raw.stopSteer()
-        if (summary) publishGimbalNotice('连续转向已停止。')
+        if (summary) publishGimbalNotice('已请求停止云台。')
+        return
       }
       render()
     }))
-    render()
+    // selectInput() already delivered the initial view.
     return {
       session, stop, voice, gate, setPrivacyPaused, watch, selectInput,
       // Operator controls are independent of a concurrent model wake's turn budget.
       manualTracking: (input: TrackSubjectInput, s: AbortSignal) => raw.trackSubject!(input, AbortSignal.any([s, abort.signal])),
       manualPath: (input: GimbalPathInput, s: AbortSignal) => raw.runGimbalPath!(input, AbortSignal.any([s, abort.signal])),
       manualSettings: (input: GimbalSettingsInput, s: AbortSignal) => raw.gimbalSettings!(input, AbortSignal.any([s, abort.signal])),
-      manualJoystick(x: number, y: number) {
+      manualJoystick(x: number, y: number, request?: AbortSignal) {
         if (!active) return false
         if (Math.hypot(x, y) < 0.05) {
-          raw.stopSteer()
+          raw.stopSteer('center')
           return false
         }
-        // UI joystick: +x right (-dYawRel), +y up (+dLevelPitch); tools.ts handles wire-sign compensation.
-        raw.manualSteer(-x, y)
+        // A late request may not restart motion. A release always takes effect.
+        request?.throwIfAborted()
+        try {
+          // UI joystick: +x right (-dYawRel), +y up (+dLevelPitch); tools.ts handles wire-sign compensation.
+          raw.manualSteer(-x, y, summary => {
+            if (!active || !summary.fault) return
+            publishGimbalNotice(manualFailure(summary.fault, { kind: 'gimbalVelocity', yawDps: -x, pitchDps: y, enable: true }, route))
+          }, info => { publishGimbalNotice(formatSoftLimitNotice(info)) })
+        } catch (error) {
+          const msg = manualFailure(error, { kind: 'gimbalVelocity', yawDps: -x, pitchDps: y, enable: true }, route)
+          publishGimbalNotice(msg)
+          throw new Error(msg, { cause: error })
+        }
         return true
       },
       present(update: Partial<Pick<ViewState, 'subtitle' | 'expressionImage' | 'cardImage'>>) {

@@ -60,7 +60,9 @@ export function loopbackHandler(handle, getOrigin, prefix, matchDebugUrl) {
         await out.body?.cancel().catch(() => {})
         return
       }
+      req.socket?.setNoDelay?.(true)
       res.writeHead(out.status, Object.fromEntries(out.headers))
+      res.flushHeaders?.()
       if (out.body) {
         reader = out.body.getReader()
         while (!abort.signal.aborted) {

@@ -118,7 +118,7 @@ test('pocket_gimbal_settings and pocket_camera_control forward validated paramet
   assert.deepEqual(c.applied, ['zoom=2.0x', 'ev=-0.7', 'color=dlog_m'])
 })
 
-test('pocket_move_gimbal and pocket_gimbal_settings expose bounded rotation speed (5..90 deg/s and presets)', async () => {
+test('pocket_move_gimbal and pocket_gimbal_settings expose bounded rotation speed (5..120 deg/s and presets)', async () => {
   const moveCalls = [], settingsCalls = []
   const session = {
     epoch: settled.epoch,
@@ -138,9 +138,9 @@ test('pocket_move_gimbal and pocket_gimbal_settings expose bounded rotation spee
 
   // Idle status exposes default rotation speed and hard bounds
   const idle = await load().get('pocket_status').execute({}, { signal })
-  assert.equal(idle.rotationSpeedDegPerSec, 30)
+  assert.equal(idle.rotationSpeedDegPerSec, 60)
   assert.deepEqual(idle.rotationSpeedBounds, {
-    minDegPerSec: 5, maxDegPerSec: 90, presets: { slow: 10, normal: 30, fast: 60, turbo: 90 },
+    minDegPerSec: 5, maxDegPerSec: 120, presets: { slow: 30, normal: 60, fast: 90, turbo: 120 },
   })
 
   // Valid continuous speed and preset forwarding
@@ -148,32 +148,32 @@ test('pocket_move_gimbal and pocket_gimbal_settings expose bounded rotation spee
   await moveTool.execute({ yaw_delta_deg: -5, pitch_delta_deg: 2, speed_preset: 'turbo' }, { signal })
   assert.deepEqual(moveCalls, [
     [10, 0, signal, 45],
-    [-5, 2, signal, 90],
+    [-5, 2, signal, 120],
   ])
   await gimbalTool.execute({ rotation_speed_deg_per_sec: 15 }, { signal })
   await gimbalTool.execute({ rotation_speed_preset: 'fast' }, { signal })
   assert.deepEqual(settingsCalls, [
     { rotationSpeedDegPerSec: 15 },
-    { rotationSpeedDegPerSec: 60 },
+    { rotationSpeedDegPerSec: 90 },
   ])
 
   // Strict lower/upper bounds and conflict rejections
   for (const bad of [
     { ...delta, speed_deg_per_sec: 4.9 },
-    { ...delta, speed_deg_per_sec: 90.1 },
+    { ...delta, speed_deg_per_sec: 120.1 },
     { ...delta, speed_deg_per_sec: NaN },
     { ...delta, speed_preset: 'ludicrous' },
     { ...delta, speed_deg_per_sec: 30, speed_preset: 'normal' },
   ]) {
-    await assert.rejects(moveTool.execute(bad, { signal }), /between 5 and 90|finite|Invalid speed_preset|not both/)
+    await assert.rejects(moveTool.execute(bad, { signal }), /between 5 and 120|finite|Invalid speed_preset|not both/)
   }
   for (const bad of [
     { rotation_speed_deg_per_sec: 2 },
-    { rotation_speed_deg_per_sec: 120 },
+    { rotation_speed_deg_per_sec: 121 },
     { rotation_speed_preset: 'warp' },
     { rotation_speed_deg_per_sec: 30, rotation_speed_preset: 'fast' },
   ]) {
-    await assert.rejects(gimbalTool.execute(bad, { signal }), /between 5 and 90|Invalid rotation_speed_preset|not both/)
+    await assert.rejects(gimbalTool.execute(bad, { signal }), /between 5 and 120|Invalid rotation_speed_preset|not both/)
   }
 })
 
@@ -241,7 +241,7 @@ test('pocket_move_gimbal supports roll, absolute targeting, timed velocity, and 
   await tools.get('pocket_gimbal_path').execute({ waypoints: [{ yaw_relative_deg: -180, pitch_deg: -60, roll_deg: 20 }] }, { signal })
 
   assert.deepEqual(calls, [
-    ['rel', 120, -45, 60, { rollDeltaDeg: 15 }],
+    ['rel', 120, -45, 90, { rollDeltaDeg: 15 }],
     ['abs', { yawRelativeDeg: -210, pitchDeg: 100, rollDeg: 10, speedDegPerSec: 40 }],
     ['vel', { yawDps: 30, pitchDps: -10, rollDps: 0, durationMs: 1200 }],
     ['recenter', 'roll_only'],
@@ -256,7 +256,7 @@ test('pocket_move_gimbal supports roll, absolute targeting, timed velocity, and 
     { target_yaw_relative_deg: 90 },
     { target_pitch_deg: -80 },
     { target_pitch_deg: 130 },
-    { velocity_yaw_dps: 80, velocity_pitch_dps: 80, duration_ms: 500 },
+    { velocity_yaw_dps: 90, velocity_pitch_dps: 90, duration_ms: 500 },
   ]) {
     await assert.rejects(move.execute(bad, { signal }))
   }

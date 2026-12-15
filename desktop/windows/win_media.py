@@ -1,4 +1,5 @@
 """Decode a verified publisher in memory using an operator-selected local FFmpeg executable."""
+import argparse
 import base64
 import ctypes
 import sys
@@ -30,7 +31,12 @@ def b64(data):
 
 
 def exact(stream, n):
-    data = bytearray()
+    first = stream.read(n)
+    if len(first) == n:
+        return first
+    if not first:
+        raise EOFError
+    data = bytearray(first)
     while len(data) < n:
         block = stream.read(n - len(data))
         if not block:
@@ -86,19 +92,36 @@ def decoded_blocks(stream):
 
 
 class MediaDecoder:
+    @staticmethod
+    def command(executable):
+        # One frame per 30 Hz slot. Allow 1/4 of a slot (8.3 ms) for FLV millisecond
+        # rounding and Wi-Fi jitter while still capping 60 fps to 30 fps. Cap the
+        # longest edge at 720 px (so portrait 720x1280 does not inflate to 640x1138)
+        # and encode MJPEG with explicit -q:v 4 instead of FFmpeg's 200 kbps default.
+        filters = ("[0:v]select='isnan(prev_selected_pts)+gt(floor((pts-start_pts)*TB*30+0.25),"
+                   "floor((prev_selected_pts-start_pts)*TB*30+0.25))',split=2[a][b];"
+                   "[a]scale='if(gte(iw,ih),min(720,iw),-2)':'if(gte(iw,ih),-2,min(720,ih))'[v];"
+                   "[b]scale=16:9,format=gray[g]")
+        # The decoder needs its own -threads before -i. Frame threading otherwise
+        # queues many source frames on high-core hosts. Limit the interleaver to
+        # roughly one AAC packet (microseconds) and flush short clusters (ms)
+        # so PCM need not wait for the next selected JPEG and luma pair.
+        return [executable, '-nostdin', '-v', 'error', '-protocol_whitelist', 'pipe',
+            '-max_pixels', '2359296', '-probesize', '524288', '-analyzeduration', '500000',
+            '-copyts', '-f', 'flv', '-threads', '1', '-i', 'pipe:0', '-filter_complex_threads', '1', '-filter_complex', filters,
+            '-map','[v]','-c:v:0','mjpeg','-q:v','4','-map','[g]','-c:v:1','rawvideo','-map','0:a:0',
+            # Preserve FLV's millisecond stamps on both tracks even if the AVC
+            # sequence advertises a lower rate than the actual RTMP timestamps.
+            '-c:a','pcm_s16le','-ar','48000','-ac','2','-enc_time_base:v','1:1000',
+            '-fps_mode:v','passthrough','-threads','1',
+            '-allow_raw_vfw','1','-live','1','-max_interleave_delta','20000','-cluster_time_limit','1',
+            '-flush_packets','1','-f','matroska','pipe:1']
+
     def __init__(self, executable, emit, maximum_delay=None):
         self.emit, self.delay = emit, maximum_delay
         self.failed = threading.Event()
-        # One decode, one selection, two matching video tracks (JPEG + its 16x9 grid).
-        filters = ("[0:v]select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.1)',split=2[a][b];"
-                   "[a]scale='min(640,iw)':-2[v];[b]scale=16:9,format=gray[g]")
-        self.proc = subprocess.Popen([executable, '-nostdin', '-v', 'error', '-protocol_whitelist', 'pipe',
-            '-max_pixels', '2073600', '-probesize', '32768', '-analyzeduration', '250000',
-            '-copyts', '-f', 'flv', '-i', 'pipe:0', '-filter_complex_threads', '1', '-filter_complex', filters,
-            '-map','[v]','-c:v:0','mjpeg','-map','[g]','-c:v:1','rawvideo','-map','0:a:0',
-            '-c:a','pcm_s16le','-ar','48000','-ac','2','-fps_mode:v','passthrough','-threads','1',
-            '-allow_raw_vfw','1','-live','1','-cluster_time_limit','100','-flush_packets','1',
-            '-f','matroska','pipe:1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(self.command(executable), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL)
         self.inbox = queue.Queue(maxsize=32)
         self.writer = threading.Thread(target=self.write, daemon=True)
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -111,8 +134,9 @@ class MediaDecoder:
                 stream.write(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00')
                 while (item := self.inbox.get()) is not None:
                     kind, stamp, data = item
-                    stream.write(bytes([kind]) + len(data).to_bytes(3,'big') + (stamp & 0xffffff).to_bytes(3,'big') +
-                                 bytes([stamp >> 24,0,0,0]) + data + struct.pack('>I',11+len(data)))
+                    stream.write(b''.join((bytes([kind]), len(data).to_bytes(3,'big'),
+                                          (stamp & 0xffffff).to_bytes(3,'big'), bytes([stamp >> 24,0,0,0]),
+                                          data, struct.pack('>I',11+len(data)))))
                     stream.flush()
         except (OSError, ValueError):
             self.failed.set()
@@ -125,7 +149,7 @@ class MediaDecoder:
                     if track == 3:
                         if not data or len(data)%4 or len(data)>192000:
                             raise ValueError('Invalid PCM')
-                        self.emit('camera', dict(pcm=b64(data), sampleRateHz=48000, channels=2))
+                        self.emit('camera', dict(ptsMs=stamp, pcm=b64(data), sampleRateHz=48000, channels=2))
                     else:
                         if ((track == 1 and (len(data)>1048576 or not data.startswith(b'\xff\xd8') or not data.endswith(b'\xff\xd9')))
                                 or (track == 2 and len(data)!=144)):
@@ -164,12 +188,40 @@ class MediaDecoder:
             raise ValueError('Decoder did not complete')
 
 
+class BufferedPeer:
+    """Read available TCP bytes once for many tiny RTMP headers and chunks."""
+    def __init__(self, client):
+        self.client = client
+        self.pending = io.BytesIO()
+        self.closed = False
+
+    def recv(self, n):
+        if self.closed or not n:
+            return b''
+        part = self.pending.read(n)
+        if part:
+            return part
+        # A single recv returns immediately with the bytes available. Do not
+        # wait for a full buffer. Publisher still counts only consumed bytes
+        # for ACKs and retains its timeouts, size checks and handshake.
+        self.pending = io.BytesIO(self.client.recv(65536))
+        return self.pending.read(n)
+
+    def sendall(self, data):
+        self.client.sendall(data)
+
+
 class WindowsMedia:
-    def __init__(self, local, peer, codec, delay, emit):
-        self.local, self.peer = private_address(local), private_address(peer)
+    def __init__(self, local, peer, codec, delay, emit, stop_output=None):
+        self.local = private_address(local)
+        self.expected = None if peer == '-' else private_address(peer)
+        if self.expected == self.local:
+            raise ValueError('Publisher cannot be the receiver')
+        self.peer = None
         self.codec, self.delay, self.emit = codec, delay, emit
+        self.stop_output = stop_output
         self.lock = threading.RLock()
-        self.server = self.client = self.publisher = self.udp = None
+        self.server = self.client = self.reader = self.publisher = self.udp = self.rx_thread = None
         self.used = self.closed = False
 
     def listen(self):
@@ -188,7 +240,9 @@ class WindowsMedia:
                 s.close()
                 raise
             self.server = s
-            threading.Thread(target=self.receive, args=(s,), daemon=True).start()
+            t = threading.Thread(target=self.receive, args=(s,), daemon=True)
+            self.rx_thread = t
+            t.start()
 
     def receive(self, s):
         claimed = False
@@ -199,16 +253,30 @@ class WindowsMedia:
                 except socket.timeout:
                     continue
                 with self.lock:
-                    if self.closed or addr[0] != self.peer:
+                    try:
+                        peer = private_address(addr[0])
+                        valid = (not self.closed and self.client is None and peer != self.local and
+                                 self.expected in (None, peer) and client.getsockname()[0] == self.local and
+                                 client.getpeername()[0] == peer)
+                    except (argparse.ArgumentTypeError, OSError):
+                        valid = False
+                    if not valid:
                         client.close()
                         continue
+                    self.peer = peer
                     self.client = client
+                    try:
+                        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
                     client.settimeout(1)
-                    self.publisher = Publisher(client, lambda: MediaDecoder(self.codec,self.emit,self.delay))
+                    self.reader = BufferedPeer(client)
+                    self.publisher = Publisher(self.reader, lambda: MediaDecoder(self.codec,self.emit,self.delay))
                     publisher = self.publisher
                     claimed = True
                     s.close()
                     self.server = None
+                self.emit('lifecycle', dict(type='rtmpPhase', phase='tcp'))
                 publisher.run()
                 break
         except (EOFError, OSError, ValueError, queue.Full):
@@ -218,14 +286,26 @@ class WindowsMedia:
             if claimed:
                 self.emit('lifecycle', dict(type='link', link='rtmp', connected=False))
 
-    def open_sta(self):
+    def published_peer(self):
+        # Exactly one TCP connection can ever publish in this receiver lease.
         with self.lock:
-            if self.closed or self.udp or not self.publisher or not self.publisher.published:
+            if (self.closed or not self.client or not self.peer or not self.publisher or
+                    not self.publisher.published or self.publisher.done or
+                    self.client.getpeername()[0] != self.peer or self.client.getsockname()[0] != self.local):
+                raise ValueError('No live publisher')
+            return self.peer
+
+    def open_sta(self, confirmed=None):
+        with self.lock:
+            peer = self.published_peer()
+            if self.udp or peer != (self.expected if self.expected is not None else confirmed):
                 raise ValueError('Verified publisher required')
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
+                if hasattr(socket, 'SIO_UDP_CONNRESET'):
+                    s.ioctl(socket.SIO_UDP_CONNRESET, False)
                 s.bind((self.local,0))
-                s.connect((self.peer,9004))
+                s.connect((peer,9004))
                 s.settimeout(0.5)
             except BaseException:
                 s.close()
@@ -238,7 +318,7 @@ class WindowsMedia:
             while self.udp is s:
                 try:
                     data = s.recv(16384)
-                except socket.timeout:
+                except (socket.timeout, ConnectionResetError):
                     continue
                 if self.udp is s and 8 <= len(data) <= 16383:
                     self.emit('datagram', dict(bytes=b64(data)))
@@ -260,8 +340,12 @@ class WindowsMedia:
 
     def close(self):
         with self.lock:
+            if not self.closed and self.stop_output:
+                self.stop_output()
             self.closed = True
             self.close_sta()
+            if self.reader:
+                self.reader.closed = True
             for s in (self.server,self.client):
                 if s:
                     try:
@@ -269,5 +353,14 @@ class WindowsMedia:
                     except OSError:
                         pass
                     s.close()
-            self.server = self.client = self.publisher = None
+            pub, rx = self.publisher, self.rx_thread
+            self.server = self.client = self.reader = self.publisher = self.peer = self.rx_thread = None
+        if rx is not None and rx is not threading.current_thread():
+            rx.join(timeout=2.0)
+            if rx.is_alive() and pub and getattr(pub, 'decoder', None) is not None:
+                try:
+                    pub.decoder.proc.kill()
+                except OSError:
+                    pass
+                rx.join(timeout=1.0)
 

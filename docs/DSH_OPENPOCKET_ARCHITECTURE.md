@@ -1,6 +1,6 @@
 # dsh-openpocket 插件与宿主契约
 
-2026-12-03。一个持续的 DSH 主会话使用 Pocket 3 的镜头、机身麦和云台。用户开启观察后，视野变化可以独立唤醒该会话、转头取一张有时间证据的新图，再由同一会话决定是否开口。iOS 首版在侧载 Fish Pocket 内运行 DSH 与插件、直接调用已配置的模型服务。桌面和 Android 复用同一份 ESM。人格、记忆、模型选择和会话归 DSH。完整产品目标见[定案](GOALS.md)。
+一个持续的 DSH 主会话使用 Pocket 3 的镜头、机身麦和云台。用户开启观察后，视野变化可以独立唤醒该会话、转头取一张有时间证据的新图，再由同一会话决定是否开口。人格、记忆、模型选择和会话归 DSH。iOS 方案将 DSH 与插件嵌入侧载的 Fish Pocket，桌面和移动端复用同一份 ESM。当前 1.0.0 为本地候选版，平台实现与现场验证进度见[当前状态](STATUS.md)。完整产品目标见[定案](GOALS.md)。
 
 ## 装配与责任
 
@@ -8,7 +8,19 @@
 
 [host.ts](../dsh-openpocket/src/host.ts) 提供 Cordis 服务 `ctx.openpocket`。平台注入 `ctx.openpocketPlatform`（硬件桥、模型图像能力、凭据解析、可选拼图和图片读取）。`start` 在指定主会话上连接所选设备，先监听本地 RTMP，再执行 BLE 起播。收到起播应答后，须在同一个 epoch 同时见到新 JPEG 和机身 PCM 才挂载工具。`attach` 供已经独立确认双轨的宿主移交现有连接。两个入口都需要 `execute` 与 `confirmRisk`。单宿主一次绑定一个主会话。默认音源为 camera_mic，主动观察由操作者开启。`stop` 先取消本地工作，再尝试确认设备停播并释放链路。
 
-共享包源码、生成的 JS 均无需第三方 npm 运行时依赖或桌面 .node 扩展。已有 Node 22.13+ 使用内置类型剥离构建；安装/侧载时加载预构建 ESM。macOS Gate 工具使用的 Python、Swift 进程属于现场取证工具。正式移动插件通过应用内桥接调用，无需 Python 环境。
+插件无需第三方 npm 运行时依赖或桌面 `.node` 扩展。Node.js 22.13+ 使用内置类型剥离构建，安装或侧载时加载预构建 ESM。插件的 `version` 来自 [package.json](../dsh-openpocket/package.json)。主入口和 `dsh-openpocket/release` 导出同一组 `version` 与 `buildId`。本机工作台及获授权的调试视图可读取它们，公开与配对视图不返回这组字段。插件与原生桥分别校验，详见[复现与校验](OPENPOCKET_DELIVERY.md#复现与校验)。
+
+## 共用流程与平台适配
+
+| 层次 | 负责的行为 |
+|---|---|
+| [bootstrap.ts](../dsh-openpocket/src/bootstrap.ts) | 注册 DSH 命令与侧栏路由，解析主会话能力，管理面板打开、转交和释放。 |
+| [console.ts](../dsh-openpocket/src/console.ts) | 统一处理发现、选机、连接代、取消、起播成功后保存凭据、本机流暂停及断开清理。独立控制台与 DSH 侧栏使用同一流程。 |
+| [host.ts](../dsh-openpocket/src/host.ts)、[runtime.ts](../dsh-openpocket/src/runtime.ts) | 绑定设备和 DSH 会话，执行隐私暂停与恢复、媒体分发、动作和观察规则。控制命令和参数校验在共用插件内实现。 |
+| [platform-config.ts](../dsh-openpocket/src/platform-config.ts)、[platform.ts](../dsh-openpocket/src/platform.ts) | 校验已有的 `helperPath` 与 `windowsPaths` 配置，选择 Apple 或 Windows 接口，提供发现与启动、网络列表、凭据存储、调试租约等能力。 |
+| [capabilities.ts](../dsh-openpocket/src/capabilities.ts)、[ui-server.ts](../dsh-openpocket/src/ui-server.ts) | 根据本机适配器声明、实际接口和访问身份决定可见功能，并在服务端检查请求。配对面板无权读取或保存宿主凭据、切换本机网络或开启本机调试。 |
+
+旧的 `mac-console.ts` 与 `mac-bootstrap.ts` 只为原有调用保留兼容入口。新平台实现通过适配器接入共用流程。缺少桥接组件时仍可打开桌面面板并查看配置提示，扫描与连接保持关闭。在 Windows 上必须指定 Python、工作脚本、WinRT 助手和 FFmpeg 的本机绝对路径。
 
 ## 五个硬件原语
 
@@ -20,7 +32,12 @@
 4. **display**。update 接收 ViewState 快照，onAction 返回用户操作。表情、卡片和预览都使用宿主管理的资源引用。A/B 切换不重建媒体或 DSH 会话；低频模型选帧和实时预览独立消费。
 5. **lifecycle**。now 给出 epoch 和单调时间；提供前后台、链路、热状态、内存压力、媒体缺口、系统音频路由。openUserMic 仅在用户选择对应模式时打开本机/耳机输入并赋予 user_mic 标签。断链、进入后台、严重过热或内存压力时撤销订阅、取消未完成回合、动作和播音；恢复须新建会话代并重新建立媒体与姿态基线。
 
-**各平台绑定**。iOS 在 Fish Pocket 的 Swift 层提供 CoreBluetooth、热点接口本地 RTMP、系统解码/音频会话和现有界面/WebView；前台、常亮、用户手动开启热点并输入凭据。macOS/Windows 的官方桌面 DSH 直接加载相同包，由宿主能力或窄 IPC 适配 CoreBluetooth/Windows GATT、已有 LAN 接收、原生媒体/音频和窗口生命周期。Android DSH Go 在应用内服务提供 BluetoothGatt、RTMP、系统编解码、音频焦点与前台生命周期。各平台对不具备的能力明确报 unavailable。四种平台分别完成真实设备验收，iOS 优先。
+**各平台绑定**
+
+- macOS 通过独立 Swift 助手接入 CoreBluetooth、系统媒体框架和钥匙串。用户选择相机 AP 自动切网时，助手使用 CoreWLAN，并在退出时尝试恢复原网络。
+- iOS 由 Fish Pocket 内嵌 Swift 代码提供 CoreBluetooth、热点接口本地 RTMP、系统解码和音频会话。App 负责界面、原生取景和生命周期。热点由用户手动开启。
+- Windows 通过 WinRT GATT、Python 工作进程、FFmpeg 和 WinMM 接入设备。连接使用 STA。本机网络选择器只取已保存的网络名称与当前连接状态。用户主动记住的本次凭据由独立的 Windows 凭据管理器条目保存。
+- Android DSH Go 已定义桥接契约。宿主还需实现 BluetoothGatt、RTMP、系统编解码、音频焦点与前台生命周期，并进行设备验收。
 
 **可选远程模式**。桥代理仍在持有相机的端侧。建议包络包含 version、epoch、requestId、primitive、method、deadline 和有界二进制附件；应答回相同 requestId，事件带 source、seq、PTS 和单调时间。WSS 加鉴权令牌，或在已鉴权的私有覆盖网内使用加密连接；令牌由宿主管理。授权按设备、会话和动作区分，重复/过期运动请求拒绝；取消与急停走高优先级通道。断连清队列，不重放写操作。用代理端时间戳建立同代顺序，未经校准的异机接收时间无法证明转后采集。远程适配是可选部署，随身首版不要求服务器。
 
@@ -57,17 +74,17 @@ DUML 编解码按 v1 10 位帧长、little-endian 序号、头 CRC8 初值 0x77 
 
 形态 A 默认大屏展示 expressionImage/cardImage 与字幕，可折叠的 previewId 小窗，底部常驻急停、静音、停看、回中；右上角手动一键切 B。B 以同一实时取景为主，叠加字幕、BLE/RTMP/DSH/模型状态、声源与方向微调。两个视图共享 ViewState、订阅和会话。静音停止输出，停看撤销主动视觉；手动微调和回中走同一运动限位。急停先在本机撤销会话、采集及播放，并在控制链仍可用时调用经过授权的宿主停播回退。实际停播欠确认需提示操作者检查机身。
 
-## 已交付与接入次序
+## 工作台与平台接入
 
-[网页面板](../dsh-openpocket/web/index.html) 通过 [内存路由](../dsh-openpocket/src/ui-server.ts) 复用同一份 ViewState。可由宿主挂载 Request/Response 处理器，也可显式启用 127.0.0.1 上带临时私有路径的 HTTP/SSE。普通操作带连接代号，急停立即使排队中的旧操作失效。网页取景使用有界 JPEG 快照，最高每秒十次；原生宿主可显示 previewId 对应的连续取景。面板的 480p/720p 选择用于下一次起播。切换 A/B、折叠小窗、换麦均保持当前会话。
+[网页面板](../dsh-openpocket/web/index.html) 通过 [内存路由](../dsh-openpocket/src/ui-server.ts) 复用同一份 ViewState。可由宿主挂载 Request/Response 处理器，也可显式启用 127.0.0.1 上带临时私有路径的 HTTP/SSE。普通操作带连接代号，急停立即使排队中的旧操作失效。网页取景只保留最新的待发 JPEG 快照，最高每秒 30 帧。向下滚动时同一图像可移至右上角，不新增图像请求通道。关闭会话仍会禁止媒体访问，面板另外记录停播结果，以免把清理时的访问限制显示成隐私暂停。原生宿主可显示 previewId 对应的连续取景。面板的 480p、720p、1080p 选择用于下一次起播。工作台只显示 Pocket 3 机身麦电平。DSH 宿主可独立设置语音输入。切换布局和折叠小窗均保持当前会话。
 
-第 2 轮离线测试覆盖共享协议、宿主、工具、语音/VL 和网页面板。平台仍须提供五原语、真实媒体时钟与延迟标定、附件拼图和原生入口。第 3 轮对接官方桌面 DSH、可选远程桥、Fish Pocket 和 DSH Go。现场依次确认独立起播、直播态云台实转与 iPhone 热点/蜂窝热基线。回声窗口默认 2000 ms 加 300 ms 抖动，仅为初始配置，现场按实测更新。
+离线测试覆盖共享协议、宿主、工具、语音/VL 和网页面板。现场需依次确认独立起播、直播态云台实转与 iPhone 热点/蜂窝热基线。回声窗口默认 2000 ms 加 300 ms 抖动，仅为初始配置，现场按实测更新。用于验证转稳后采集时间的延迟上界需要单独标定。
 
-## 第 3 轮平台实现
+### 桥接与发布者
 
-desktop-bridge.ts 已实现所有五原语的命令、媒体事件、背压、取消和释放。姿态包携带端侧单调时间，晚到的 04/05 不会延长其有效期。Apple 平台已提供 Swift 原生实现，macOS 使用受控子进程，Fish Pocket 使用单 App 内的 socketpair 和静态 N-API 入口。RTMP 接收器绑定指定私网地址，一代仅接收一个发布者；开启 STA 控制须进一步匹配选定的相机地址，再验证其 PP-101 身份。远程模块实现 WSS 两端，端侧仅接受已认证连接的白名单操作并核对设备和接收地址，急停使待处理操作失效。Windows 已有与 macOS 相同的宿主适配与 IPC 入口，第 4 轮已补充 Windows 本地后端源码及配套说明，WinRT 与真实系统端点待 Windows 验收。Android 本轮交付宿主契约。[桌面与远程](DESKTOP_DSH_BRIDGE.md) · [iOS 集成](IOS_FISH_POCKET_INTEGRATION.md) · [Android 接入](ANDROID_DSH_GO_BRIDGE.md)
+[desktop-bridge.ts](../dsh-openpocket/src/desktop-bridge.ts) 处理五原语的命令、媒体事件、背压、取消和释放。姿态包携带端侧单调时间，晚到的 04/05 不会延长其有效期。RTMP 接收器绑定指定私网地址，一代仅接收一个发布者。工作台的推流 IPv4 留空时，接收器按本次连接来源校验并回填地址。指定地址时只接受该来源。开启 STA 控制还须匹配本次发布者并核验 PP-101 型号。远程模块实现 WSS 两端，端侧仅接受已认证连接的白名单操作并核对设备和接收地址，急停使待处理操作失效。[桌面与远程](DESKTOP_DSH_BRIDGE.md) · [iOS 集成](IOS_FISH_POCKET_INTEGRATION.md) · [Android 接入](ANDROID_DSH_GO_BRIDGE.md)
 
-## 第 4 轮终审后入口
+### 启动与异常处理
 
 当前分发件、三个门控和各平台的验收边界见[离线交付与现场入口](OPENPOCKET_DELIVERY.md)。启动时即接管急停与生命周期事件；起播应答丢失后会在仍有控制链时尝试停播退出。近期画面按变化阈值保留，宿主缺少拼图服务时发送有时间标记的多图附件。观察预算可以在 watchOptions 中设置。每个音源的实时输入队列与待转写的完整片段独立，每源最多保留两个待转写片段。外放被打断后继续处理实际停声事件。内置 STT 可按端点选择已知长度的逐段 WAV，或在采集期间上传分块 WAV 并解析 SSE 最终转写。
 

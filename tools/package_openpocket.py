@@ -13,14 +13,17 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT/'dsh-openpocket'
-MODULES = """bridge client commands cordis-session datalink desktop-bridge diagnostic-log duml edge-policy gimbal host index
-livestream mac-bootstrap mac-console mock observation providers/openai-compat remote-bridge runtime sidebar-rpc speech startup-diagnostics tools transaction ui-server vision wifi-networks""".split()
-ASSETS = """LICENSE package.json cordis.patch.yml README.md bin/openpocket-console.mjs native/mac-console.mjs native/local.mjs native/local-streams.mjs native/desktop-rtmp.mjs native/gate-ble.mjs native/saved-wifi-store.mjs native/tls-websocket.mjs native/windows.mjs
+MODULES = """bootstrap bridge capabilities client commands console cordis-session datalink desktop-bridge diagnostic-log duml edge-policy gimbal host index
+livestream mac-bootstrap mac-console mcp mock observation platform platform-config providers/openai-compat remote-bridge runtime sidebar-rpc speech startup-diagnostics tools transaction ui-server vision wifi-networks""".split()
+ASSETS = """LICENSE package.json cordis.patch.yml README.md bin/openpocket-console.mjs bin/openpocket-mcp.mjs native/mac-console.mjs native/local.mjs native/local-streams.mjs native/desktop-rtmp.mjs native/gate-ble.mjs native/interfaces.mjs native/saved-wifi-store.mjs native/tls-websocket.mjs native/windows.mjs
 web/index.html web/panel.css web/panel.mjs web/loopback.mjs""".split()
+SOURCES = ['src/'+m+'.ts' for m in MODULES] + ['src/release.d.ts']
+LIB = ['lib/'+m+'.js' for m in MODULES] + ['lib/release.js']
+MEMBERS = sorted(ASSETS + SOURCES + LIB)
 APPLE = ['ios/FishPocketOpenPocketBridge/'+p for p in """OpenPocketBridgeProtocol.swift EmbeddedBinding.swift OpenPocketBridgeRouter.swift
 MediaDecoder.swift OpenPocketAudioCore.swift OpenPocketBleCore.swift PocketMedia.swift OpenPocketRtmpCore.swift OpenPocketBinding.c
 OpenPocketIOSLifecycle.swift OpenPocketBridgeSelfTest.swift OpenPocketBinding.h InfoPlist_OpenPocket_Additions.xml""".split()] + ['docs/IOS_FISH_POCKET_INTEGRATION.md', 'LICENSE']
-WINDOWS = ['desktop/windows/'+p for p in ['ble.cpp','win_media.py','win_audio.py','worker.py','README.md']] + [
+WINDOWS = ['desktop/windows/'+p for p in ['ble.cpp','win_media.py','win_audio.py','win_wifi.py','win_saved_wifi.py','worker.py','README.md']] + [
     'tools/gate0_rtmp_wire.py','tools/hg212_rtmp_monitor.py', 'LICENSE']
 SECRET = re.compile(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{24,}|gh[pousr]_[A-Za-z0-9]{32,}|AKIA[A-Z0-9]{16})'
                     rb'|/(?:Users|home)/[a-z0-9_.-]+/|[a-z]:\\+Users\\+[a-z0-9_.-]+\\+'
@@ -40,7 +43,7 @@ def checked(root, name):
 
 
 def check_docs(tree):
-    subprocess.run([sys.executable, '-B', ROOT/'tools/check_openpocket_docs.py', '--tree', tree], check=True)
+    subprocess.run([sys.executable, '-B', '-X', 'utf8', ROOT/'tools/check_openpocket_docs.py', '--tree', tree], check=True)
 
 
 def check_tool_imports(staging):
@@ -55,18 +58,73 @@ def check_tool_imports(staging):
                     tools], cwd=staging, check=True)
 
 
-def source_zip(out, names):
+def source_zip(out, names, version):
+    contents = {name: checked(ROOT, name) for name in names}
+    contents['VERSION'] = (version + '\n').encode('ascii')
     with zipfile.ZipFile(out, 'w') as archive:
-        for name in sorted(names):
+        for name in sorted(contents):
             entry=zipfile.ZipInfo(name)
+            entry.create_system=3
             entry.external_attr=0o100644 << 16
-            archive.writestr(entry, checked(ROOT,name), compress_type=zipfile.ZIP_DEFLATED)
+            archive.writestr(entry, contents[name], compress_type=zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(out) as archive:
-        if sorted(archive.namelist())!=sorted(names) or any(archive.read(n)!=checked(ROOT,n) for n in names):
+        if archive.namelist()!=sorted(contents) or any(archive.read(n)!=data for n,data in contents.items()):
             raise ValueError('Source ZIP verification failed')
         extracted=out.with_suffix('')
         archive.extractall(extracted)
         check_docs(extracted)
+
+
+def verify_build(pkg, version):
+    # Independent of Node's manifest traversal. Only relative names and shipped bytes
+    # enter the fingerprint, never file attributes or repository state.
+    digest = hashlib.sha256(b'OpenPocket/plugin/v1\0')
+    for name in MEMBERS:
+        if name != 'lib/release.js':
+            data = checked(pkg, name)
+            digest.update(f'{name}\0{len(data)}\0'.encode('ascii'))
+            digest.update(data)
+    build_id = digest.hexdigest()[:20]
+    expected = f'export const version = "{version}"\nexport const buildId = "{build_id}"\n'
+    if checked(pkg, 'lib/release.js') != expected.encode('ascii'):
+        raise ValueError('Package version or build fingerprint mismatch')
+    return build_id
+
+
+def release_files(staging, packages, version, build_id):
+    # Path ordering is case-insensitive on Windows. Sort the portable names.
+    artifacts = []
+    for file in sorted(packages, key=lambda f: f.name):
+        data = file.read_bytes()
+        artifacts.append(dict(name=file.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    release = staging/'release.json'
+    metadata = dict(version=version, buildId=build_id, artifacts=artifacts)
+    release.write_bytes((json.dumps(metadata, indent=2, sort_keys=True) + '\n').encode('ascii'))
+    sums = staging/'SHA256SUMS'
+    files = sorted([*packages, release], key=lambda f: f.name)
+    sums.write_bytes(''.join(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n'
+                             for f in files).encode('ascii'))
+    return files + [sums]
+
+
+def store_verified(out, files):
+    # Check all names before creating any file. Exclusive creates also refuse a
+    # destination that appeared between preflight and the final copy.
+    pending = []
+    for file in files:
+        target = out/file.name
+        if target.is_symlink() or target.exists():
+            if target.is_symlink() or not target.is_file() or file.read_bytes() != target.read_bytes():
+                raise FileExistsError('Select a different output directory for changed deliverables')
+        else:
+            pending.append((file, target))
+    for file, target in pending:
+        with file.open('rb') as source, target.open('xb') as dest:
+            shutil.copyfileobj(source, dest)
+    for file in files:
+        if (out/file.name).read_bytes() != file.read_bytes():
+            raise ValueError('Output verification failed')
+        print(hashlib.sha256(file.read_bytes()).hexdigest(), file.name)
 
 
 def package(out):
@@ -77,37 +135,43 @@ def package(out):
         staging=Path(tmp)
         check_tool_imports(staging)
         pkg=staging/'package'
-        src=['src/'+m+'.ts' for m in MODULES]
-        lib=['lib/'+m+'.js' for m in MODULES]
-        for name in ASSETS+src+['build.mjs']:
+        for name in ASSETS+SOURCES+['build.mjs']:
             target=pkg/name
             target.parent.mkdir(parents=True,exist_ok=True)
             target.write_bytes(checked(PLUGIN,name))
             if name.startswith('bin/'):
                 target.chmod(0o755)
-        manifest=json.loads((pkg/'package.json').read_text())
+        manifest=json.loads((pkg/'package.json').read_bytes())
+        version=manifest.get('version')
+        if (manifest.get('name') != 'dsh-openpocket' or manifest.get('private') is not True
+                or not isinstance(version, str) or not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version)
+                or sorted(manifest.get('files', [])) != MEMBERS):
+            raise ValueError('Unexpected package identity, version or allowlist')
         if any(manifest.get(k) for k in ['dependencies','optionalDependencies','peerDependencies','bundledDependencies']):
             raise ValueError('Unexpected runtime dependency')
         subprocess.run(['node','build.mjs'],cwd=pkg,check=True)
-        for name in lib:
+        build_id=verify_build(pkg, version)
+        for name in LIB:
             if checked(pkg,name)!=checked(PLUGIN,name):
                 raise ValueError('Rebuild the current tree before packaging: '+name)
-        for name in ASSETS+src+lib:
+        for name in MEMBERS:
             if name.endswith(('.js','.ts','.mjs')):
-                code=(pkg/name).read_text()
+                code=(pkg/name).read_text(encoding='utf-8')
                 for spec in re.findall(r'''(?:\bfrom\s*|(?<![\w.$])import\s*\(\s*|\bimport\s+)['"]([^'"]+)['"]''',code):
                     if not spec.startswith(('./','../','node:')):
                         raise ValueError('External static import in '+name)
         empty_config=staging/'empty.npmrc'
         empty_config.touch()
-        result=subprocess.run(['npm','pack','--offline','--ignore-scripts','--json','--cache',str(staging/'npm-cache'),
+        result=subprocess.run(['npm.cmd' if sys.platform == 'win32' else 'npm',
+                               'pack','--offline','--ignore-scripts','--json','--cache',str(staging/'npm-cache'),
                                '--userconfig',str(empty_config),'--pack-destination',str(staging)],
                               cwd=pkg,capture_output=True,check=True)
-        tgz=staging/json.loads(result.stdout)[0]['filename']
-        names=set(ASSETS+src+lib)
+        tgz=staging/f'dsh-openpocket-{version}.tgz'
+        if json.loads(result.stdout)[0]['filename'] != tgz.name:
+            raise ValueError('Wrong npm package version')
         with tarfile.open(tgz,'r:gz') as archive:
             members=archive.getmembers()
-            if sorted(m.name for m in members)!=sorted('package/'+n for n in names):
+            if sorted(m.name for m in members)!=['package/'+n for n in MEMBERS]:
                 raise ValueError('Unexpected package contents')
             for m in members:
                 if m.uname or m.gname or m.uid or m.gid:
@@ -120,22 +184,14 @@ def package(out):
         with tarfile.open(tgz,'r:gz') as archive:
             archive.extractall(unpacked, filter='data')
         check_docs(unpacked/'package')
-        for entry in ['lib/index.js','native/local-streams.mjs','native/saved-wifi-store.mjs']:
+        for entry in ['lib/index.js','lib/release.js','native/local-streams.mjs','native/saved-wifi-store.mjs']:
             subprocess.run(['node','--input-type=module','-e','await import(process.argv[1])',
-                            str(unpacked/'package'/entry)],check=True)
-        ios=staging/'FishPocketOpenPocketBridge-src.zip'
-        windows=staging/'WindowsOpenPocketBridge-src.zip'
-        source_zip(ios,APPLE)
-        source_zip(windows,WINDOWS)
-        for file in [tgz,ios,windows]:
-            target=out/file.name
-            if target.exists() and file.read_bytes()!=target.read_bytes():
-                raise FileExistsError('Select a different output directory for changed deliverables')
-        for file,count in [(tgz,len(names)),(ios,len(APPLE)),(windows,len(WINDOWS))]:
-            target=out/file.name
-            if not target.exists():
-                shutil.copyfile(file,target)
-            print(hashlib.sha256(target.read_bytes()).hexdigest(),target.name,count,'files')
+                            (unpacked/'package'/entry).as_uri()],check=True)
+        ios=staging/f'FishPocketOpenPocketBridge-{version}-src.zip'
+        windows=staging/f'WindowsOpenPocketBridge-{version}-src.zip'
+        source_zip(ios,APPLE,version)
+        source_zip(windows,WINDOWS,version)
+        store_verified(out, release_files(staging, [tgz,ios,windows], version, build_id))
 
 
 if __name__=='__main__':

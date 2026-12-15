@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindMacCommands } from '../lib/mac-bootstrap.js'
-import { apply } from '../lib/index.js'
+import { apply, validatePluginConfig } from '../lib/index.js'
 
 const url = 'http://127.0.0.1:52389/p/' + 'a'.repeat(64) + '/'
 const signal = () => new AbortController().signal
@@ -18,7 +18,7 @@ function setup(overrides = {}, deps = {}) {
   let command, options, opened = 0, listened = 0, closed = 0
   const ctx = {commands: {register(c) { command = c }}, ...overrides}
   const mac = bindMacCommands(ctx, {}, '/example/openpocket-mac', {
-    mac: true,
+    mac: true, platform: 'darwin',
     async listen(_host, opts) {
       options = opts; listened++
       return {url, async close() { closed++ }}
@@ -30,7 +30,7 @@ function setup(overrides = {}, deps = {}) {
     run: (who, rawInput = '', op = signal()) => command.handler({agent: who, rawInput, signal: op})}
 }
 
-test('Cordis apply registers the eight tools and a late Mac command without a platform or side effects', async () => {
+test('Cordis registers twelve tools and the supported operator commands without device I/O', async () => {
   let command, register, disposed, host, systemPromptBound = false
   const tools = []
   apply({
@@ -46,7 +46,7 @@ test('Cordis apply registers the eight tools and a late Mac command without a pl
   assert.equal(systemPromptBound, true)
   assert.equal(tools.length, 12)
   assert.equal(host.session('sample'), undefined)
-  if (process.platform === 'darwin') {
+  if (['darwin','ios','win32'].includes(process.platform)) {
     register({commands: {register(c) { command = c }}})
     assert.equal(command.name, 'pocket')
     assert.equal(command.recordInput, false)
@@ -179,7 +179,7 @@ test('Cordis strict property lookup uses ctx.get for optional services and await
   }})
   apply(ctx)
   assert.equal(tools.length, 12)
-  if (process.platform === 'darwin') assert.equal(typeof commandRegistration, 'function')
+  if (['darwin','ios','win32'].includes(process.platform)) assert.equal(typeof commandRegistration, 'function')
   assert.ok(host.panel)
   await dispose()
   assert.equal((await host.panel.handle(new Request('http://127.0.0.1/api/state'))).status, 410)
@@ -198,7 +198,7 @@ test('plugin-scope listener survives agent scope disposal and unload of commands
   }
   let closed = 0
   const boot = bindMacCommands({inject(_deps, register) { register(scope) }}, {}, undefined, {
-    mac:true, async listen() { return {url, async close() {closed++}} }, async open() {},
+    mac:true, platform:'darwin', async listen() { return {url, async close() {closed++}} }, async open() {},
   })
   const owner = {id:'modelled-agent', ctx:{on() { throw Error('Agent scope will be disposed before dispatch') }}}
   const run = (rawInput='') => cmd.handler({agent:owner, rawInput, signal:signal()})
@@ -327,4 +327,47 @@ test('bound sessionScope returns openpocket/busy error code when another session
   assert.equal(busy.ok,false)
   assert.equal(busy.error.code,'openpocket/busy')
   assert.match(busy.error.message,/另一个会话/)
+})
+
+const windowsPaths = { python:'C:/Python/python.exe', worker:'D:/OpenPocket/desktop/windows/worker.py',
+  ffmpeg:'C:/Program Files/ffmpeg/bin/ffmpeg.exe', ble:'D:/OpenPocket/OpenPocketBLE.exe' }
+test('Windows paths must be explicit local filenames, never a shell command, share or relative path', () => {
+  assert.deepEqual(validatePluginConfig({windowsPaths}).windowsPaths,windowsPaths)
+  for (const windowsPaths of [null,{}]) assert.throws(()=>validatePluginConfig({windowsPaths}))
+  for (const invalid of [{worker:undefined}, {extra:true}, {ble:'OpenPocketBLE.exe'}, {python:'C:python.exe'},
+    {ffmpeg:'//example.invalid/share/ffmpeg.exe'}, {worker:'C:/tools/other.py'},
+    {ble:'C:/dir/../other.exe'}, {python:'C:/tool.exe:stream.exe'}, {worker:'C:/bad\0/worker.py'},
+    {ffmpeg:'C:/tools/ffmpeg.cmd'}, {ble:'C:/tools/bridge.exe --help'}]) {
+    assert.throws(()=>validatePluginConfig({windowsPaths:{...windowsPaths,...invalid}}))
+  }
+})
+test('a cold desktop sidebar wins over the external browser before its first watch', async t => {
+  const h=setup({connection:{fetch:{register(){return async()=>{}}}}})
+  t.after(()=>h.mac.dispose())
+  const reply=await h.run(agent('cold-desktop'))
+  assert.equal(reply.kind,'success')
+  assert.match(reply.text,/侧栏/)
+  assert.deepEqual(h.counts(),[1,0,0])
+})
+test('Windows uses the authenticated sidebar and never passes its URL to a browser', async t => {
+  const who=agent('windows-session')
+  const disconnected=setup({}, {mac:undefined,platform:'win32',windowsPaths})
+  t.after(()=>disconnected.mac.dispose())
+  assert.equal((await disconnected.run(who)).kind,'error')
+  assert.deepEqual(disconnected.counts(),[0,0,0])
+  const routes=new Map()
+  const h=setup({connection:{fetch:{register(route){
+    routes.set(route.path,route)
+    return async()=>{routes.delete(route.path)}
+  }}}},{mac:undefined,platform:'win32',windowsPaths})
+  t.after(()=>h.mac.dispose())
+  assert.equal(routes.size,3)
+  const reply=await h.run(who)
+  assert.equal(reply.kind,'success')
+  assert.match(reply.text,/侧栏/)
+  assert.doesNotMatch(reply.text,/127\.0\.0\.1|\.exe|\.py/)
+  assert.deepEqual(h.options().windowsPaths,windowsPaths)
+  assert.deepEqual(h.counts(),[1,0,0])
+  assert.equal((await h.run(who,'close')).kind,'success')
+  assert.deepEqual(h.counts(),[1,0,1])
 })

@@ -17,56 +17,56 @@
     </div>
     <div id="links" class="hud-links" aria-label="链路状态">
       <span data-pill="ble" title="蓝牙控制链路：用于扫描、配对、Wi-Fi 入网与 RTMP 起停播"><i></i>BLE <b id="ble">离线</b></span>
-      <span data-pill="rtmp" title="实时图传链路：Pocket 3 推流到本机的 H.264 视频与 48 kHz 机身麦音频"><i></i>RTMP <b id="rtmp">未起播</b></span>
+      <span data-pill="rtmp" title="实时图传链路：Pocket 3 推流到本机的 H.264 视频与 48 kHz Mic 音频"><i></i>RTMP <b id="rtmp">未起播</b></span>
       <span data-pill="sta" title="局域网 UDP:9004 双向控制链路：负责云台转动、参数调节、姿态遥测与智能跟随"><i></i>STA <b id="sta">离线</b></span>
     </div>
   </header>
   <p id="session-scope" class="hint" role="status" hidden></p>
-  <p id="wifi-save-warning" class="publisher-check" role="alert" hidden>未能将 Wi-Fi 保存到系统钥匙串。下次连接请手动输入。</p>
-  <p id="wifi-restore-warning" class="publisher-check" role="alert" hidden>未确认 Mac 已恢复原 Wi-Fi。请检查系统网络并手动连接。</p>
+  <p id="publisher-status" class="hint" role="status" hidden></p>
+  <p id="wifi-save-warning" class="publisher-check" role="alert" hidden>未能将 Wi-Fi 保存到系统凭据库。下次连接请手动输入。</p>
+  <p id="wifi-restore-warning" class="publisher-check" role="alert" hidden>未确认本机已恢复原 Wi-Fi。请检查系统网络并手动连接。</p>
 
   <details id="wizard" class="wizard" open hidden>
     <summary><span>连接向导</span><span id="connection-progress" role="status">准备连接</span></summary>
+    <p id="bridge-setup" class="publisher-check" role="status" hidden></p>
     <form id="connection-form" method="post" autocomplete="off">
       <section class="wizard-section">
         <div class="wizard-section-head">
           <span class="section-title">1. 选择 Pocket 3</span>
-          <button id="scan" type="button" class="scan">扫描附近设备</button>
+          <button id="scan" type="button" class="scan" disabled>扫描附近设备</button>
         </div>
         <div id="candidates" role="radiogroup" aria-label="附近的 Pocket 3"></div>
-        <p id="scan-result" class="hint" role="status">点击扫描以查找附近的相机。</p>
+        <p id="scan-result" class="hint" role="status" hidden></p>
       </section>
 
       <section class="wizard-section">
         <span class="section-title">2. 网络与画质</span>
-        <label>网络模式<select id="network-mode"><option value="sta">热点 / 路由器（STA · 画面 + Mic）</option><option value="ap">相机直连（AP · 免个人热点）</option></select></label>
+        <label>网络模式<select id="network-mode" disabled><option value="sta">热点 / 路由器（STA · 画面 + Mic）</option><option id="ap-mode-option" value="ap" hidden disabled>相机直连（AP · 免个人热点）</option></select></label>
 
         <div id="ap-mode-fields" class="sta-wifi-fields" hidden>
-          <label class="toggle"><input type="checkbox" id="auto-switch-wifi">允许 Mac 切换至 Pocket 3 热点，停播后尝试恢复原网络</label>
-          <p id="ap-mode-hint" class="hint">直连相机可预览画面和控制云台，无机身麦音频。若无法确认原网络或切换失败，请手动连接相机热点。</p>
+          <label id="auto-switch-row" class="toggle" hidden><input type="checkbox" id="auto-switch-wifi">允许本机切换至 Pocket 3 热点，停播后尝试恢复原网络</label>
+          <p id="ap-mode-hint" class="hint">直连相机可预览画面和控制云台，无 Mic 音频。若无法确认原网络或切换失败，请手动连接相机热点。</p>
         </div>
 
         <div id="sta-wifi-fields" class="sta-wifi-fields">
-          <div class="publisher-check" id="ios-hotspot-note" hidden>
-            <p><strong>iOS 个人热点</strong>　请按「设置 → 个人热点」手动填写名称与密码，并开启「最大兼容性」。仅勾选「记住此次 Wi-Fi」后才保存。</p>
-          </div>
           <div class="publisher-check" id="wifi-security-warning" role="alert" hidden>
             <p><strong>当前 Wi-Fi 使用 WPA3</strong>。Pocket 3 可能入网超时，iPhone 热点请在「个人热点」开启「最大兼容性」。</p>
           </div>
-          <label>已知 Wi-Fi<select id="wifi-select" aria-describedby="wifi-hint"><option value="">选择网络或手动输入</option></select></label>
+          <label id="wifi-picker-row" hidden>已知 Wi-Fi<select id="wifi-select" aria-describedby="wifi-hint"><option value="">选择网络或手动输入</option></select></label>
           <label>SSID<input id="ssid" required maxlength="32" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="输入热点或路由器名称"></label>
           <label>Wi-Fi 密码<input id="wifi-password" type="password" maxlength="255" autocomplete="off" placeholder="输入 Wi-Fi 密码"></label>
-          <label class="toggle"><input type="checkbox" id="use-keychain-password">起播时从 macOS 钥匙串申请密码</label>
-          <div id="saved-wifi-row" class="saved-wifi-row">
-            <label class="toggle"><input type="checkbox" id="remember-wifi">记住此次 Wi-Fi（密码保存在系统钥匙串）</label>
-            <button type="button" id="clear-saved-wifi" class="clear-saved-btn" hidden>清除已保存</button>
+          <label id="wifi-lookup-row" class="toggle" hidden><input type="checkbox" id="use-keychain-password">起播时向系统申请读取 Wi-Fi 密码</label>
+          <div id="saved-wifi-row" class="saved-wifi-row" hidden>
+            <label class="toggle"><input type="checkbox" id="remember-wifi">记住此次 Wi-Fi</label>
+            <button type="button" id="clear-saved-wifi" class="clear-saved-btn" disabled>清除已保存的 Wi-Fi</button>
           </div>
+          <p id="saved-wifi-status" class="hint" role="status" hidden></p>
           <p id="legacy-wifi-note" class="hint" hidden>旧版 Wi-Fi 数据无法直接复用。请清除已保存数据，再手动输入并按需勾选保存。</p>
           <details class="tips-disclosure">
             <summary>热点与密码说明</summary>
             <div class="tips-body">
-              <p id="wifi-hint" class="hint">密码可手动输入。勾选钥匙串后仅在点击「配对并起播」时申请。勾选「记住此次 Wi-Fi」会将网络名称和密码存到系统钥匙串。已保存的密码不会回传网页。</p>
-              <p id="iphone-hotspot-hint" class="hint"><span id="iphone-hotspot-action">使用 iPhone 热点时，请保持 iPhone 解锁并停留在「设置 → 个人热点」，再点击「配对并起播」。</span>离开该页面约 90 秒后，即使 Mac 仍连着热点，Pocket 3 也可能搜不到它。</p>
+              <p id="wifi-hint" class="hint">可手动输入 Wi-Fi 名称和密码。</p>
+              <p id="iphone-hotspot-hint" class="hint"><span id="iphone-hotspot-action">使用 iPhone 热点时，请保持 iPhone 解锁，在「设置 → 个人热点」开启「允许其他人加入」和「最大兼容性」，停留在该页再点击「配对并起播」。</span>离开该页面约 90 秒后，即使本机仍连着热点，Pocket 3 也可能搜不到它。</p>
             </div>
           </details>
         </div>
@@ -81,19 +81,22 @@
             <option value="30" selected>30 fps</option>
             <option value="25">25 fps</option>
           </select></label>
-          <label title="RTMP 目标视频码率，越高越清晰但对 Wi-Fi 稳定性要求更高；超过 6000 kbps 为超出 Mimo 默认上限的高码率档（下次起播生效）">码率<select id="stream-bitrate">
-            <option value="1500">1500 kbps</option>
-            <option value="2000">2000 kbps</option>
-            <option value="3000" selected>3000 kbps</option>
-            <option value="4000">4000 kbps</option>
-            <option value="6000">6000 kbps（Mimo 上限）</option>
-            <option value="8000">8000 kbps（超频）</option>
-            <option value="10000">10000 kbps（超频）</option>
-            <option value="12000">12000 kbps（超频）</option>
-            <option value="16000">16000 kbps（极高）</option>
-            <option value="20000">20000 kbps（上限）</option>
+          <label title="RTMP 目标码率（下次起播生效；1–6 Mbps 实机稳跑满帧）">码率<select id="stream-bitrate">
+            <option value="auto">自适应</option>
+            <optgroup label="固定目标">
+              <option value="1000">1 Mbps</option>
+              <option value="1500">1.5 Mbps</option>
+              <option value="2000">2 Mbps</option>
+              <option value="3000" selected>3 Mbps</option>
+              <option value="4000">4 Mbps</option>
+              <option value="6000">6 Mbps</option>
+            </optgroup>
           </select></label>
         </div>
+        <label id="adaptive-target-field" hidden>自适应目标码率
+          <select id="adaptive-target" aria-describedby="adaptive-hint"></select>
+          <span class="hint" id="adaptive-hint">切换分辨率会自动更新建议目标，实际码率由相机按链路调节。</span>
+        </label>
 
         <label>本机接收 IPv4<input id="local-address" required list="private-interfaces" inputmode="decimal" spellcheck="false" placeholder="选择或输入私有 IPv4"></label>
         <datalist id="private-interfaces"></datalist>
@@ -103,10 +106,9 @@
         <summary>高级选项（控制通道 / 延迟 / 强制配对）</summary>
         <div class="advanced-grid">
           <label>控制通道<select id="control-route"><option value="sta" selected>STA UDP:9004（支持云台控制 · 推荐）</option><option value="ble">BLE（仅姿态遥测）</option></select></label>
-          <label>相机 STA IPv4（可选）<input id="publisher" inputmode="decimal" spellcheck="false" placeholder="留空后需确认推流设备"></label>
+          <label id="publisher-field"><span id="publisher-title">相机推流 IPv4（可选）</span><input id="publisher" inputmode="decimal" spellcheck="false" autocomplete="off" placeholder="留空自动识别本次推流地址"></label>
           <label>实测延迟上界（ms）<input id="maximum-delay" type="number" min="1" max="60000" step="any" placeholder="留空表示未标定"></label>
           <p class="hint advanced-span">未标定时可预览，无法确认转稳后画面的采集时间。请只填写包含编码、传输和解码的实测延迟上界。</p>
-          <label class="toggle" title="启用 08/78 自适应码率（默认关闭采用固定目标码率；弱网可勾选）"><input type="checkbox" id="stream-bitrate-adaptive">自适应码率 (Auto)</label>
           <label class="toggle" title="RTMP 推流同时把高清录像写入相机 microSD 卡 (copy2SD，会增大发热与 SD 占用)"><input type="checkbox" id="stream-copy2sd">推流同时录卡 (copy2SD)</label>
           <label class="toggle advanced-span"><input type="checkbox" id="require-new-pairing">强制首次配对（重新在机身屏幕确认）</label>
         </div>
@@ -115,10 +117,6 @@
       <div class="connect-row">
         <button type="submit" id="pair" class="primary" aria-describedby="iphone-hotspot-hint" disabled>配对并起播</button>
       </div>
-      <div class="publisher-check" id="publisher-check" hidden>
-        <p>请核对路由器或热点的相机地址与推流来源 <strong id="publisher-address"></strong> 一致。无法确认时请断开停播。</p>
-        <button type="button" id="confirm-publisher">确认是所选相机</button>
-      </div>
       <p id="wizard-notice" role="status"></p>
     </form>
   </details>
@@ -126,24 +124,29 @@
   <section class="stage" aria-label="Pocket 3 实时取景窗">
     <div class="stage-bar">
       <div class="stage-meta">
-        <span class="meta-chip" title="Pocket 3 当前电池剩余电量（≤15% 标红提醒）">电量 <b id="battery">—</b></span>
+        <span class="meta-chip" id="battery-chip" title="Pocket 3 当前电池剩余电量与充电状态（≤15% 且未充电时标红提醒）">电量 <b id="battery">—</b></span>
         <span class="meta-chip" title="Pocket 3 电池/机身温度（过热时标红提醒）">温度 <b id="temperature">—</b></span>
         <span class="meta-chip" title="Pocket 3 当前上报的云台工作模式（俯仰锁属于跟随模式的子状态）">模式 <b id="gimbal-mode">—</b></span>
-        <span class="meta-chip" title="机身 SD 卡录卡及拍摄状态由相机上报，宿主隐私暂停期间仍可录卡">机身状态 <b id="camera-state">—</b></span>
+        <span class="meta-chip" title="由相机上报。隐私暂停期间机身仍可录卡">机身状态 <b id="camera-state">—</b></span>
         <span class="meta-chip" id="sd-chip" hidden title="相机内 microSD 卡当前剩余可用容量">SD <b id="sd-free">—</b></span>
       </div>
       <div class="stage-actions">
+        <button type="button" id="preview-pin" class="chip-btn" aria-pressed="false" hidden title="在右上角固定悬浮小窗（下滑超过主画面时也会自动浮出）">小窗</button>
         <button data-action="togglePreview" id="collapse" class="chip-btn" aria-expanded="true" title="折叠或展开实时取景画面（不断开推流）">收起</button>
       </div>
     </div>
     <div class="frame" id="preview-frame">
-      <span id="preview-message">等待取景</span>
-      <img id="preview" hidden alt="Pocket 3 实时取景" draggable="false">
+      <span id="preview-message" role="status">等待取景</span>
+      <div id="preview-surface">
+        <img id="preview" hidden alt="Pocket 3 实时取景" draggable="false">
+        <button type="button" id="preview-return" title="点击返回主画面，拖拽移动小窗" aria-label="返回主画面" hidden></button>
+        <button type="button" id="preview-dismiss" title="关闭小窗" aria-label="关闭小窗" hidden>×</button>
+      </div>
       <div id="privacy-veil" class="privacy-veil" hidden>
         <div class="privacy-veil-card">
-          <strong>宿主隐私暂停中</strong>
-          <span>已停止向宿主与 AI 提供画面、麦克风和本机流。机身 SD 卡仍可独立录制，请查看机身状态。</span>
-          <button type="button" id="privacy-resume-btn" class="primary-sm">恢复宿主音视频</button>
+          <strong>隐私暂停中</strong>
+          <span>相机仍连接。已暂停向 DSH、AI 和本机流提供画面与声音。机身 SD 卡仍可录制。</span>
+          <button type="button" id="privacy-resume-btn" class="primary-sm">恢复音视频</button>
         </div>
       </div>
       <div id="track-overlay" class="track-overlay" hidden>
@@ -151,7 +154,7 @@
         <div id="track-box-draft" class="track-box draft" hidden></div>
       </div>
     </div>
-    <div class="telemetry-strip" aria-label="实时姿态与 Mic 电平">
+    <div class="telemetry-strip" aria-label="实时姿态与 Pocket 3 Mic 电平">
       <dl class="attitude" aria-label="云台姿态">
         <div><dt>Yaw</dt><dd id="yaw">—</dd></div>
         <div><dt>Pitch</dt><dd id="pitch">—</dd></div>
@@ -161,19 +164,12 @@
         <span id="alarm-blocked" class="alarm-pill" hidden title="物理异物阻挡导致云台电机堵转：系统已自动停转，请先清除遮挡">堵转 <b id="blocked">正常</b></span>
         <span id="alarm-limit" class="alarm-pill" hidden title="云台已转到机械行程尽头：向反方向转动或点击「回中」即可恢复">限位 <b id="limit">正常</b></span>
       </div>
-      <div class="meter" title="实时麦克风输入电平（dBFS，0 为满幅），可通过下拉切换语音输入源">
+      <div class="meter" title="Pocket 3 Mic 实时电平（0 dBFS 为满幅）">
         <label for="camera-level">Mic</label>
-        <select id="mic-source" class="mic-select" aria-label="语音接口麦克风源" title="切换供语音服务使用的音频输入源：Pocket 3 机身麦 / 本机或耳机麦 / 双路并行" disabled>
-          <option value="" disabled>请重选麦克风</option>
-          <option value="camera_mic" selected>Pocket 3 麦</option>
-          <option value="user_mic">本机/耳机麦</option>
-          <option value="both">双路并行</option>
-        </select>
         <meter id="camera-level" min="-96" max="0" value="-96"></meter>
         <output id="level-value">— dBFS</output>
       </div>
     </div>
-    <p id="mic-retry" class="hint" role="status" hidden>本机麦克风暂不可用。请检查设备和权限后重新选择输入源。</p>
   </section>
 
   <!-- Unified Gimbal + Live-Verified Camera Control Workbench (no crowded tabs) -->
@@ -189,14 +185,14 @@
           <div class="cockpit-wing wing-left" aria-label="快捷动作">
             <button data-action="center" title="云台回中（前朝）">回中</button>
             <button data-action="selfie" title="180° 翻转（前朝与自拍双向切换）">180° 翻转</button>
-            <button type="button" id="gimbal-brake" class="brake-btn" disabled title="立即刹停当前云台运动（不断流）">刹停</button>
+            <button type="button" id="gimbal-brake" class="brake-btn" disabled title="停止手动转动或巡航，图传继续。智能跟随请点「取消跟随」">停止云台</button>
           </div>
           <div class="gimbal-dial" aria-label="一体式云台操控盘（中心拖拽摇杆，外圈方向点按 5° 微调、长按连续转向）">
             <button data-action="nudgeUp" data-steer="steerUp" class="dial-dir dir-up" title="点按向上微调 5°，长按连续向上" aria-label="向上">↑</button>
             <button data-action="nudgeRight" data-steer="steerRight" class="dial-dir dir-right" title="点按向右微调 5°，长按连续向右" aria-label="向右">→</button>
             <button data-action="nudgeDown" data-steer="steerDown" class="dial-dir dir-down" title="点按向下微调 5°，长按连续向下" aria-label="向下">↓</button>
             <button data-action="nudgeLeft" data-steer="steerLeft" class="dial-dir dir-left" title="点按向左微调 5°，长按连续向左" aria-label="向左">←</button>
-            <div id="gimbal-joystick" class="joystick-core" role="application" aria-label="中心虚拟摇杆（拖拽 360° 转向，松手即停）" data-disabled="true">
+            <div id="gimbal-joystick" class="joystick-core" role="application" aria-label="中心虚拟摇杆（拖拽 360° 转向，松手请求制动）" data-disabled="true">
               <div class="joystick-crosshair" aria-hidden="true"></div>
               <div id="joystick-thumb" class="joystick-thumb"></div>
             </div>
@@ -208,13 +204,13 @@
             <button type="button" data-dev-scope="gimbal" data-dev-key="mode" data-dev-val="lock" title="锁定（Lock）：镜头锁定固定空间朝向，不随手柄转动（适合桌面固定机位或平移推拉）">锁定</button>
           </div>
         </div>
-        <span id="joystick-readout" class="joystick-readout">中心拖拽转向 · 外圈点按微调 / 长按连转</span>
+        <span id="joystick-readout" class="joystick-readout">拖拽转向 · 外圈微调</span>
       </div>
 
       <div class="gimbal-speed-bar" id="gimbal-speed-bar" aria-label="云台转速与曲线">
         <div class="gimbal-speed-head">
           <label for="gimbal-rate-slider">转速</label>
-          <output id="gimbal-rate-value" for="gimbal-rate-slider">30°/s</output>
+          <output id="gimbal-rate-value" for="gimbal-rate-slider">60°/s</output>
           <select id="ctrl-follow-speed" class="inline-select" aria-label="手柄跟随速度" title="手持转动机身时云台跟随快慢（独立于远程摇杆转速）">
             <option value="slow">手柄跟随:慢</option>
             <option value="default" selected>手柄跟随:中</option>
@@ -226,18 +222,18 @@
           </div>
         </div>
         <div class="slider-with-ticks">
-          <input id="gimbal-rate-slider" type="range" min="5" max="90" step="1" value="30" list="rate-tick-list" aria-label="云台旋转速度（度每秒）">
+          <input id="gimbal-rate-slider" type="range" min="5" max="120" step="1" value="60" list="rate-tick-list" aria-label="云台旋转速度（度每秒）">
           <datalist id="rate-tick-list">
-            <option value="10" label="慢"></option>
-            <option value="30" label="中"></option>
-            <option value="60" label="快"></option>
-            <option value="90" label="极速"></option>
+            <option value="30" label="慢"></option>
+            <option value="60" label="中"></option>
+            <option value="90" label="快"></option>
+            <option value="120" label="极速"></option>
           </datalist>
           <div class="slider-ticks" role="group" aria-label="转速刻度档位">
-            <button type="button" class="slider-tick tick-10" data-rate-preset="10" aria-pressed="false" title="慢速（10°/s）：适合缓慢平滑摇镜与精细构图">10° 慢</button>
-            <button type="button" class="slider-tick tick-30" data-rate-preset="30" aria-pressed="true" title="中速（30°/s）：默认日常转向速度">30° 中</button>
-            <button type="button" class="slider-tick tick-60" data-rate-preset="60" aria-pressed="false" title="快速（60°/s）：适合快速切换视野">60° 快</button>
-            <button type="button" class="slider-tick tick-90" data-rate-preset="90" aria-pressed="false" title="极速（90°/s）：安全上限最高转速">90° 极速</button>
+            <button type="button" class="slider-tick tick-30" data-rate-preset="30" aria-pressed="false" title="慢速（30°/s）：平稳转向与精细构图">30° 慢</button>
+            <button type="button" class="slider-tick tick-60" data-rate-preset="60" aria-pressed="true" title="中速（60°/s）：默认日常转向速度，灵动响应">60° 中</button>
+            <button type="button" class="slider-tick tick-90" data-rate-preset="90" aria-pressed="false" title="快速（90°/s）：快速切换视野">90° 快</button>
+            <button type="button" class="slider-tick tick-120" data-rate-preset="120" aria-pressed="false" title="极速（120°/s）：高速转向档位">120° 极速</button>
           </div>
         </div>
       </div>
@@ -273,7 +269,7 @@
       <details id="camera-advanced" class="camera-advanced">
         <summary title="展开后自动从机身读取当前真实参数；此处仅保留直播态实测有效的控制项"><span>高级参数（对焦 / 曝光 / 白平衡 / ISO / 快门）</span></summary>
         <div class="camera-advanced-body">
-          <p id="camera-sync-state" class="hint" role="status">尚未读取机身参数。</p>
+          <p id="camera-sync-state" class="hint" role="status" hidden></p>
           <div class="ctrl-row">
             <span class="ctrl-label" title="自动对焦方式">对焦</span>
             <div class="seg-group">
@@ -372,6 +368,7 @@
   <details id="diagnostics" class="diagnostics" hidden>
     <summary><span>脱敏诊断日志与调试</span><span id="debug-access-badge" class="debug-badge" hidden>本机调试已开</span><span id="runtime-badge" class="runtime-badge"></span><span id="diagnostics-count" class="diag-count">0 条</span></summary>
     <div class="diagnostics-body">
+      <span id="release-version"></span>
       <div id="debug-access-row" class="debug-access-bar" hidden>
         <label class="debug-toggle"><input id="debug-access-toggle" type="checkbox"><span>允许本机调试接入（30 分钟自动关闭）</span></label>
         <span id="debug-access-status" class="hint" role="status">仅本机 0600 临时租约，关闭开关或面板立即撤销。</span>
@@ -386,11 +383,11 @@
   </details>
 
   <footer class="safety-bar" aria-label="快捷与安全控制">
-    <button data-action="emergencyStop" class="stop" title="立即中断云台运动并停止相机直播"><i aria-hidden="true"></i> 急停</button>
+    <button data-action="emergencyStop" class="stop" title="立即撤销控制指令，制动云台并请求停播断开"><i aria-hidden="true"></i> <span id="emergency-label">紧急停播</span></button>
     <button type="button" id="track-toggle" class="track-btn" aria-pressed="false" disabled title="在取景画面上拖拽框选或点击目标，触发 Pocket 3 原生智能跟随">框选跟随</button>
     <button type="button" id="track-stop" class="track-stop-btn" hidden disabled title="停止 Pocket 3 智能跟随">取消跟随</button>
-    <button type="button" id="privacy-toggle" class="privacy-btn" aria-pressed="false" disabled title="暂停向宿主与 AI 提供画面、麦克风和本机流；机身 SD 卡录卡状态不受影响">宿主隐私暂停</button>
-    <button id="stream-stop" hidden disabled title="正常停止相机推流并断开连接">断开停播</button>
+    <button type="button" id="privacy-toggle" class="privacy-btn" aria-pressed="false" disabled title="暂停共享画面与声音，保持连接，不影响机身录卡">隐私暂停</button>
+    <button id="stream-stop" hidden disabled title="正常停止相机推流并断开连接">停止直播</button>
   </footer>
 </main>
 </body>

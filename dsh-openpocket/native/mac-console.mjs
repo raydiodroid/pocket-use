@@ -1,8 +1,10 @@
-import {homedir,networkInterfaces} from 'node:os'
+import {homedir} from 'node:os'
+import {privateInterfaces as enumerate} from './interfaces.mjs'
 import {join,resolve} from 'node:path'
 import {execFile,spawn} from 'node:child_process'
 import {promisify} from 'node:util'
-import {access,appendFile,mkdir,open,readFile,rename,stat,unlink} from 'node:fs/promises'
+import {access,appendFile,mkdir,open,rename,stat,unlink} from 'node:fs/promises'
+import {version, buildId} from '../lib/release.js'
 import {randomUUID} from 'node:crypto'
 import {constants,unlinkSync} from 'node:fs'
 import {pickerNetworks, validWifiSsid} from '../lib/wifi-networks.js'
@@ -20,18 +22,8 @@ export function defaultHelper() {
 }
 
 export async function runtimeInfo(helperPath = defaultHelper()) {
-  let version = '0.0.1'
-  let buildTag = 'dev'
   let helperReady = hasEmbeddedIosBridge()
   let helperMtime = helperReady ? startedAt : null
-  try {
-    const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-    if (typeof manifest?.version === 'string') version = manifest.version
-  } catch { /* fallback version */ }
-  try {
-    const info = await stat(new URL('../lib/index.js', import.meta.url))
-    buildTag = info.mtime.toISOString().replace(/\.\d{3}Z$/, 'Z')
-  } catch { /* fallback buildTag */ }
   if (!helperReady) {
     try {
       const info = await stat(helperPath)
@@ -42,7 +34,7 @@ export async function runtimeInfo(helperPath = defaultHelper()) {
       }
     } catch { helperReady = false }
   }
-  return { version, buildTag, pid: process.pid, startedAt, helperReady, helperMtime }
+  return { version, buildTag: buildId, pid: process.pid, startedAt, helperReady, helperMtime }
 }
 
 // A new console can open while its predecessor still has a timer or append in flight.
@@ -202,23 +194,8 @@ export function createDebugLeaseStore(baseDir = join(homedir(), '.local', 'share
   }
 }
 
-export function privateInterfaces(interfaces=networkInterfaces(), embeddedIos=hasEmbeddedIosBridge()) {
-  const rows=[]
-  for (const [name,addresses] of Object.entries(interfaces)) {
-    for (const item of addresses ?? []) {
-      if (item.internal || !['IPv4',4].includes(item.family)) continue
-      const bytes=item.address.split('.').map(Number)
-      if (bytes.length!==4 || !bytes.every(x=>Number.isInteger(x)&&x>=0&&x<=255)) continue
-      const [a,b]=bytes
-      if (a===10 || a===192 && b===168 || a===172 && b>=16 && b<=31) rows.push({name,address:item.address})
-    }
-  }
-  if (embeddedIos && !rows.some(row => row.address.startsWith('172.20.10.'))) {
-    rows.push({name:'bridge100',address:'172.20.10.1'})
-  }
-  const rank=row=>/^(utun|tun|tap|wg|vbox|vmnet)/i.test(row.name) ? 3 :
-    row.address.startsWith('172.20.10.') || row.address.startsWith('192.168.2.') ? 0 : /^(en|bridge)/.test(row.name) ? 1 : 2
-  return rows.sort((a,b)=>rank(a)-rank(b)||a.name.localeCompare(b.name)||a.address.localeCompare(b.address))
+export function privateInterfaces(interfaces, embedded=hasEmbeddedIosBridge()) {
+  return enumerate(interfaces, embedded)
 }
 
 const command = promisify(execFile)
@@ -415,4 +392,25 @@ export async function restoreMacWifi(helperPath, options, signal, { platform = p
     }
   } catch { /* Report an unconfirmed restore to the panel. */ }
   return { ok:false, method:'error', ms:0 }
+}
+
+// Pass the private panel URL on stdin. DSH persists slash-command results and process argv is observable.
+const openURLScript = `
+  ObjC.import('AppKit')
+  const bytes = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
+  const address = $.NSString.alloc.initWithDataEncoding(bytes, $.NSUTF8StringEncoding)
+  if (!$.NSWorkspace.sharedWorkspace.openURL($.NSURL.URLWithString(address))) throw Error('Open failed')
+`
+export async function openSystemBrowser(address, signal) {
+  signal.throwIfAborted()
+  await new Promise((resolve, reject) => {
+    const task = spawn('/usr/bin/osascript', ['-l', 'JavaScript', '-e', openURLScript], {
+      stdio: ['pipe', 'ignore', 'ignore'], timeout: 5000, signal,
+    })
+    const fail = () => reject(Error('无法打开本机浏览器。'))
+    task.once('error', fail)
+    task.once('close', (code) => { if (code === 0) resolve(); else fail() })
+    task.stdin.once('error', fail)
+    task.stdin.end(address)
+  })
 }

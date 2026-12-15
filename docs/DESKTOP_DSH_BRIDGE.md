@@ -27,7 +27,7 @@ const device = await launchDesktopBridge(executable, {
 ctx.provide('openpocketPlatform', { ...platformServices, bridge: device.bridge })
 ~~~
 
-桌面 RTMP 由包内的 Node 接收器在选定地址监听。它核对 TCP 实际两端的地址，预填相机 IP 时只接纳该发布者，留空时锁定本场首个私网发布者，逐块等待私管道解码应答；Swift 共用 Fish Pocket 的 RTMP/FLV 解析、系统解码和同一单调时钟。STA 控制须等同一发布者完成 publish。向导中未预填地址时，BLE 和 STA 控制都须在面板核对并确认实际发布者，随后才会向宿主分发媒体。maximumDelayMs 包括实测最坏链路延迟和额外抖动余量。未知时可预览，转后取帧继续等待可靠下界。
+桌面 RTMP 由包内的 Node 接收器在选定地址监听。它核对 TCP 实际两端的地址，预填相机 IP 时只接纳该发布者，留空时锁定本场首个私网发布者，逐块等待私管道解码应答；Swift 共用 Fish Pocket 的 RTMP/FLV 解析、系统解码和同一单调时钟。STA 控制须等同一发布者完成 publish。向导中地址留空时，工作台会拒绝起播前已连入的推流，等起播回执后的音视频两路就绪，再校验并回填本次 TCP 来源。断开后清除自动地址。地址和型号检查无法唯一标识机身。maximumDelayMs 包括实测最坏链路延迟和额外抖动余量。未知时可预览，转后取帧继续等待可靠下界。
 
 Apple 助手已包含 BLE 能力。可选的 `gateBleExecutable` 仅适用于已有兼容外部管道助手的集成，当前源码和制品均不提供旧版 Gate 0 工具。默认流程无需配置该路径。BLE 本机写入只代表写出，机身应答与实际执行结果需分别核对。
 
@@ -35,7 +35,7 @@ Apple 助手已包含 BLE 能力。可选的 `gateBleExecutable` 仅适用于已
 
 ## Windows 本地
 
-Windows 官方桌面 DSH 使用同一插件。用户从设置页选择相机，由 launchWindowsBridge 启动本机 WinRT GATT、WinMM 和 FFmpeg/RTMP 工作者。仓库现已提供源码；Windows 目标编译、真实设备、可识别耳机路由及系统热状态仍需对应平台验收。[Windows 构建、选机与接入](../desktop/windows/README.md)
+Windows 官方桌面 DSH 使用同一插件。用 `/pocket` 或 Guide 打开右侧栏，配置 `windowsPaths` 后可选机。Windows 实机已完成编译和隔离宿主联测，真实相机、音频端点、耳机路由及系统热状态仍需现场验收。[Windows 构建、选机与接入](../desktop/windows/README.md)
 
 ## 传输与时间
 

@@ -31,9 +31,9 @@ using Windows::Storage::Streams::IBuffer;
 using Properties = GattCharacteristicProperties;
 using NotifyMode = GattClientCharacteristicConfigurationDescriptorValue;
 
-static std::mutex output;
+static std::mutex outputMutex;
 static void emit(std::string const& message) {
-    std::lock_guard lock(output);
+    std::lock_guard lock(outputMutex);
     std::cout << message << '\n' << std::flush;
 }
 static void require(bool value) { if (!value) throw hresult_invalid_argument(); }
@@ -136,7 +136,8 @@ struct Lease {
 
 static int listCandidates() {
     using namespace Windows::Devices::Bluetooth::Advertisement;
-    struct Results { std::mutex lock; std::map<uint64_t,hstring> names; };
+    struct Candidate { hstring name; int16_t rssi; };
+    struct Results { std::mutex lock; std::map<uint64_t,Candidate> entries; };
     auto found=std::make_shared<Results>();
     BluetoothLEAdvertisementWatcher watcher;
     watcher.ScanningMode(BluetoothLEScanningMode::Active);
@@ -146,8 +147,9 @@ static int listCandidates() {
             std::string normalized;
             for(unsigned char c:to_string(name)) if(c<128 && std::isalnum(c)) normalized+=char(std::tolower(c));
             if(normalized.find("pocket3")==std::string::npos) return;
+            const auto rssi=e.RawSignalStrengthInDBm();
             std::lock_guard lock(found->lock);
-            if(found->names.size()<128 && name.size()<=128) found->names[e.BluetoothAddress()]=name;
+            if(found->entries.size()<128 && name.size()<=128) found->entries[e.BluetoothAddress()]={name,rssi};
         } catch (...) {}
     });
     watcher.Start();
@@ -155,10 +157,12 @@ static int listCandidates() {
     watcher.Stop(); watcher.Received(token);
     Windows::Data::Json::JsonArray rows;
     std::lock_guard lock(found->lock);
-    for(auto const& [addr,name]:found->names) {
+    for(auto const& [addr,entry]:found->entries) {
         std::ostringstream id; id << std::hex << std::setw(12) << std::setfill('0') << addr;
         JsonObject row; row.Insert(L"id",Windows::Data::Json::JsonValue::CreateStringValue(to_hstring(id.str())));
-        row.Insert(L"name",Windows::Data::Json::JsonValue::CreateStringValue(name)); rows.Append(row);
+        row.Insert(L"name",Windows::Data::Json::JsonValue::CreateStringValue(entry.name));
+        if(entry.rssi>=-127 && entry.rssi<=20) row.Insert(L"rssi",Windows::Data::Json::JsonValue::CreateNumberValue(double(entry.rssi)));
+        rows.Append(row);
     }
     emit(to_string(rows.Stringify())); return 0;
 }

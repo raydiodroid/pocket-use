@@ -125,8 +125,27 @@ button, select {
     color 0.15s var(--dsw-ease), opacity 0.15s var(--dsw-ease);
 }
 
+/* Give native popup rows an opaque surface, including after a pointer hover. */
+select, select option, select optgroup {
+  color-scheme: light;
+  color: var(--label-primary);
+  background-color: var(--bg-input);
+}
+@media (prefers-color-scheme: dark) {
+  select, select option, select optgroup { color-scheme: dark; }
+}
+select option:disabled { color: var(--label-secondary); }
+select option:checked:enabled {
+  color: var(--btn-primary-fg);
+  background-color: var(--btn-primary-bg);
+}
+@media (forced-colors: active) {
+  select, select option, select optgroup { color: FieldText; background-color: Field; }
+  select option:disabled { color: GrayText; }
+  select option:checked:enabled { color: HighlightText; background-color: Highlight; }
+}
+button:hover:enabled { background: var(--bg-hover); }
 button:hover:enabled, select:hover:enabled {
-  background: var(--bg-hover);
   border-color: var(--border-l4);
 }
 button:active:enabled { background: var(--bg-active); }
@@ -426,12 +445,12 @@ main {
 }
 .meta-chip b { font-family: var(--dsw-font-mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--label-primary); }
 .meta-chip b[data-alarm="true"] { color: var(--danger); }
+.meta-chip b[data-charging="true"] { color: var(--ok); }
 
 .stage-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .chip-btn { min-height: 26px; padding: 2px 8px; font-size: 11px; border-radius: 6px; background: transparent; color: var(--label-secondary); }
 .chip-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .chip-btn.danger-chip { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
-#privacy-stage-btn[aria-pressed="true"] { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn-fg); }
 
 .frame {
   position: relative;
@@ -443,7 +462,41 @@ main {
   background: var(--frame-bg);
 }
 .frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--frame-bg); }
-#preview-message { font-size: 12px; color: var(--label-tertiary); }
+#preview-message { font-size: 13px; color: var(--label-secondary); }
+#preview-surface { position: absolute; inset: 0; }
+/* Move the same image. The frame stays in flow as the scroll reference and
+   keeps its original size, so docking cannot trigger a resize feedback loop. */
+#preview-surface[data-floating="true"] {
+  position: fixed;
+  inset: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) auto auto;
+  width: min(clamp(140px, 40vw, 246px), 40svh, 80vw);
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px #ffffff52, 0 3px 18px #0006;
+  z-index: 15;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#preview-surface[data-floating="true"][data-dragging="true"] {
+  cursor: grabbing;
+  box-shadow: 0 0 0 1.5px var(--accent), 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+#preview-surface[data-floating="true"][data-portrait="true"] {
+  width: min(clamp(100px, 30vw, 152px), 24svh, 46vw);
+  aspect-ratio: 9 / 16;
+}
+#preview-return, #preview-dismiss { position: absolute; padding: 0; border: none; outline-offset: -3px; }
+#preview-return { inset: 0; background: transparent; cursor: inherit; }
+#preview-dismiss {
+  top: 3px; right: 3px;
+  width: 26px; min-height: 26px;
+  background: #0009; color: white;
+  font-size: 18px; border-radius: 50%;
+}
+#preview-dismiss:hover { background: #000d; }
 
 .privacy-veil {
   position: absolute;
@@ -494,12 +547,12 @@ main {
 .attitude dd { margin: 0; font-family: var(--dsw-font-mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--label-primary); }
 .alarm-group { display: inline-flex; align-items: center; gap: 5px; }
 .alarm-pill { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--danger); background: var(--danger-soft); border: 1px solid var(--danger-border); }
+.alarm-pill[data-soft="true"] { color: var(--warn-fg); background: var(--warn-soft); border-color: var(--warn-border); }
 .alarm-pill b { font-weight: 600; }
 .meter { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 .meter label { color: var(--label-secondary); font-weight: 600; }
-.mic-select { min-height: 22px; padding: 1px 6px; font-size: 11px; background: var(--bg-input); border-radius: 6px; }
 .meter meter { width: 64px; height: 10px; }
-.meter output { font-family: var(--dsw-font-mono); font-variant-numeric: tabular-nums; color: var(--label-secondary); min-width: 5.2em; text-align: right; }
+.meter output { font-family: var(--dsw-font-mono); font-variant-numeric: tabular-nums; color: var(--label-secondary); min-width: 10ch; text-align: right; white-space: nowrap; }
 
 /* 4. Unified Gimbal + Camera Control Card */
 .control-workbench {
@@ -742,10 +795,10 @@ main {
   color: var(--label-tertiary);
   white-space: nowrap;
 }
-.slider-tick.tick-10 { left: 5.88%; transform: translateX(-25%); }
-.slider-tick.tick-30 { left: 29.41%; transform: translateX(-50%); }
-.slider-tick.tick-60 { left: 64.71%; transform: translateX(-50%); }
-.slider-tick.tick-90 { left: 100%; transform: translateX(-100%); }
+.slider-tick.tick-30 { left: 21.74%; transform: translateX(-50%); }
+.slider-tick.tick-60 { left: 47.83%; transform: translateX(-50%); }
+.slider-tick.tick-90 { left: 73.91%; transform: translateX(-50%); }
+.slider-tick.tick-120 { left: 100%; transform: translateX(-100%); }
 .slider-tick:hover:enabled { background: var(--bg-hover); color: var(--label-primary); }
 .slider-tick[aria-pressed="true"] { color: var(--accent); font-weight: 600; }
 
@@ -951,6 +1004,8 @@ main {
 .diag-count { margin-left: auto; font-size: 11px; font-weight: 500; color: var(--label-tertiary); }
 .debug-badge { font-size: 10px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--warn-soft); border: 1px solid var(--warn-border); color: var(--warn-fg); }
 .diagnostics-body { border-top: 1px solid var(--border-l1); padding: 10px 12px; display: grid; gap: 8px; }
+#release-version { color: var(--label-secondary); font-size: 11px; overflow-wrap: anywhere; }
+#release-version:empty { display: none; }
 .debug-access-bar { display: grid; gap: 4px; padding: 8px 10px; border-radius: var(--dsw-radius-sm); border: 1px solid var(--border-l2); background: var(--bg-layer-3); }
 .debug-access-bar[data-active="true"] { border-color: var(--warn-border); background: var(--warn-soft); }
 .debug-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
@@ -985,6 +1040,9 @@ main {
 .safety-bar .privacy-btn[aria-pressed="true"] { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn-fg); }
 
 @media (max-width: 440px) {
+  main { padding-bottom: calc(104px + env(safe-area-inset-bottom)); }
+  .safety-bar { gap: 4px; padding-inline: 6px; }
+  .safety-bar button { padding-inline: 8px; }
   .stream-quality-row { grid-template-columns: 1fr; }
   .param-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .advanced-grid { grid-template-columns: 1fr; }

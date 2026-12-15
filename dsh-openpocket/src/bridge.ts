@@ -88,7 +88,7 @@ export interface ViewState {
 export type UiAction = 'emergencyStop' | 'mute' | 'stopWatch' | 'startWatch' | 'center' | 'interrupt'
   | 'toggleLayout' | 'togglePreview' | 'togglePrivacy' | 'nudgeLeft' | 'nudgeRight' | 'nudgeUp' | 'nudgeDown'
   | 'steerLeft' | 'steerRight' | 'steerUp' | 'steerDown' | 'steerStop'
-  | 'selfie' | 'inputCamera' | 'inputUser' | 'inputBoth' | 'profile480' | 'profile720'
+  | 'selfie' | 'profile480' | 'profile720'
 
 export type LifecycleEvent =
   | { type: 'rtmpPhase'; phase: 'tcp' | 'published' }

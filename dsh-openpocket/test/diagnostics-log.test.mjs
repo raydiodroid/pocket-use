@@ -318,8 +318,8 @@ test('AP autoSwitchWifi reads 07/07 & 07/0E over BLE, joins Mac Wi-Fi, updates r
   assert.equal(diag.text.includes(secretApSsid), false)
   assert.equal(diag.text.includes(secretApPass), false)
   assert.ok(diag.entries.some(e => e.event === 'ap.creds_ok' && e.fields?.ssidBytes === undefined && e.fields?.pwdBytes === undefined))
-  assert.ok(diag.entries.some(e => e.event === 'wifi.mac_switch_ok' && e.fields?.localAddress === undefined))
-  assert.ok(diag.entries.some(e => e.event === 'wifi.mac_restore' && e.fields?.ok === true))
+  assert.ok(diag.entries.some(e => e.event === 'wifi.switch_ok' && e.fields?.localAddress === undefined))
+  assert.ok(diag.entries.some(e => e.event === 'wifi.restore' && e.fields?.ok === true))
 })
 
 test('AP direct mode opens UDP:9004, sends 02->28 00/88, receives JPEG, mounts STA gimbal without BLE, and stops cleanly', async t => {

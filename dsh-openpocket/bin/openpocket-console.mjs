@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import {createPocketHost} from '../lib/host.js'
-import {createMacConsole} from '../lib/mac-console.js'
+import {createPocketConsole} from '../lib/console.js'
 import {pathToFileURL} from 'node:url'
 import {realpathSync} from 'node:fs'
 
-export async function runConsole(options={}, create=createMacConsole, writeDiagnostic) {
+export async function runConsole(options={}, create=createPocketConsole, writeDiagnostic) {
   const host=createPocketHost({emit(type,event) {
     if(type==='openpocket/gimbal') writeDiagnostic?.('[OpenPocket] gimbal '+event.message)
   }})
@@ -30,7 +30,7 @@ if(isEntryPoint()) {
     console.error('Usage: node openpocket-console.mjs [--helper /absolute/path]');process.exitCode=2
   } else {
     try {
-      const panel=await runConsole({helperPath:args[1]},createMacConsole,line=>console.error(line))
+      const panel=await runConsole({helperPath:args[1]},createPocketConsole,line=>console.error(line))
       console.log('OpenPocket 本机控制台 '+panel.url)
       const close=()=>{void panel.close().catch(()=>{process.exitCode=1})}
       process.once('SIGINT',close);process.once('SIGTERM',close)

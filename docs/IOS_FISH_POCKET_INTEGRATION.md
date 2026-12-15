@@ -2,6 +2,10 @@
 
 将[原生源码](../ios/FishPocketOpenPocketBridge/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
 
+当前 **1.0.0 本地候选版** 配套使用 `FishPocketOpenPocketBridge-1.0.0-src.zip` 和 `dsh-openpocket-1.0.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
+
+DSH 会话、工具、起停播流程与隐私规则由共用插件处理。iOS 侧负责静态绑定、蓝牙与媒体收发、音频路由、原生取景、钥匙串和前后台生命周期。宿主负责展示系统授权、接收用户操作并释放所选设备。
+
 ## 1. 加入 app target
 
 先在具备上游访问权限的开发机从 imsai-sh/fish-pocket 建立自己的 Fork，记录选用的上游提交，在本地检出该提交的工作分支。按项目 MIT 许可保留 LICENSE、版权与许可声明；嵌入框架遵循各自许可证。个人侧载可使用自己的签名团队。[Fish Pocket 上游](https://github.com/imsai-sh/fish-pocket)
@@ -16,11 +20,10 @@ if (openpocket_register(env, exports) != napi_ok) return NULL;
 ~~~
 
 3. 将[权限片段](../ios/FishPocketOpenPocketBridge/InfoPlist_OpenPocket_Additions.xml)的三个键合入主 target 的 Info.plist；保留现有条目。首次蓝牙连接、局域网接收以及选择本机/耳机麦时分别触发相应系统权限。该链路采用私有 socketpair 和定向 RTMP 接收，不需要额外配置公网监听或 Bonjour 浏览。
-4. 可以直接导入本轮交付的 dsh-openpocket-0.0.1.tgz。需要从完整仓库重建时，用已有 Node 构建插件，在 dsh-openpocket 目录执行下面两条命令。将生成的本地 tgz 通过 Fish Pocket 的本地插件导入流程或现有 DSH bundle 打包流程纳入同一 App。确认内嵌 Node 能从包名导入 ESM 并加载 cordis.patch.yml。
+4. 通过 Fish Pocket 的本地插件导入流程或现有 DSH bundle 打包流程将已核验的 tgz 纳入同一 App。确认内嵌 Node 能从包名导入 ESM 并加载 `cordis.patch.yml`。从 `dsh-openpocket/release` 导入的 `version` 和 `buildId` 应与 `release.json` 一致。如需重建，请在完整仓库根目录用已有的 Node.js 22.13+、npm 和 Python 执行以下命令。若目录已有其他构建，请换用新目录。
 
 ~~~sh
-node build.mjs
-npm pack --offline --ignore-scripts --pack-destination /tmp
+python3 -B tools/package_openpocket.py ./outputs/release
 ~~~
 
 ## 2. 传递本次设备选择

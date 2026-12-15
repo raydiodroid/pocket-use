@@ -1,5 +1,6 @@
 """Private media and audio worker for the JS Windows bridge. Never starts I/O at import."""
 import base64
+from collections import deque
 import json
 import math
 import os
@@ -8,6 +9,90 @@ import queue
 import stat
 import sys
 import threading
+
+
+class WorkerOutput:
+    """A single pipe. Keep control synchronous and retain only the latest pending JPEG."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.serial = threading.Lock()
+        self.cv = threading.Condition()
+        self.urgent = 0
+        self.camera = deque()
+        self.frame = None
+        self.stopped = False
+        self.failed = False
+        self.writer = threading.Thread(target=self._drain, daemon=True)
+        self.writer.start()
+
+    def _write(self, msg):
+        line = memoryview(json.dumps(msg, separators=(',', ':')).encode('ascii') + b'\n')
+        while line:
+            size = self.stream.write(line)
+            if not size:
+                raise BrokenPipeError
+            line = line[size:]
+        self.stream.flush()
+
+    def send(self, msg):
+        # A blocked preview write must not build up a queue of old pictures or
+        # retimestamp them. PCM stays ordered, with bounded backpressure. All
+        # RPCs, datagrams, microphone and lifecycle events remain synchronous.
+        with self.cv:
+            if msg.get('event') in ('frame', 'camera'):
+                if msg['event'] == 'camera':
+                    self.cv.wait_for(lambda: self.stopped or len(self.camera) < 8)
+                if self.failed:
+                    raise BrokenPipeError
+                if self.stopped:
+                    return
+                if msg['event'] == 'camera':
+                    self.camera.append(msg)
+                else:
+                    self.frame = msg
+                self.cv.notify_all()
+                return
+            self.urgent += 1
+        try:
+            with self.serial:
+                self._write(msg)
+        finally:
+            with self.cv:
+                self.urgent -= 1
+                self.cv.notify_all()
+
+    def _drain(self):
+        try:
+            while True:
+                with self.cv:
+                    self.cv.wait_for(lambda: self.stopped or
+                                     (not self.urgent and (self.camera or self.frame)))
+                    if self.stopped:
+                        return
+                with self.serial:
+                    with self.cv:
+                        if self.stopped:
+                            return
+                        if self.urgent:
+                            continue
+                        if self.camera:
+                            msg = self.camera.popleft()
+                        else:
+                            msg, self.frame = self.frame, None
+                        self.cv.notify_all()
+                    self._write(msg)
+        except OSError:
+            with self.cv:
+                self.failed = True
+                self.stop_media()
+
+    def stop_media(self):
+        # The lease is single use. Revoke even the last queued frame on close.
+        with self.cv:
+            self.stopped = True
+            self.camera.clear()
+            self.frame = None
+            self.cv.notify_all()
 
 
 def serve(media, audio, stdin, send, clock):
@@ -44,6 +129,15 @@ def serve(media, audio, stdin, send, clock):
             if op=='clock':
                 send(dict(id=id_,ok=True,value=clock()))
                 continue
+            if op=='rtmp.peer' and args == {}:
+                # Private pipe only. Never derive a target from RTMP metadata.
+                try:
+                    peer = media.published_peer()
+                except (OSError, ValueError):
+                    send(dict(id=id_,ok=False))
+                else:
+                    send(dict(id=id_,ok=True,value=peer))
+                continue
             if op=='audio.stop':
                 # Mark queued playback commands from before this fence as stale.
                 while True:
@@ -78,14 +172,19 @@ def serve(media, audio, stdin, send, clock):
             elif op=='rtmp.stop':
                 lane, fn = 'media', media.close
             elif op=='sta.open':
-                lane, fn = 'media', media.open_sta
+                if args != {} and (not isinstance(args,dict) or set(args) != {'peer'} or not isinstance(args['peer'],str)):
+                    break
+                lane, fn = 'media', lambda a=args: media.open_sta(a.get('peer'))
             elif op=='sta.close':
                 lane, fn = 'media', media.close_sta
             elif op=='sta.send':
                 lane, fn = 'media', lambda a=args: media.send(base64.b64decode(a['bytes'],validate=True))
             else:
                 break
-            tasks[lane].put_nowait((id_,fn))
+            try:
+                tasks[lane].put_nowait((id_,fn))
+            except queue.Full:
+                send(dict(id=id_,ok=False))
     finally:
         done.set()
         media.close()
@@ -111,14 +210,11 @@ def main():
     delay = None if bound=='-' else float(bound)
     if delay is not None and not (math.isfinite(delay) and 0<delay<=60000):
         return 2
-    serial = threading.Lock()
-    def send(msg):
-        with serial:
-            sys.stdout.buffer.write(json.dumps(msg,separators=(',',':')).encode('ascii')+b'\n')
-            sys.stdout.buffer.flush()
+    output = WorkerOutput(sys.stdout.buffer)
     def emit(event, data):
-        send(dict(event=event,atMs=clock_ms(),**data))
-    serve(WindowsMedia(local,peer,executable,delay,emit), WindowsAudio(emit), sys.stdin.buffer, send, clock_ms)
+        output.send(dict(event=event,atMs=clock_ms(),**data))
+    serve(WindowsMedia(local,peer,executable,delay,emit,output.stop_media), WindowsAudio(emit),
+          sys.stdin.buffer, output.send, clock_ms)
     return 0
 
 

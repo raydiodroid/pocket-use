@@ -39,12 +39,15 @@ export function packBytes(bytes: Uint8Array) {
 }
 export function unpackBytes(value: unknown, limit: number) {
   if (typeof value !== 'string' || value.length > Math.ceil(limit/3)*4 || !value.length) throw Error('Invalid binary field')
-  const result = Uint8Array.from(atob(value), c=>c.charCodeAt(0))
-  if (result.length > limit) throw Error('Oversize binary field')
+  const decoded = atob(value)
+  if (decoded.length > limit) throw Error('Oversize binary field')
+  // A per-byte mapping callback is expensive for every full-resolution JPEG.
+  const result = new Uint8Array(decoded.length)
+  for (let i = 0; i < decoded.length; i++) result[i] = decoded.charCodeAt(i)
   return result
 }
 const actions = new Set<UiAction>(['center','selfie','emergencyStop','interrupt','mute','stopWatch','startWatch','toggleLayout',
-  'togglePreview','togglePrivacy','inputCamera','inputUser','inputBoth','profile480','profile720','nudgeLeft','nudgeRight','nudgeUp','nudgeDown',
+  'togglePreview','togglePrivacy','profile480','profile720','nudgeLeft','nudgeRight','nudgeUp','nudgeDown',
   'steerLeft','steerRight','steerUp','steerDown','steerStop'])
 const idle = () => AbortSignal.timeout(10000)
 
@@ -347,10 +350,14 @@ export async function launchDesktopBridge(executable:string,selection:BridgeSele
 }
 
 /** Windows private WinRT and media workers, loaded only after explicit operator selection. */
-export async function launchWindowsBridge(selection: BridgeSelection & {publisher:string;maximumDelayMs?:number},
+export async function launchWindowsBridge(selection: BridgeSelection & {
+    publisher?:string;confirmPublisher?:(address:string,signal:AbortSignal)=>Promise<boolean>;maximumDelayMs?:number},
     paths: {python:string;worker:string;ble:string;ffmpeg:string}, signal: AbortSignal) {
   checkSelection(selection)
-  checkSelection({...selection,localAddress:selection.publisher})
+  if (selection.publisher !== undefined) checkSelection({...selection,localAddress:selection.publisher})
+  if (selection.publisher === selection.localAddress ||
+      (selection.publisher === undefined && typeof selection.confirmPublisher !== 'function'))
+    throw new Error('Select or confirm the Windows publisher')
   if (!/^[0-9a-f]{12}$/i.test(selection.deviceId) || /^0+$/.test(selection.deviceId) ||
       selection.maximumDelayMs !== undefined && !(Number.isFinite(selection.maximumDelayMs) &&
         selection.maximumDelayMs > 0 && selection.maximumDelayMs <= 60000)) throw Error('Invalid Windows device selection')
@@ -362,7 +369,7 @@ export async function launchWindowsBridge(selection: BridgeSelection & {publishe
 
 /** Invoke only from the user's 'Select Pocket 3' button; it does not connect or pair. */
 export async function listWindowsPocketCameras(executable:string, options:{enable:true}, signal:AbortSignal):
-    Promise<readonly {id:string;name:string}[]> {
+    Promise<readonly {id:string;name:string;rssi?:number|null}[]> {
   if (options?.enable !== true) throw Error('Enable camera selection first')
   const path = '../native/windows.mjs'
   const io = await import(path)

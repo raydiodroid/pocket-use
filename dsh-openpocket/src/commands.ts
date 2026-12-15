@@ -4,9 +4,11 @@ import type { DumlFrame } from './duml.js'
 export const motionLimits = Object.freeze({
   yawStepDeg: 45, pitchStepDeg: 30, rollStepDeg: 30,
   steerYawStepDeg: 15, steerPitchStepDeg: 10,
+  steerMinIntervalMs: 110, steerMaxIntervalMs: 320,
+  steerVelocityIntervalMs: 75, steerVelocityChangeMinMs: 35,
   degreesPerSecond: 10,
-  minDegreesPerSecond: 5, maxDegreesPerSecond: 90,
-  defaultRotationSpeedDegPerSec: 30, manualDegreesPerSecond: 30,
+  minDegreesPerSecond: 5, maxDegreesPerSecond: 120,
+  defaultRotationSpeedDegPerSec: 60, manualDegreesPerSecond: 60,
   maxToolYawDeltaDeg: 240, maxToolPitchDeltaDeg: 120, maxToolRollDeltaDeg: 45,
   minTargetYawDeg: -235, maxTargetYawDeg: 58,
   minTargetPitchDeg: -70, maxTargetPitchDeg: 120,
@@ -49,8 +51,12 @@ export type GimbalRotationPreset = 'slow' | 'normal' | 'fast' | 'turbo'
 export type GimbalSteerCurve = 'linear' | 'progressive'
 export const defaultSteerCurve: GimbalSteerCurve = 'progressive'
 export const gimbalRotationPresets: Readonly<Record<GimbalRotationPreset, number>> = Object.freeze({
-  slow: 10, normal: 30, fast: 60, turbo: 90,
+  slow: 30, normal: 60, fast: 90, turbo: 120,
 })
+/** Live-calibrated on Pocket 3 (01.07.05.01, yaw raw 250..3000 & pitch ±1000): 04/0C wire speed units
+ *  scale linearly at ~21.6 int16 units per 1.0 deg/s physical angular rate (120 deg/s => 2592 wire units). */
+export const gimbalVelocityWireUnitsPerDps = 21.6
+export const gimbalVelocityMaxWire = 2592
 
 export function validateRotationSpeed(value: unknown, label = 'rotationSpeedDegPerSec'): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -71,7 +77,7 @@ export function resolveRotationSpeedInput(
   }
   if (preset !== undefined) {
     if (typeof preset !== 'string' || !Object.hasOwn(gimbalRotationPresets, preset)) {
-      throw new Error(`Invalid ${presetLabel}: expected slow (10), normal (30), fast (60), or turbo (90) deg/s.`)
+      throw new Error(`Invalid ${presetLabel}: expected slow (30), normal (60), fast (90), or turbo (120) deg/s.`)
     }
     return gimbalRotationPresets[preset as GimbalRotationPreset]
   }
@@ -322,7 +328,9 @@ export function steerMotionPlan(
     motionLimits.maxDegreesPerSecond,
     Math.max(motionLimits.minDegreesPerSecond, Math.round(maxRate * scale * 10) / 10),
   )
-  const targetSec = rate >= 45 ? 0.25 : rate >= 20 ? 0.4 : 0.6
+  // Trim low-speed travel before shortening the cadence. Keep the half-second
+  // protection at <= 10 deg/s and let boundedAngle round duration up after encoding.
+  const targetSec = rate >= 45 ? 0.25 : rate > motionLimits.degreesPerSecond ? 0.4 : 0.5
   const totalStep = Math.max(2.0, rate * targetSec)
   const rawYaw = ys ? ux * totalStep : 0
   const rawPitch = ps ? uy * totalStep : 0
@@ -334,8 +342,77 @@ export function steerMotionPlan(
   const stepYaw = clampAxis(rawYaw, ys && !ps ? 2.5 : 0.5, motionLimits.steerYawStepDeg)
   const stepPitch = clampAxis(rawPitch, ps && !ys ? 2.0 : 0.5, motionLimits.steerPitchStepDeg)
   const target = boundedAngle(stepYaw, stepPitch, rate)
-  const intervalMs = Math.max(110, Math.min(320, Math.round(target.durationTicks * 100 * 0.55)))
+  const intervalMs = Math.max(motionLimits.steerMinIntervalMs,
+    Math.min(motionLimits.steerMaxIntervalMs, Math.round(target.durationTicks * 100 * 0.55)))
   return { ...target, yawSign: ys, pitchSign: ps, curve, intervalMs }
+}
+
+/** Map a continuous 2D joystick/D-pad vector directly to a bounded 04/0C angular velocity command. */
+export function steerVelocityPlan(
+  yawAxis: number,
+  pitchAxis: number,
+  speedDegPerSec: number,
+  options: SteerPlanOptions = {},
+) {
+  if (!Number.isFinite(yawAxis) || !Number.isFinite(pitchAxis)) throw new Error('No steering direction')
+  const rawMag = Math.hypot(yawAxis, pitchAxis)
+  if (!(rawMag > 0.001)) throw new Error('No steering direction')
+  const ux = yawAxis / rawMag
+  const uy = pitchAxis / rawMag
+  const ys = Math.abs(ux) >= 0.08 ? Math.sign(ux) : 0
+  const ps = Math.abs(uy) >= 0.08 ? Math.sign(uy) : 0
+  if (ys === 0 && ps === 0) throw new Error('No steering direction')
+
+  const curve: GimbalSteerCurve = options.curve === 'progressive' ? 'progressive' : 'linear'
+  const maxRate = Math.min(motionLimits.maxDegreesPerSecond, Math.max(motionLimits.minDegreesPerSecond,
+    Number.isFinite(speedDegPerSec) ? speedDegPerSec : motionLimits.defaultRotationSpeedDegPerSec))
+  const explicitMag = options.magnitude !== undefined && Number.isFinite(options.magnitude)
+    ? options.magnitude
+    : (Math.abs(yawAxis) <= 1 && Math.abs(pitchAxis) <= 1 && rawMag < 1 ? rawMag : 1)
+  const effectiveMag = Math.min(1, Math.max(0.1, explicitMag))
+
+  let scale = effectiveMag
+  if (curve === 'progressive') {
+    const radialGain = 0.25 * effectiveMag + 0.75 * effectiveMag * effectiveMag
+    let timeGain = 1
+    if (options.holdMs !== undefined && Number.isFinite(options.holdMs)) {
+      const t = Math.min(1, Math.max(0, options.holdMs / 300))
+      timeGain = 0.65 + 0.35 * (1 - (1 - t) * (1 - t))
+    }
+    scale = radialGain * timeGain
+  }
+  // 04/0C wire encoding in buildCommand() is calibrated 1:1 to physical deg/s (21.6 wire units / deg/s).
+  const rate = Math.min(
+    motionLimits.maxDegreesPerSecond,
+    Math.max(motionLimits.minDegreesPerSecond, Math.round(maxRate * scale * 10) / 10),
+  )
+  const vx = ys ? ux : 0
+  const vy = ps ? uy : 0
+  const vNorm = Math.hypot(vx, vy) || 1
+  const round1 = (n: number) => {
+    const r = Math.round(n * 10) / 10
+    return r === 0 ? 0 : r
+  }
+  let yawDps = ys ? round1((vx / vNorm) * rate) : 0
+  let pitchDps = ps ? round1((vy / vNorm) * rate) : 0
+  if (ys && yawDps === 0) yawDps = ys * 0.5
+  if (ps && pitchDps === 0) pitchDps = ps * 0.5
+  const mag = Math.hypot(yawDps, pitchDps)
+  if (mag > motionLimits.maxDegreesPerSecond) {
+    const shrink = (motionLimits.maxDegreesPerSecond - 0.1) / mag
+    yawDps = round1(yawDps * shrink)
+    pitchDps = round1(pitchDps * shrink)
+  }
+  const validated = validateVelocityCommand(yawDps, pitchDps, 0, true)
+  return {
+    yawDps: validated.yawDps,
+    pitchDps: validated.pitchDps,
+    rateDps: rate,
+    yawSign: ys,
+    pitchSign: ps,
+    curve,
+    intervalMs: motionLimits.steerVelocityIntervalMs,
+  }
 }
 
 export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array {
@@ -365,11 +442,13 @@ export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array 
       const vel = validateVelocityCommand(command.yawDps, command.pitchDps, command.rollDps ?? 0, command.enable)
       payload = new Uint8Array(8)
       const view = new DataView(payload.buffer)
-      // Live-verified on Pocket 3 (01.07.05.01): 04/0C uses the same <yaw, roll, pitch> int16le order as 04/14,
-      // with direct pitch sign (+pitch tilts UP, -pitch tilts DOWN).
-      view.setInt16(0, Math.round(vel.yawDps * 10), true)
-      view.setInt16(2, Math.round(vel.rollDps * 10), true)
-      view.setInt16(4, Math.round(vel.pitchDps * 10), true)
+      // Live-verified on Pocket 3 (01.07.05.01): 04/0C uses <yaw, roll, pitch> int16le with direct pitch sign
+      // (+up / -down) and linear 21.6 wire units per 1.0 deg/s physical rate. Exact integer truncation guarantees
+      // |axis| <= 2592 and yaw^2+roll^2+pitch^2 <= 2592^2 for every validated <=120 deg/s vector.
+      const toWire = (dps: number) => Math.trunc((Math.round(dps * 10) * 216) / 100)
+      view.setInt16(0, toWire(vel.yawDps), true)
+      view.setInt16(2, toWire(vel.rollDps), true)
+      view.setInt16(4, toWire(vel.pitchDps), true)
       payload[6] = vel.enable ? 0xc1 : 0x00
       payload[7] = 0x00
       break
@@ -575,6 +654,7 @@ export interface Attitude {
 
 export interface BatteryTelemetry {
   batteryPercent: number
+  charging: boolean | null
   temperatureC: number | null
   overheat: boolean | null
   voltageMv: number | null
@@ -663,12 +743,21 @@ export function readBatteryTelemetry(f: DumlFrame): BatteryTelemetry | null {
   // Osmo Pocket 3 reports 0.1°C (e.g. 345 => 34.5°C); legacy DJI smart batteries use 0.1K (e.g. 3076 => 34.5°C).
   const tempC = tempRaw > 2000 ? Math.round((tempRaw - 2731.5)) / 10 : Math.round(tempRaw) / 10
   const validTemp = Number.isFinite(tempC) && tempC >= -20 && tempC <= 110 ? tempC : null
+  const validVoltage = voltageMv > 0 && voltageMv < 30000 ? voltageMv : null
+  const validCurrent = Math.abs(currentMa) < 50000 ? currentMa : null
+  // Live-verified on Pocket 3 (01.07.05.01): 0D/02 reports positive currentMa while charging
+  // (e.g. +2252 mA on USB-C) and negative currentMa while discharging on battery.
+  // At 99-100% on external USB power, trickle current can settle to 0 mA with high pack voltage (>= 4100 mV).
+  const charging = validCurrent === null
+    ? null
+    : validCurrent > 0 || (validCurrent === 0 && pct >= 99 && validVoltage !== null && validVoltage >= 4100)
   return {
     batteryPercent: pct,
+    charging,
     temperatureC: validTemp,
     overheat: validTemp === null ? null : validTemp >= 62,
-    voltageMv: voltageMv > 0 && voltageMv < 30000 ? voltageMv : null,
-    currentMa: Math.abs(currentMa) < 50000 ? currentMa : null,
+    voltageMv: validVoltage,
+    currentMa: validCurrent,
     payloadLen: b.length,
     raw24Hex: prefixHex(b, 24),
   }
@@ -720,11 +809,23 @@ export function readStorageTelemetry(f: DumlFrame): StorageTelemetry | null {
   }
 }
 
-/** Decode 02/89 live subject tracking box push (~15 Hz, sender=0x01, 23 B: 4*f32 LE at offset 7). */
+/** Decode 02/89 live subject tracking box push (~30 Hz while locked, sender=0x01, 23 B: 4*f32 LE at offset 7). */
 export function readTrackingTelemetry(f: DumlFrame): TrackingTelemetry | null {
   if (f.version !== 1 || f.sender !== 1 || f.receiver !== 2 || f.cmdSet !== 2 || f.cmdId !== 0x89 ||
-      (f.flags & 0x80) !== 0 || f.payload.length < 23) return null
+      (f.flags & 0x80) !== 0) return null
   const b = f.payload
+  if (b.length < 23) {
+    return {
+      active: false,
+      centerX: 0,
+      centerY: 0,
+      width: 0,
+      height: 0,
+      flagsByte: b.length > 0 ? b[0] : 0,
+      payloadLen: b.length,
+      raw24Hex: prefixHex(b, 24),
+    }
+  }
   const view = new DataView(b.buffer, b.byteOffset, b.byteLength)
   const cx = view.getFloat32(7, true)
   const cy = view.getFloat32(11, true)

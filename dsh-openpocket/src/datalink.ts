@@ -368,6 +368,26 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
       if (resyncing && stage !== 'ready' && !signal.aborted) fail()
     }, 4000)
   }
+  function ensureKeepalive() {
+    if (keepalive) return
+    keepalive = setInterval(() => {
+      if (signal.aborted) return
+      if (stage === 'identity') { retransmitPending(false); return }
+      if (stage === 'ready') {
+        const nowTick = performance.now()
+        const lag = (lastTx - peer) & 65535
+        if (lag > 0 && lag < 32768 && nowTick - lastPeerProgressMs >= 3000) {
+          startResync()
+          return
+        }
+        retransmitPending(false)
+        if (nowTick >= nextAckMs) {
+          nextAckMs = nowTick + 80
+          sendKeepaliveAck()
+        }
+      }
+    }, 100)
+  }
   function incoming(data: Uint8Array, received?: Stamp) {
     const d = parseDatagram(data)
     if (!d || d.session !== id || signal.aborted) return
@@ -378,6 +398,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
       clearInterval(retryHandshake); retryHandshake = undefined
       stage = 'identity'
       startupCode = 'STA_IDENTITY'
+      ensureKeepalive()
       void sendCommand(buildCommand({ kind: 'readCameraVersion' }, identitySeq), signal, false).catch(fail)
       return
     }
@@ -385,12 +406,17 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     let rx3Advanced = false
     if (d.baseKind === 1 && d.peer !== undefined) {
       const prevPeer = peer
-      peer = d.peer
-      if (peer !== prevPeer) lastPeerProgressMs = performance.now()
+      const peerAdvance = (d.peer - peer) & 65535
+      if (peerAdvance > 0 && peerAdvance < 32768) {
+        peer = d.peer
+        lastPeerProgressMs = performance.now()
+      } else if (d.peer === lastTx && peer === lastTx) {
+        lastPeerProgressMs = performance.now()
+      }
       for (const udpSeq of [...unacked.keys()]) {
         if (((peer - udpSeq) & 65535) < 32768) retire(udpSeq)
       }
-      if (peer === lastTx) lastPeerProgressMs = performance.now()
+      if (peer === lastTx && prevPeer !== peer) lastPeerProgressMs = performance.now()
       const nak = d.nakBits ?? 0
       const nowLog = performance.now()
       const shouldLogPeer = stage === 'ready' && peerLogCount < 30 && (
@@ -437,25 +463,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
             level: 'info', category: 'sta', event: finishedResync ? 'sta.resync_ok' : 'sta.link_up',
             fields: { id: hex16(id), peer: hex16(peer), rx3: hex16(rx3), lastTx: hex16(lastTx), pending: unacked.size },
           })
-          if (!keepalive) {
-            keepalive = setInterval(() => {
-              if (signal.aborted) return
-              if (stage === 'identity') { retransmitPending(false); return }
-              if (stage === 'ready') {
-                const nowTick = performance.now()
-                const lag = (lastTx - peer) & 65535
-                if (lag > 0 && lag < 32768 && nowTick - lastPeerProgressMs >= 3000) {
-                  startResync()
-                  return
-                }
-                retransmitPending(false)
-                if (nowTick >= nextAckMs) {
-                  nextAckMs = nowTick + 80
-                  sendKeepaliveAck()
-                }
-              }
-            }, 100)
-          }
+          ensureKeepalive()
           finishedResync?.resolve()
           resolve()
         } else if (stage === 'ready') {
@@ -512,11 +520,13 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
       close,
       setReceiver(fn: (frame: Uint8Array, received?: Stamp) => void) { onReceive = fn },
       async write(frame: Uint8Array, s: AbortSignal) {
-        if (s.aborted || signal.aborted) throw new Error('Verified STA session unavailable')
+        s.throwIfAborted()
+        if (signal.aborted) throw new Error('Verified STA session unavailable')
         if (resyncing) {
           await untilAbort(resyncing.promise, AbortSignal.any([s, signal, AbortSignal.timeout(2500)]))
         }
-        if (stage !== 'ready' || s.aborted || signal.aborted) throw new Error('Verified STA session unavailable')
+        s.throwIfAborted()
+        if (stage !== 'ready' || signal.aborted) throw new Error('Verified STA session unavailable')
         await sendCommand(frame, s, true)
       },
     }

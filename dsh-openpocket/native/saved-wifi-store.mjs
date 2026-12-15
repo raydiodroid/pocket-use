@@ -11,12 +11,12 @@ export function defaultSavedWifiDir(platform = process.platform, env = process.e
   return join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'openpocket')
 }
 
-/** Only the local Apple adapter has a keychain operation. No disk fallback.
+/** Use the local platform credential store. No disk fallback.
  * File paths are retained solely to detect and remove obsolete v2 records. */
-export function createSavedWifiStore(baseDir = defaultSavedWifiDir(), keychain) {
+export function createSavedWifiStore(baseDir = defaultSavedWifiDir(), keychain, {legacy = true} = {}) {
   const filePath = join(baseDir, 'saved-wifi.json')
   const keyPath = join(baseDir, '.saved-wifi.key')
-  const oldFiles = [keyPath, filePath]
+  const oldFiles = legacy ? [keyPath, filePath] : []
   let chain = Promise.resolve()
 
   function enqueue(signal, work) {

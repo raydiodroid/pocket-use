@@ -358,16 +358,18 @@ test('platform write policy permits both complete Python start/stop transcripts 
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'angle',yawDeg:45,pitchDeg:-30,rollDeg:20,maxRateDps:90},3))},selection),true)
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'angle',yawDeg:45,pitchDeg:0,maxRateDps:5},4))},selection),true)
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'gimbalVelocity',yawDps:30,pitchDps:-15,rollDps:5,enable:true},4))},selection),true)
+  assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'gimbalVelocity',yawDps:120,pitchDps:0,rollDps:0,enable:true},4))},selection),true)
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(buildCommand({kind:'gimbalVelocity',yawDps:0,pitchDps:0,rollDps:0,enable:false},4))},selection),true)
-  // Upper angle, speed & 0.2s shock floor enforcement: 46° yaw, 45°/0.1s (450°/s), 45°+30°/0.2s (>90°/s), 5°/0.1s (<0.2s floor), >90°/s velocity rejected.
+  // Upper angle, speed & 0.2s shock floor enforcement: 46° yaw, 45°/0.1s (450°/s), 45°+30°/0.2s (>120°/s), 5°/0.1s (<0.2s floor), >120°/s (>2592 wire) velocity rejected.
   const tooFar = encodeDuml({sender:2,receiver:4,seq:5,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0xcc,0x01,0,0,0,0,4,10)})
   const tooFast = encodeDuml({sender:2,receiver:4,seq:5,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0xc2,0x01,0,0,0,0,4,1)})
   const diagTooFast = encodeDuml({sender:2,receiver:4,seq:6,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0xc2,0x01,0,0,0x2c,0x01,4,2)})
   const subFloor = encodeDuml({sender:2,receiver:4,seq:7,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0x32,0,0,0,0,0,4,1)})
-  const velTooFast = encodeDuml({sender:2,receiver:4,seq:9,flags:0x40,cmdSet:4,cmdId:0x0c,payload:Uint8Array.of(0,0,0x84,0x03,0x84,0x03,0xc1,0)})
+  const velAxisTooFast = encodeDuml({sender:2,receiver:4,seq:9,flags:0x40,cmdSet:4,cmdId:0x0c,payload:Uint8Array.of(0x21,0x0a,0,0,0,0,0xc1,0)}) // 2593 > 2592
+  const velDiagTooFast = encodeDuml({sender:2,receiver:4,seq:10,flags:0x40,cmdSet:4,cmdId:0x0c,payload:Uint8Array.of(0,0,0x6c,0x07,0x6c,0x07,0xc1,0)}) // 1900^2+1900^2 > 2592^2
   // Lower speed enforcement: 10°/2.1s (4.76°/s < 5°/s) rejected.
   const tooSlow = encodeDuml({sender:2,receiver:4,seq:8,flags:0x40,cmdSet:4,cmdId:0x14,payload:Uint8Array.of(0x64,0,0,0,0,0,4,21)})
-  for (const bad of [tooFar, tooFast, diagTooFast, subFloor, tooSlow, velTooFast]) {
+  for (const bad of [tooFar, tooFast, diagTooFast, subFloor, tooSlow, velAxisTooFast, velDiagTooFast]) {
     assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(bad)},selection),false)
   }
   for (const cmd of [

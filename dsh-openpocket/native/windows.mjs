@@ -1,10 +1,130 @@
 // Private child stdio is the authority. No listeners, DLL loads or GATT calls on import.
 import {spawn,execFile} from 'node:child_process'
-import {isAbsolute} from 'node:path'
+import {isAbsolute,win32} from 'node:path'
+import {stat} from 'node:fs/promises'
 import {randomUUID} from 'node:crypto'
 import {StringDecoder} from 'node:string_decoder'
 import {checkEdgeCall} from '../lib/edge-policy.js'
 import {bridgeClockWindow} from '../lib/remote-bridge.js'
+import {checkSelection,launchWindowsBridge,listWindowsPocketCameras} from '../lib/desktop-bridge.js'
+import {untilAbort} from '../lib/transaction.js'
+import {pickerNetworks} from '../lib/wifi-networks.js'
+import {StartupError} from '../lib/startup-diagnostics.js'
+import {createSavedWifiStore} from './saved-wifi-store.mjs'
+
+// Inspect files only. Opening a workbench must not start a worker or scan the radio.
+export async function windowsFilesReady(paths, inspect=stat) {
+  if (!paths) return false
+  const folder=win32.dirname(paths.worker)
+  const files=[paths.ble,paths.python,paths.ffmpeg,paths.worker,
+    win32.join(folder,'win_media.py'),win32.join(folder,'win_audio.py'),
+    win32.join(folder,'../../tools/gate0_rtmp_wire.py'),win32.join(folder,'../../tools/hg212_rtmp_monitor.py')]
+  try {
+    const info=await Promise.all(files.map(file=>inspect(file)))
+    return info.every(file=>file.isFile())
+  } catch { return false }
+}
+
+// A missing WLAN service or an older bridge still permits manual SSID entry.
+export async function windowsWifiPickerReady(paths,inspect=stat) {
+  if(!paths)return false
+  const reader=win32.join(win32.dirname(paths.worker),'win_wifi.py')
+  try { return (await inspect(reader)).isFile() } catch { return false }
+}
+
+export async function windowsWifiPicker(paths,run=execFile) {
+  const empty={networks:[],security:'unknown',currentHidden:false,keychainAvailable:false,autoWifiAvailable:false}
+  if(!paths)return empty
+  const reader=win32.join(win32.dirname(paths.worker),'win_wifi.py')
+  return new Promise(resolve=>{
+    run(paths.python,['-I','-B',reader],{windowsHide:true,encoding:'utf8',timeout:5000,maxBuffer:65536},(err,out)=>{
+      if(err)return resolve(empty)
+      try {
+        const {networks,currentHidden}=JSON.parse(out)
+        if(!Array.isArray(networks))return resolve(empty)
+        resolve({...empty,networks:pickerNetworks(networks),currentHidden:currentHidden===true})
+      }catch{resolve(empty)}
+    })
+  })
+}
+
+// This helper owns one OpenPocket record, entirely separate from Windows WLAN profiles.
+// Older bridge bundles can still connect with a manually entered password.
+export async function windowsSavedWifiStore(paths, inspect=stat, run=execFile) {
+  if(!paths)return
+  const file=win32.join(win32.dirname(paths.worker),'win_saved_wifi.py')
+  try { if(!(await inspect(file)).isFile())return } catch { return }
+  return createSavedWifiStore(undefined,(request,signal)=>new Promise((resolve,reject)=>{
+    const fail=()=>reject(new Error('Wi-Fi credential operation unavailable'))
+    const child=run(paths.python,['-I','-B',file,'--private-saved-wifi'],
+      {windowsHide:true,encoding:'utf8',timeout:5000,maxBuffer:4096,signal},(err,out)=>{
+        if(err || signal?.aborted)return fail()
+        try { resolve(JSON.parse(out)) } catch { fail() }
+      })
+    child.stdin.on('error',fail)
+    child.stdin.end(JSON.stringify(request),'utf8')
+  }),{legacy:false})
+}
+
+// An address stays in the Windows worker adapter. Each explicit scan issues
+// fresh opaque IDs to the panel, including to paired sidebar clients.
+export function windowsConsoleIO(paths, {list=listWindowsPocketCameras,launch=launchWindowsBridge,
+  wifi=windowsWifiPicker,pickerAvailable=true,savedWifiStore}={}) {
+  const tools=paths && Object.freeze({...paths})
+  const devices=new Map()
+  const wifiPicker=!!tools && pickerAvailable
+  const wifiStore=!!tools && !!savedWifiStore
+  const defaultHelper=()=>tools?.ble ?? ''
+  return {
+    capabilities:{bridgeReady:!!tools,cameraAp:false,wifiPicker,wifiAutoSwitch:false,
+      wifiLookup:false,wifiStore,debugAccess:false,
+      ...(!tools ? {setupHint:'请在插件设置中配置 Windows 桥的 windowsPaths，确认桥接文件已安装后重新加载插件。'} : {})},
+    defaultHelper,selectHelper:defaultHelper,
+    ...(wifiPicker ? {wifiNetworks:()=>wifi(tools)} : {}),
+    ...(wifiStore ? {createSavedWifiStore:()=>savedWifiStore} : {}),
+    async discover(_path,signal) {
+      devices.clear()
+      signal.throwIfAborted()
+      if(!tools)throw new StartupError('HELPER_START')
+      const found=await list(tools.ble,{enable:true},signal)
+      signal.throwIfAborted()
+      const rows=[], seen=new Set()
+      for(const candidate of found) {
+        const address=candidate.id.toLowerCase()
+        if(!/^[0-9a-f]{12}$/.test(address) || /^0+$/.test(address) || seen.has(address))continue
+        seen.add(address)
+        const id=randomUUID()
+        const name=candidate.name.replace(/[:-]/g,'').toLowerCase().includes(address) ? 'Pocket 3' : candidate.name
+        const rssi=Number.isInteger(candidate.rssi) && candidate.rssi>=-127 && candidate.rssi<=20 ? candidate.rssi : null
+        devices.set(id,address)
+        rows.push({id,name,rssi})
+      }
+      return rows
+    },
+    async launch(_path,choice,signal) {
+      signal.throwIfAborted()
+      const {deviceId,localAddress,publisher,maximumDelayMs,confirmPublisher}=choice
+      const address=devices.get(deviceId)
+      if(!tools)throw new StartupError('HELPER_START')
+      if(!address || publisher===localAddress || (publisher===undefined && typeof confirmPublisher!=='function'))
+        throw new StartupError('FORM_INVALID')
+      const lease=await launch({enable:true,deviceId:address,localAddress,publisher,maximumDelayMs,
+        ...(publisher===undefined?{confirmPublisher}:{})},tools,signal)
+      const underlying=lease.bridge.ble
+      const ble={
+        async scan(s) {
+          const rows=await underlying.scan(s)
+          return rows.filter(row=>row.id===address).map(()=>({id:deviceId,name:null}))
+        },
+        async connect(id,s) {
+          if(id!==deviceId)throw new Error('Select the scanned camera')
+          return underlying.connect(address,s)
+        },
+      }
+      return {bridge:{...lease.bridge,ble},close:()=>lease.close()}
+    },
+  }
+}
 
 function helper(executable, args) {
   const child = spawn(executable,args,{stdio:['pipe','pipe','ignore'],shell:false,windowsHide:true})
@@ -20,8 +140,9 @@ export function listCandidates(executable, signal) {
       try {
         if(error)throw error
         const rows=JSON.parse(out)
-        if(!Array.isArray(rows)||rows.length>128||!rows.every(r=>/^[0-9a-f]{12}$/i.test(r.id)&&typeof r.name==='string'))throw Error()
-        resolve(rows)
+        if(!Array.isArray(rows)||rows.length>128||!rows.every(r=>/^[0-9a-f]{12}$/i.test(r.id)&&typeof r.name==='string'&&
+          (r.rssi===undefined||r.rssi===null||(Number.isInteger(r.rssi)&&r.rssi>=-127&&r.rssi<=20))))throw Error()
+        resolve(rows.map(({id,name,rssi})=>({id,name,rssi:Number.isInteger(rssi)?rssi:null})))
       }catch{reject(Error('Windows camera selection unavailable'))}
     })
   })
@@ -32,19 +153,53 @@ export function windowsWorkers(selection, paths) {
     throw Error('Windows requires fixed absolute paths to the local worker and tools')
   return {
     media:()=>helper(paths.python,['-I','-B','-u',paths.worker,'--private-media',selection.localAddress,
-      selection.publisher,paths.ffmpeg,String(selection.maximumDelayMs ?? '-')]),
+      selection.publisher ?? '-',paths.ffmpeg,String(selection.maximumDelayMs ?? '-')]),
     ble:()=>helper(paths.ble,['--private-ble',selection.deviceId]),
   }
 }
 
 export async function openWindowsPort(selection, factories, signal) {
   signal.throwIfAborted()
+  selection=Object.freeze({...selection})
+  const auto=selection.publisher===undefined
+  if(auto && typeof selection.confirmPublisher!=='function')throw new StartupError('FORM_INVALID')
   const epoch = randomUUID(), events = new Set(), closedEvents = new Set(), workers = new Map(), pending = new Map()
-  let serial=0, closed=false
+  const publisherLifetime=new AbortController()
+  let approval,bounds,lateFrame,lateTimer
+  let serial=0, closed=false, bleLost=false
   const failure=()=>Error('Windows bridge operation unavailable')
+  const now=()=>bounds?performance.now()+bounds.upper:performance.now()
+  function clearLateFrame(){
+    clearTimeout(lateTimer)
+    lateTimer=lateFrame=undefined
+  }
+  publisherLifetime.signal.addEventListener('abort',clearLateFrame,{once:true})
+  function deliver(event){
+    for(const fn of events)fn(event)
+  }
+  function preview(event){
+    if(publisherLifetime.signal.aborted)return
+    // A slow parent can leave several JPEGs in different OS pipe reads.
+    // Give already-late frames one short turn to coalesce across reads.
+    // Use the lower clock bound so sampling error cannot delay fresh frames.
+    if(bounds && performance.now()+bounds.lower-event.atMs>1000/30){
+      lateFrame=event
+      lateTimer??=setTimeout(()=>{
+        const frame=lateFrame
+        lateTimer=lateFrame=undefined
+        if(frame && !publisherLifetime.signal.aborted){
+          try{deliver(frame)}catch{close()}
+        }
+      },1)
+      return
+    }
+    if(lateTimer)clearLateFrame()
+    deliver(event)
+  }
   function close() {
     if(closed)return
     closed=true
+    publisherLifetime.abort()
     signal.removeEventListener('abort',close)
     for(const request of [...pending.values()])request.finish(false)
     for(const child of workers.values()) {
@@ -57,43 +212,66 @@ export async function openWindowsPort(selection, factories, signal) {
     for(const fn of closedEvents)fn()
     closedEvents.clear();events.clear()
   }
+  function dropBle(child) {
+    if(closed)return
+    if(child && workers.get('ble')!==child)return
+    const current=workers.get('ble')
+    bleLost=true
+    if(!current)return
+    workers.delete('ble')
+    for(const request of [...pending.values()]) {
+      if(request.kind==='ble')request.finish(false)
+    }
+    try{current.stdin.destroy()}catch{}
+    try{current.kill()}catch{}
+    deliver({epoch,name:'lifecycle',atMs:now(),data:{type:'link',link:'ble',connected:false}})
+  }
   function start(kind) {
     if(workers.has(kind))return workers.get(kind)
     const child=factories[kind]()
     workers.set(kind,child)
+    const failWorker=kind==='ble'?()=>dropBle(child):close
     let tail=''
     const decoder=new StringDecoder('utf8')
     child.stdout.on('data',chunk=>{
-      if(closed)return
+      if(closed || workers.get(kind)!==child)return
       try {
-        tail+=decoder.write(chunk)
-        let end
-        while((end=tail.indexOf('\n'))>=0) {
-          if(end>2097152)throw failure()
-          const p=JSON.parse(tail.slice(0,end));tail=tail.slice(end+1)
-          if(p.lost)throw failure()
+        // Large JPEGs can span hundreds of pipe reads. Search only new text
+        // and flatten the accumulated line once when its delimiter arrives.
+        const text=decoder.write(chunk)
+        let start=0,end
+        while((end=text.indexOf('\n',start))>=0) {
+          if(tail.length+end-start>2097152)throw failure()
+          const p=JSON.parse(tail+text.slice(start,end));tail='';start=end+1
+          if(p.lost){failWorker();return}
           if(p.event) {
             const allowed=kind==='ble'?['notification']:['frame','camera','datagram','lifecycle','playback','mic']
             if(!allowed.includes(p.event)||!Number.isFinite(p.atMs))throw failure()
             const {event:name,atMs,...data}=p
-            for(const fn of events)fn({epoch,name,atMs,data})
+            if(name==='lifecycle' && data.type==='link' && data.link==='rtmp' && data.connected===false)
+              publisherLifetime.abort()
+            const event={epoch,name,atMs,data}
+            if(name==='frame')preview(event)
+            else deliver(event)
           } else {
             const request=pending.get(p.id)
             if(typeof p.ok!=='boolean'||request&&request.kind!==kind)throw failure()
             request?.finish(p.ok,p.value)
           }
         }
-        if(tail.length>2097152)throw failure()
-      } catch {close()}
+        if(tail.length+text.length-start>2097152)throw failure()
+        tail+=text.slice(start)
+      } catch {failWorker()}
     })
-    child.on('error',close);child.stdout.on('error',close);child.stdout.on('end',close)
-    child.on('exit',close)
+    child.on('error',failWorker);child.stdout.on('error',failWorker);child.stdout.on('end',failWorker)
+    child.on('exit',failWorker)
     return child
   }
   function invoke(kind,op,args,s) {
     s.throwIfAborted()
-    if(closed || (pending.size>=24 && op!=='audio.stop'))return Promise.reject(failure())
+    if(closed || (kind==='ble' && bleLost) || (pending.size>=24 && op!=='audio.stop'))return Promise.reject(failure())
     const child=start(kind), id=++serial
+    const failKind=kind==='ble'?()=>dropBle(child):close
     return new Promise((resolve,reject)=>{
       function finish(ok,value) {
         clearTimeout(timer);s.removeEventListener('abort',cancel);pending.delete(id)
@@ -101,17 +279,39 @@ export async function openWindowsPort(selection, factories, signal) {
       }
       function cancel() {
         finish(false)
+        // rtmp.peer is read-only; sta.send is a single UDP datagram whose cancellation
+        // is tracked by datalink.ts without revoking the entire bridge lease.
+        if(op==='rtmp.peer'||op==='sta.send')return
         // Playback cancellation releases only the output lane. All other uncertain I/O revokes the lease.
         if(['audio.begin','audio.chunk','audio.end'].includes(op)){
           void invoke('media','audio.stop',{},AbortSignal.timeout(1000)).catch(close)
-        }else close()
+        }else failKind()
       }
-      const timer=setTimeout(()=>{finish(false);close()},op==='ble.connect'?25000:10000)
+      const timer=setTimeout(()=>{finish(false);failKind()},op==='ble.connect'?25000:10000)
       pending.set(id,{kind,finish});s.addEventListener('abort',cancel,{once:true})
       const msg=kind==='ble'?{id,op,...args}:{id,op,args}
-      if(child.stdin.writableLength>1048576){finish(false);close();return}
-      child.stdin.write(JSON.stringify(msg)+'\n',e=>{if(e){finish(false);close()}})
+      if(child.stdin.writableLength>1048576){finish(false);failKind();return}
+      child.stdin.write(JSON.stringify(msg)+'\n',e=>{if(e){finish(false);failKind()}})
     })
+  }
+  // Wait outside the worker RPC timeout. The worker owns a single TCP client
+  // and checks the verified address under its lock before opening STA.
+  async function authorize(s,openSta) {
+    if(closed || approval)throw failure()
+    approval=new AbortController()
+    const permission=AbortSignal.any([publisherLifetime.signal,approval.signal,s,AbortSignal.timeout(60000)])
+    try {
+      const peer=await invoke('media','rtmp.peer',{},permission)
+      permission.throwIfAborted()
+      checkSelection({...selection,localAddress:peer})
+      if(peer===selection.localAddress)throw failure()
+      const accepted=await untilAbort(Promise.resolve(selection.confirmPublisher(peer,permission)),permission)
+      permission.throwIfAborted()
+      if(accepted!==true)throw failure()
+      if(await invoke('media','rtmp.peer',{},permission)!==peer)throw failure()
+      permission.throwIfAborted()
+      if(openSta)return await invoke('media','sta.open',{peer},permission)
+    } finally { approval=undefined }
   }
   signal.addEventListener('abort',close,{once:true})
   try {
@@ -122,14 +322,18 @@ export async function openWindowsPort(selection, factories, signal) {
     }
     // The first private QPC query can include launching Python. Both use the
     // existing worker command and never load or invoke the BLE worker.
-    const bounds=await sample(await sample())
+    bounds=await sample(await sample())
     return {epoch,now:()=>performance.now()+bounds.upper,controlNow:()=>performance.now()+bounds.lower,
+      ...(auto?{verifyPublisher:s=>authorize(s,false)}:{}),
       close,onClose(fn){if(closed)fn();else closedEvents.add(fn);return ()=>closedEvents.delete(fn)},
       onEvent(fn){events.add(fn);return ()=>events.delete(fn)},
       async request(method,args,s) {
         s.throwIfAborted()
         if(closed || !checkEdgeCall(method,args,selection))throw failure()
         if(method==='stop'){close();return true}
+        if(method==='rtmp.stop')publisherLifetime.abort()
+        if(method==='sta.close')approval?.abort()
+        if(method==='sta.open' && auto)return authorize(s,true)
         if(method==='display.update')return true // the DSH panel already owns and renders ViewState
         if(method==='ble.scan')return [{id:selection.deviceId,name:null}] // operator-selected OS address
         if(method.startsWith('ble.')){

@@ -33,12 +33,48 @@ func permitsStaPeer(_ actual: String, configured: String?, confirmed: String?, p
     return matchesPublisher(actual,selected:configured)
 }
 
+/// One clock per receiver. All inputs and deadlines are local monotonic milliseconds.
+struct PocketJPEGSampler {
+    static let desktopInterval = 1000.0 / 30.0
+    private var last = -Double.infinity
+    private var deadline = -Double.infinity
+    private var previewEnabled = false
+
+    func ready(at now:Double, interval:Double) -> Bool {
+        // Retain strict minimum intervals for iOS, background and thermal modes.
+        guard interval == Self.desktopInterval else { return now - last >= interval }
+        // Tolerate a slightly early decode without moving the clock forward.
+        // Never encode a burst of nearly simultaneous frames from one feed.
+        return now + 5 >= deadline && now - last >= interval / 2
+    }
+
+    mutating func sampled(at now:Double, interval:Double) {
+        last = now
+        let step = Self.desktopInterval
+        // Drop missed slots after a stall. Never accumulate a backlog to catch up.
+        if interval != step || now - deadline >= step {
+            deadline = now + step
+        } else {
+            deadline += step
+        }
+    }
+
+    mutating func setPreviewEnabled(_ enabled:Bool) {
+        guard enabled != previewEnabled else { return }
+        previewEnabled = enabled
+        // The router owns privacy filtering. Listening still needs the first JPEG
+        // to establish the stream, even before the host enables its preview.
+        deadline = last + Self.desktopInterval
+    }
+}
+
 final class PocketMedia: @unchecked Sendable {
     private let q = DispatchQueue(label:"openpocket.media"), emit: NativeEmit
     private let address: String, maximumDelayMs: Double?, expectedPeer: String?
     private var server: NWListener?, tcp: NWConnection?, udp: NWConnection?, peer: NWEndpoint.Host?
     private var publisher: RTMPPublisher?, timer: DispatchSourceTimer?, starting: NativeReply?, openingUDP: NativeReply?
-    private var used = false, lastFrame = -Double.infinity, outstanding = 0
+    private var used = false, outstanding = 0
+    private var jpegSampler = PocketJPEGSampler()
     private var pipeOutput = Data(), piped = false
     private var apMode = false, apStartedAt = 0.0, lastMediaAckEmit = -Double.infinity
     private var backgrounded = false, thermalThrottled = false, wildcardHotspotBind = false
@@ -171,6 +207,7 @@ final class PocketMedia: @unchecked Sendable {
                           let local = privateV4(self.address),
                           let camera = IPv4Address("192.168.2.1") else { throw BridgeFault.rejected }
                     self.used = true; self.apMode = true; self.apStartedAt = PocketClock.now()
+                    self.jpegSampler = PocketJPEGSampler()
                     self.lastMediaAckEmit = -Double.infinity; self.apReassembler.reset()
                     let params = NWParameters.udp
                     params.requiredLocalEndpoint = .hostPort(host:.ipv4(local),port:.any)
@@ -223,6 +260,7 @@ final class PocketMedia: @unchecked Sendable {
         c.start(queue:q); read(c)
     }
     private func startPublisher(send:@escaping (Data)->Void) {
+        jpegSampler = PocketJPEGSampler()
         publisher = RTMPPublisher(send:send, didPublish:{ [weak self] in
             guard let s = self else { return }
             var info: [String: Any] = ["type": "rtmpPhase", "phase": "published"]
@@ -302,20 +340,22 @@ final class PocketMedia: @unchecked Sendable {
         let maxEdge: CGFloat = thermalThrottled ? 640 : 720
         let jpegQuality: CGFloat = thermalThrottled ? 0.65 : 0.72
         #else
-        let minInterval = backgrounded ? 1500.0 : (thermalThrottled ? 500.0 : 100.0)
+        let minInterval = backgrounded ? 1500.0 : (thermalThrottled ? 500.0 : PocketJPEGSampler.desktopInterval)
         let maxEdge: CGFloat = 960
         let jpegQuality: CGFloat = 0.8
         #endif
         let renderContext = backgrounded ? softwareCI : ci
-        guard now-lastFrame >= minInterval,
+        guard jpegSampler.ready(at:now, interval:minInterval),
               let sample=pocketThumbnail(image,context:renderContext,maxEdge:maxEdge,quality:jpegQuality) else { return }
-        lastFrame = now
+        jpegSampler.sampled(at:now, interval:minInterval)
         let earliest:Any = maximumDelayMs.map { (now-$0) as Any } ?? NSNull()
         emit("frame",["sourceAtMs":now,"ptsMs":pts,"captureEarliestMs":earliest,"jpeg":sample.jpeg.base64EncodedString(),"lumaGrid":sample.grid.base64EncodedString()])
     }
     func setPreviewEnabled(_ enabled:Bool, now:Double) {
         #if os(iOS)
         PocketNativePreviewBus.shared.setPublishing(enabled, owner:previewOwner, now:now)
+        #else
+        q.async { self.jpegSampler.setPreviewEnabled(enabled) }
         #endif
     }
     func setBackgrounded(_ value:Bool) {

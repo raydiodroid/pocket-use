@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPocketHost, mockBridge } from '../lib/index.js'
 import { createMacConsole } from '../lib/mac-console.js'
+import { createPocketConsole } from '../lib/console.js'
+import { consoleSupport, resolveConsoleIO } from '../lib/platform.js'
 import { decodeDuml, encodeDuml } from '../lib/duml.js'
 import { privateInterfaces, wifiPassword } from '../native/mac-console.mjs'
 import { runConsole } from '../bin/openpocket-console.mjs'
@@ -71,7 +73,7 @@ function syntheticCamera({rejectJoin = false, rejectStop = false} = {}) {
     payload[6] = 6; payload[10] = flags
     mock.notify(encodeDuml({sender:4, receiver:2, flags:0, cmdSet:4, cmdId:5, seq:++seq, payload}))
   }
-  return {bridge, packets, video, audio, pose, jpeg, advance:mock.advance, lifecycle:mock.lifecycle,
+  return {bridge, packets, video, audio, pcm:mock.pcm, pose, jpeg, advance:mock.advance, lifecycle:mock.lifecycle,
     allowJoin:()=>{rejectJoin=false}, approve:() => approve(), disconnected:() => disconnected}
 }
 function injectedIO(camera, overrides = {}) {
@@ -97,7 +99,7 @@ async function start(t, camera, overrides = {}, writeDiagnostic, connectForm = f
   let host
   const gui = await runConsole({sessionId:'current'}, (consoleHost, options) => {
     host = consoleHost
-    return createMacConsole(host, options, io)
+    return createPocketConsole(host, options, io)
   }, writeDiagnostic)
   t.after(() => gui.close())
   const client = panelClient(host.panel)
@@ -110,6 +112,54 @@ async function start(t, camera, overrides = {}, writeDiagnostic, connectForm = f
   const pending = client.post('connect', {...connectForm, generation:scanned.generation})
   return {client, pending, host, count}
 }
+
+test('the compatibility entry point uses the same console and only desktop Apple can open an external browser', () => {
+  assert.equal(createMacConsole,createPocketConsole)
+  for(const name of ['darwin','ios','win32','linux','android']) {
+    assert.deepEqual(consoleSupport(name),{
+      supported:['darwin','ios','win32'].includes(name),externalBrowser:name==='darwin',
+    })
+  }
+})
+
+test('console infers features for injected adapters, forwards helperPath, and limits explicit claims', async () => {
+  const {io}=injectedIO({},{
+    async wifiNetworks(){return []},
+    async wifiPassword(){assert.fail('must not look up a password')},
+    createDebugLeaseStore(){assert.fail('must not issue a lease')},
+  })
+  const {path,capabilities}=await resolveConsoleIO({helperPath:'/custom/helper'},io)
+  assert.equal(path,'/custom/helper')
+  assert.deepEqual(capabilities,{bridgeReady:true,cameraAp:true,wifiPicker:true,wifiAutoSwitch:false,
+    wifiLookup:true,wifiStore:false,debugAccess:true})
+  const features={...capabilities,wifiAutoSwitch:true,wifiStore:true,wifiPicker:false,wifiLookup:false,debugAccess:false}
+  const limited=await resolveConsoleIO({},{...io,capabilities:features})
+  assert.deepEqual(limited.capabilities,{...features,wifiAutoSwitch:false,wifiStore:false})
+  await assert.rejects(resolveConsoleIO({helperPath:'relative'},io))
+})
+
+test('the adapter maps legacy Wi-Fi rollback and translates native failures for the console and diagnostics',async()=>{
+  for(const [nativeCode,expected] of [['MAC_WIFI_DHCP_TIMEOUT','WIFI_DHCP_TIMEOUT'],
+    ['MAC_WIFI_SWITCH_FAILED','WIFI_SWITCH_FAILED'],['MAC_COREWLAN_UNAVAILABLE','WIFI_SWITCH_FAILED']]) {
+    const calls=[]
+    const {io}=injectedIO({},{
+      async joinCameraWifi(_path,_ssid,_password,_signal,{onOutcome}) {
+        onOutcome({ok:false,code:nativeCode})
+        throw Object.assign(Error('helper rejected'),{code:nativeCode})
+      },
+      async restoreMacWifi(){calls.push('restore');return {ok:true,method:'fixture',ms:1}},
+    })
+    const adapter=await resolveConsoleIO({},io)
+    assert.equal(adapter.capabilities.cameraAp,true)
+    assert.equal(adapter.capabilities.wifiAutoSwitch,true)
+    const signal=new AbortController().signal
+    await assert.rejects(adapter.io.joinCameraWifi(adapter.path,'','',signal,{
+      onPrepared(){},onOutcome({code}){calls.push(code)},
+    }),{code:expected})
+    await adapter.io.restoreWifi(adapter.path,{},signal)
+    assert.deepEqual(calls,[expected,'restore'])
+  }
+})
 
 test('scan, screen approval, both RTMP tracks, JPEG, PCM meter and 04/05 drive real local panel', async t => {
   const camera = syntheticCamera()
@@ -133,9 +183,10 @@ test('scan, screen approval, both RTMP tracks, JPEG, PCM meter and 04/05 drive r
   assert.equal(live.hasPreview, true)
   assert.deepEqual(new Uint8Array(await (await client.get('preview')).arrayBuffer()), camera.jpeg)
   await client.action('toggleLayout')
-  await client.action('inputBoth')
+  for(const action of ['inputBoth','inputCamera','inputUser'])
+    assert.equal((await client.post('action',{action,epoch:live.epoch})).status,400)
   assert.equal((await client.state()).view.layout, 'viewfinder')
-  assert.deepEqual((await client.state()).view.activeInputs, ['camera_mic','user_mic'])
+  assert.deepEqual((await client.state()).view.activeInputs, ['camera_mic'])
 
   let yaw = 12, pitch = -3
   for (const [button, targetYaw, targetPitch, id] of [
@@ -163,6 +214,29 @@ test('scan, screen approval, both RTMP tracks, JPEG, PCM meter and 04/05 drive r
   assert.equal(stopped.connection.stage,'idle')
   assert.deepEqual(stopped.telemetry, {attitude:null, dbfs:null})
   assert.equal((await client.get('preview')).status, 404)
+})
+
+test('host input choices cannot replace the camera meter or feed local mic audio to the workbench',async t=>{
+  const camera=syntheticCamera(), chunks=[]
+  const {client,pending,host}=await start(t,camera,{
+    createLocalAvBridge:()=>({status:()=>({enabled:false,port:14444}),pushFrame(){},pushAudio(c){chunks.push(c.source)},async stopStream(){}})
+  })
+  await until(async()=>(await client.state()).connection.stage==='pairing')
+  camera.approve()
+  await until(async()=>(await client.state()).connection.stage==='waiting')
+  camera.video();camera.audio()
+  assert.equal((await pending).status,204)
+  await host.setInputMode('user_mic')
+  camera.advance(110)
+  camera.pcm({received:camera.bridge.lifecycle.now(),source:'user_mic',channels:1,sampleRateHz:16000,pcm:new Uint8Array(640)})
+  assert.equal((await client.state()).telemetry.dbfs,null)
+  camera.audio()
+  assert.deepEqual(chunks,['camera_mic'])
+  assert.ok(Math.abs((await client.state()).telemetry.dbfs-20*Math.log10(0.5))<0.001)
+  await client.action('togglePrivacy')
+  camera.advance(110);camera.audio()
+  assert.deepEqual(chunks,['camera_mic'])
+  await client.post('stop',{})
 })
 
 test('failed hotspot join rolls back and permits a fresh Apple lease with the same scanned camera', async t => {
@@ -284,6 +358,15 @@ test('stopping discovery waits for its private helper to close before permitting
   assert.equal((await client.state()).connection.stage,'idle')
 })
 
+test('an existing publisher cannot claim an automatic connection during BLE setup',async t=>{
+  const camera=syntheticCamera(), {client,pending,host}=await start(t,camera)
+  await until(async()=>(await client.state()).connection.stage==='pairing')
+  camera.lifecycle({type:'rtmpPhase',phase:'tcp'})
+  assert.equal((await (await pending).json()).code,'RTMP_EARLY')
+  assert.equal((await client.state()).connection.detectedPublisher,undefined)
+  assert.equal(host.session('current'),undefined)
+})
+
 test('media timeout reports admitted TCP, publish, early video and post-ACK audio separately', async t=>{
   const original=AbortSignal.timeout.bind(AbortSignal), periods=[]
   t.mock.method(AbortSignal,'timeout',ms=>{
@@ -292,12 +375,12 @@ test('media timeout reports admitted TCP, publish, early video and post-ACK audi
   })
   const camera=syntheticCamera(), {client,pending}=await start(t,camera)
   await until(async()=>(await client.state()).connection.stage==='pairing')
-  camera.lifecycle({type:'rtmpPhase',phase:'tcp'})
-  camera.lifecycle({type:'rtmpPhase',phase:'published'})
   const preStart=camera.bridge.lifecycle.now()
   camera.advance(50)
   camera.approve()
   await until(async()=>(await client.state()).connection.stage==='waiting')
+  camera.lifecycle({type:'rtmpPhase',phase:'tcp'})
+  camera.lifecycle({type:'rtmpPhase',phase:'published'})
   camera.video(preStart) // queued early at the receiver, delivered after the start ACK
   camera.audio()
   assert.equal(periods.length,1) // Only post-ACK dual-track readiness uses a 30 s deadline.
@@ -341,17 +424,23 @@ test('the standalone stderr sink logs only bounded stages and whitelisted diagno
   } finally { await gui.close() }
 })
 
-test('wizard requires confirmation of the active STA RTMP publisher before PP-101 and 04/14 and 04/4C',async t=>{
+test('wizard automatically checks the active STA RTMP publisher before PP-101 and 04/14 and 04/4C',async t=>{
   const {socketPeer}=await import('./fixtures/sta-peer.mjs')
   const camera=syntheticCamera(), sta=socketPeer(), peer='172.20.10.7', lines=[]
   const {io}=injectedIO(camera)
   const launch=io.launch, listen=camera.bridge.rtmp.listen
+  let verify
+  io.interfaces=()=>[address,{name:'en1',address:'172.20.10.8'}]
   io.launch=async(path,choice,signal)=>{
     assert.equal(typeof choice.confirmPublisher,'function')
     camera.bridge.rtmp.listen=async(...args)=>{
       const media=await listen(...args)
       return {...media,async openStaControl(signal){
-        assert.equal(await choice.confirmPublisher(peer,signal),true)
+        verify=choice.confirmPublisher
+        for(const other of [address.address,'172.20.10.8','203.0.113.42']) assert.equal(await verify(other,signal),false)
+        assert.equal(await verify(peer,AbortSignal.abort()),false)
+        assert.equal(await verify(peer,signal),true)
+        assert.equal(await verify('172.20.10.9',signal),false)
         return sta.socket
       }}
     }
@@ -369,12 +458,8 @@ test('wizard requires confirmation of the active STA RTMP publisher before PP-10
   camera.approve()
   await until(async()=>(await client.state()).connection.stage==='waiting')
   camera.video();camera.audio()
-  await until(async()=>(await client.state()).connection.pendingPublisher===peer)
-  assert.deepEqual(sta.sent,[])
-  const {generation}= (await client.state()).connection
-  assert.equal((await client.post('confirm-publisher',{generation,address:peer})).status,204)
   assert.equal((await pending).status,204)
-  assert.equal((await client.state()).connection.pendingPublisher,undefined)
+  assert.equal((await client.state()).connection.detectedPublisher,peer)
   assert.deepEqual(sta.sent.map(f=>[f.cmdSet,f.cmdId]),[[0,1]])
   await client.action('center');await later()
   assert.match((await client.state()).view.gimbalNotice,/未收到 04\/05.*STA UDP:9004/)
@@ -397,5 +482,7 @@ test('wizard requires confirmation of the active STA RTMP publisher before PP-10
   assert.equal(camera.packets.some(f=>f.cmdSet===4),false)
   assert.equal((await client.post('stop',{})).status,204)
   assert.equal(sta.closed(),true)
+  assert.equal(await verify(peer,new AbortController().signal),false)
+  assert.equal((await client.state()).connection.detectedPublisher,undefined)
   for(const value of [form.ssid,form.password])assert.equal(lines.some(line=>line.includes(value)),false)
 })

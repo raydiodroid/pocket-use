@@ -20,9 +20,10 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
       const yaw=d.getInt16(0,true), roll=d.getInt16(2,true), pitch=d.getInt16(4,true)
       if(p[6]===0)return yaw===0 && roll===0 && pitch===0
       if(p[6]!==0xc1)return false
+      // Live-calibrated Pocket 3 (01.07.05.01) 04/0C scale: 21.6 wire units per 1.0 deg/s => 2592 = 120 deg/s ceiling.
       return (yaw!==0 || roll!==0 || pitch!==0) &&
-        Math.abs(yaw)<=900 && Math.abs(roll)<=900 && Math.abs(pitch)<=900 &&
-        yaw*yaw+roll*roll+pitch*pitch<=810000
+        Math.abs(yaw)<=2592 && Math.abs(roll)<=2592 && Math.abs(pitch)<=2592 &&
+        yaw*yaw+roll*roll+pitch*pitch<=6718464
     }
     if(f.cmdId!==0x14 || p.length!==8)return false
     const rollIgnored=p[6]===4 && p[2]===0 && p[3]===0
@@ -32,8 +33,8 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
     const yaw=d.getInt16(0,true), roll=d.getInt16(2,true), pitch=d.getInt16(4,true)
     if(Math.abs(yaw)>450 || Math.abs(pitch)>300 || Math.abs(roll)>300 || (yaw===0 && pitch===0 && roll===0))return false
     const dist=Math.hypot(yaw,pitch,roll)
-    // Hard bounds: 5..90 deg/s angular rate and >=0.2s (2 ticks) minimum motor duration.
-    const minTicks=Math.max(2,Math.ceil(dist/90)), maxTicks=Math.min(255,Math.max(5,Math.ceil(dist/5)))
+    // Hard bounds: 5..120 deg/s angular rate and >=0.2s (2 ticks) minimum motor duration.
+    const minTicks=Math.max(2,Math.ceil(dist/120)), maxTicks=Math.min(255,Math.max(5,Math.ceil(dist/5)))
     return p[7]>=minTicks && p[7]<=maxTicks
   }
   if(f.flags===0x40 && f.receiver===1 && f.cmdSet===2){

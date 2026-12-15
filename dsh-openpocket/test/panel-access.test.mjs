@@ -32,7 +32,7 @@ function fixture(t) {
   return {panel,calls}
 }
 
-test('paired sidebar verifies pairing and external Origin before serving the private prefix',async t=>{
+for (const platform of ['darwin','win32']) test(`paired sidebar verifies pairing and external Origin before serving the private prefix (${platform})`,async t=>{
   const {panel,calls}=fixture(t)
   let paired=false,handler,command,active='session-fixture-a'
   const services={
@@ -40,9 +40,10 @@ test('paired sidebar verifies pairing and external Origin before serving the pri
     remoteWebUiPairing:{isPairedDevice:()=>paired},
   }
   const owners=[]
-  const mac=bindMacCommands({commands:{register(c){command=c}},get:key=>services[key]},
+  const connection=platform==='win32'?{fetch:{register(){return async()=>{}}}}:undefined
+  const mac=bindMacCommands({commands:{register(c){command=c}},connection,get:key=>services[key]},
     {panel,getSessionScope:()=> 'shared',activeSessionId:()=>active},'/synthetic/helper',{
-      mac:true,async listen(_,options){owners.push(options.sessionId);return {url:origin+prefix,async close(){}}},async open(){},
+      platform,async listen(_,options){owners.push(options.sessionId);return {url:origin+prefix,async close(){}}},async open(){assert.equal(platform,'darwin')},
     })
   t.after(()=>mac.dispose())
   panel.setSessionScope('shared')
@@ -114,11 +115,16 @@ test('state, events and privileged operations use distinct main, paired and debu
     await events.cancel()
     assert.equal(state.audience,audience)
     assert.deepEqual(JSON.parse(text.match(/^data: (.*)$/m)[1]),state)
-    assert.doesNotMatch(text,/synthetic-known-network|private-folder|unlisted-fixture-field|synthetic-stream-url|leaseFile|savedWifi|debugAccess|localStream|private-caption|hasCard/)
+    if(audience==='paired'){
+      // Only this boolean capability is public to the paired operator, never the lease.
+      assert.equal(state.connection.capabilities.debugAccess,false)
+      delete state.connection.capabilities.debugAccess
+    }
+    assert.doesNotMatch(JSON.stringify(state),/synthetic-known-network|private-folder|unlisted-fixture-field|synthetic-stream-url|leaseFile|expiresAt|ttlMinutes|savedWifi|debugAccess|localStream|private-caption|hasCard/)
     assert.equal((await handle(request('card'))).status,403)
     const denied=['wifi-networks','saved-wifi','debug-access','local-stream','diagnostics/clear']
     if(audience==='paired')denied.push('diagnostics')
-    else denied.push('connect','interfaces','scan','confirm-publisher')
+    else denied.push('connect','interfaces','scan')
     for(const route of denied){
       assert.equal((await handle(request(route))).status,403,route)
       assert.equal((await handle(request(route,{enabled:true}))).status,403,route)

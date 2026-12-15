@@ -64,12 +64,12 @@ export function makeLimitFault(
   origin?: Pose,
 ): GimbalFault {
   const axes = activeLimitAxes(p)
-  const yawRelativeDeg = round1(p.yawRelativeDeg)
+  const yawRelativeDeg = round1(normalizeYawTravel(p.yawRelativeDeg))
   const pitchDeg = levelPitchDeg(p)
   const rollDeg = round1(p.rollDeg)
   const moved = origin
     ? {
-        yawDeg: round1(angleDifference(p.yawRelativeDeg, origin.yawRelativeDeg)),
+        yawDeg: round1(yawDeltaWithinTravel(p.yawRelativeDeg, origin.yawRelativeDeg)),
         pitchDeg: round1(pitchDeg - levelPitchDeg(origin)),
         rollDeg: round1(angleDifference(p.rollDeg, origin.rollDeg)),
       }
@@ -148,13 +148,12 @@ export function angleDifference(a: number, b: number): number {
 }
 
 /** Pocket 3 physical pan travel relative to handle is [-235°, +58°], with an impassable
- * mechanical dead-zone across (+58°, +125°). Unwrap angles > +125° into (-235°, -180°]
- * so targeting -180° from 0.1° travels linearly (-180.1°) instead of wrapping into +58°. */
+ * mechanical dead-zone across (+58°, +125°). Unwrap angles > +110° (inside the dead-zone,
+ * leaving 52° past +58° and 15° past -235°/raw +125°) into (-250°, -180°]. */
 export function normalizeYawTravel(deg: number): number {
-  let v = ((deg + 180) % 360 + 360) % 360 - 180
-  if (deg <= -180 && deg >= -235) return deg
-  if (v > 125) v -= 360
-  return v
+  if (deg <= -180 && deg >= -250) return deg
+  const v = ((deg + 180) % 360 + 360) % 360 - 180
+  return v > 110 ? v - 360 : v
 }
 
 export function yawDeltaWithinTravel(targetYawRel: number, currentYawRel: number): number {
@@ -188,10 +187,11 @@ export function motionPoseFault(p: Pose, command: Motion): GimbalFault | undefin
   const yawLimit = p.yawLimit ?? p.limit
   const pitchLimit = p.pitchLimit ?? p.limit
   const rollLimit = p.rollLimit ?? false
-  // Pocket 3 04/05 sign conventions: yawRelativeDeg > 0 at +yaw limit;
+  // Pocket 3 04/05 sign conventions: unwrapped yawRelativeDeg in [-235°, +58°] (>0 at left stop, <0 at right stop);
   // levelPitchDeg (-i16@20 when present) > 0 when tilted up; rollDeg follows +roll.
   if (yawLimit && req.yawDeg !== 0) {
-    if (Math.abs(p.yawRelativeDeg) < 15 || req.yawDeg * p.yawRelativeDeg > 0) return makeLimitFault(p, req)
+    const yawRel = normalizeYawTravel(p.yawRelativeDeg)
+    if (Math.abs(yawRel) < 15 || req.yawDeg * yawRel > 0) return makeLimitFault(p, req)
   }
   if (pitchLimit && req.pitchDeg !== 0) {
     const pitch = levelPitchDeg(p)
@@ -217,20 +217,34 @@ export class MotionWitness {
   private samples = 0
   private lastMs: number
   private earliest: number
+  private initialLimits: { yaw: boolean; pitch: boolean; roll: boolean; any: boolean }
 
   constructor(origin: Pose, command: Motion, sentAtMs: number) {
     this.origin = origin
     this.command = command
     this.lastMs = origin.atMs
+    this.initialLimits = {
+      yaw: Boolean(origin.yawLimit),
+      pitch: Boolean(origin.pitchLimit),
+      roll: Boolean(origin.rollLimit),
+      any: Boolean(origin.limit),
+    }
     this.earliest = sentAtMs + (command.kind === 'angle'
       ? 100 * boundedAngle(command.yawDeg, command.pitchDeg, command.maxRateDps, command.rollDeg ?? 0).durationTicks : 0)
   }
 
   observe(p: Pose): boolean {
     if (p.blocked) throw new GimbalFault('blocked')
-    // If we began off-limit and hit a limit mid-move, halt cleanly with exact axis/pose details.
-    // If we began ON a limit and are moving away (recenter or opposite angle), allow the limit flag to clear.
-    if (p.limit && !this.origin.limit) {
+    // Track per-axis initial limits so hitting a second axis limit mid-move always aborts immediately.
+    if (!p.yawLimit) this.initialLimits.yaw = false
+    if (!p.pitchLimit) this.initialLimits.pitch = false
+    if (!p.rollLimit) this.initialLimits.roll = false
+    if (!p.limit) this.initialLimits.any = false
+    const newAxisLimit = (p.yawLimit && !this.initialLimits.yaw) ||
+      (p.pitchLimit && !this.initialLimits.pitch) ||
+      (p.rollLimit && !this.initialLimits.roll) ||
+      (p.limit && !p.yawLimit && !p.pitchLimit && !p.rollLimit && !this.initialLimits.any)
+    if (newAxisLimit) {
       const req = this.command.kind === 'angle'
         ? { yawDeg: this.command.yawDeg, pitchDeg: this.command.pitchDeg, rollDeg: this.command.rollDeg ?? 0 }
         : undefined
@@ -275,7 +289,8 @@ export class MotionWitness {
         const relativeTarget = angleDifference(this.origin.yawRelativeDeg + 180, 0)
         const nearTarget = Math.abs(angleDifference(p.yawRelativeDeg, snapTarget)) <= 25 ||
           Math.abs(angleDifference(p.yawRelativeDeg, relativeTarget)) <= 25
-        arrived = Math.abs(yaw) >= 120 && nearTarget
+        const minTravel = startedRear ? Math.max(60, originYawDist - 25) : 120
+        arrived = Math.abs(yaw) >= minTravel && nearTarget
       } else if (command.mode === 'yaw_only') {
         arrived = yawOk
       } else if (command.mode === 'pitch_only') {
@@ -286,7 +301,8 @@ export class MotionWitness {
         arrived = currentRollErr <= 3 && (originRollErr <= 3 || originRollErr - currentRollErr >= 2)
       } else {
         const startedAtCenter = originYawDist <= 3 && originPitchErr <= levelTolerance
-        arrived = frontDistance <= 3 && (startedAtCenter ? currentPitchErr <= levelTolerance : approachedCenter || (currentPitchErr <= levelTolerance && originPitchErr - currentPitchErr >= 2))
+        arrived = frontDistance <= 3 && currentPitchErr <= levelTolerance &&
+          (startedAtCenter || approachedCenter || originPitchErr - currentPitchErr >= 2)
       }
     } else {
       arrived = true

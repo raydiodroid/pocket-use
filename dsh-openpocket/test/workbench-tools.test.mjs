@@ -77,9 +77,9 @@ test('steerMotionPlan progressive curve ramps gently by radius and hold duration
   assert.ok(gentleStick.yawDeg > 0 && gentleStick.pitchDeg > 0)
   assert.ok(gentleStick.durationTicks >= 2)
 
-  // Extreme speed stays bounded at 90 deg/s and 0.2s hard duration floor.
+  // Extreme speed stays bounded at 120 deg/s and 0.2s hard duration floor.
   const turboStick = steerMotionPlan(-1, 1, 200, { curve: 'linear' })
-  assert.equal(turboStick.rateDps, 90)
+  assert.equal(turboStick.rateDps, 120)
   assert.ok(turboStick.durationTicks >= 2)
   assert.ok(Math.abs(turboStick.yawDeg) <= 15 && Math.abs(turboStick.pitchDeg) <= 10)
 })
@@ -228,7 +228,7 @@ test('pocket_stop_gimbal halts active steering and optionally clears ActiveTrack
   session.manualSteer(0.6, 0.2)
   await new Promise(r => setImmediate(r))
   assert.equal(writes.length, 1)
-  assert.equal(writes[0].cmdId, 0x14)
+  assert.equal(writes[0].cmdId, 0x0c)
 
   const res = await session.stopGimbal({ stopTracking: true }, forever())
   assert.equal(res.stoppedSteer, true)
@@ -283,7 +283,7 @@ test('panel /api/device-control validates steerCurve, joystick, stop_gimbal, and
     'id="gimbal-joystick"', 'id="joystick-thumb"', 'id="steer-curve-group"',
     'id="gimbal-brake"', 'id="privacy-toggle"', 'id="privacy-veil"',
     'class="control-workbench"', 'class="dial-cockpit"', 'class="slider-ticks"',
-    'tick-10', 'tick-30', 'tick-60', 'tick-90',
+    'tick-30', 'tick-60', 'tick-90', 'tick-120',
     'id="sd-chip"', 'id="sd-free"', 'id="camera-advanced"',
     'id="stream-fps"', 'id="stream-bitrate"',
     'value="1080p"', 'class="gimbal-dial"', 'id="alarm-blocked"', 'id="alarm-limit"', '>Mic</label>',
@@ -294,9 +294,10 @@ test('panel /api/device-control validates steerCurve, joystick, stop_gimbal, and
   assert.ok(!html.includes('id="privacy-stage-btn"'), 'Must not render duplicate privacy pause button')
   assert.ok(!html.includes('id="model"'), 'Header must not show noisy model-unknown pill')
   assert.ok(!html.includes('id="dsh"'), 'Header must not show redundant DSH pill')
-  for (const id of ['id="preset-patrol"', 'id="camera-sync-params"', 'id="ctrl-shutter"', 'id="ctrl-iso-max"', 'id="btn-ae-lock"', 'id="btn-showcase"', 'id="mic-source"', 'id="stream-bitrate-adaptive"', 'id="stream-copy2sd"', 'value="20000"']) {
+  for (const id of ['id="preset-patrol"', 'id="camera-sync-params"', 'id="ctrl-shutter"', 'id="ctrl-iso-max"', 'id="btn-ae-lock"', 'id="btn-showcase"', 'id="camera-level"', 'id="adaptive-target"', 'value="auto"', 'id="stream-copy2sd"', 'value="6000"', 'id="preview-pin"']) {
     assert.ok(html.includes(id), `Expected T1/T2 control ${id} in web/index.html`)
   }
+  assert.ok(!html.includes('value="20000"'), 'Stream bitrate dropdown should omit >6 Mbps drop-prone presets')
   // Verify Sec-Fetch-Site: same-origin proxy POST is accepted on connectionPaths when Origin is absent,
   // while mismatched Origin or missing both Origin & Sec-Fetch-Site remain rejected (403).
   assert.equal((await panel.handleLoopback(new Request(origin + '/api/device-control', {

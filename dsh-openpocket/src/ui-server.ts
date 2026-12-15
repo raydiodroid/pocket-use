@@ -1,3 +1,6 @@
+import { allowsConnection, controllerCapabilities, panelCapabilities } from './capabilities.js'
+import type { PanelCapabilities } from './capabilities.js'
+import { version, buildId } from './release.js'
 import type { HardwareBridge, UiAction, ViewState } from './bridge.js'
 import {
   antiFlickerCodeMap, captureModeCodeMap, focusModeCodeMap, isoMaxCodeMap, motionLimits,
@@ -14,7 +17,7 @@ import type {
 } from './index.js'
 import { createDiagnosticLog } from './diagnostic-log.js'
 import type { DiagnosticLog } from './diagnostic-log.js'
-import { validateStreamConfig } from './livestream.js'
+import { validBitrateKbps, validateStreamConfig } from './livestream.js'
 import { publicDiagnostic, startupFailure } from './startup-diagnostics.js'
 import type { DiagnosticCode, PublicDiagnostic, StartupError } from './startup-diagnostics.js'
 import { pickerNetworks, validWifiSsid } from './wifi-networks.js'
@@ -80,6 +83,7 @@ export interface DebugAccessStatus {
   leaseFile: string | null
 }
 export interface PanelConnectionController {
+  readonly capabilities?: PanelCapabilities
   interfaces(): Promise<readonly {name:string; address:string}[]>
   wifiNetworks?(): Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
   scan(): Promise<readonly {id:string; name:string; rssi:number|null}[]>
@@ -102,6 +106,7 @@ export interface PanelAttitude {
 }
 export interface PanelDeviceTelemetry {
   batteryPercent: number | null
+  batteryCharging?: boolean | null
   temperatureC: number | null
   overheat: boolean | null
   voltageMv: number | null
@@ -109,6 +114,7 @@ export interface PanelDeviceTelemetry {
   gimbalMode: GimbalMode | null
   yawRelativeDeg: number | null
   limitAxes?: readonly GimbalLimitAxis[]
+  softLimitAxes?: readonly GimbalLimitAxis[]
   recording: boolean | null
   playback: boolean | null
   captureMode: string | null
@@ -135,10 +141,10 @@ export type PanelDeviceControlHandler = (req: PanelDeviceControlRequest, signal:
 
 const startingStages: readonly PanelProgress[] = ['connecting','keychain','ap-prepare','wifi-switch','arming','pair-request','pairing','entering','wifi','rtmp','starting','waiting']
 const cameraId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const connectionPaths = new Set(['/api/interfaces','/api/wifi-networks','/api/scan','/api/connect','/api/stop','/api/confirm-publisher','/api/diagnostics','/api/diagnostics/clear','/api/local-stream','/api/debug-access','/api/saved-wifi','/api/device-control'])
+const connectionPaths = new Set(['/api/interfaces','/api/wifi-networks','/api/scan','/api/connect','/api/stop','/api/diagnostics','/api/diagnostics/clear','/api/local-stream','/api/debug-access','/api/saved-wifi','/api/device-control'])
 type Audience = 'public' | 'main' | 'debug' | 'paired'
 const debugPaths = new Set(['/api/device-control','/api/stop','/api/diagnostics'])
-const pairedPaths = new Set(['/api/interfaces','/api/scan','/api/connect','/api/stop','/api/confirm-publisher','/api/device-control'])
+const pairedPaths = new Set(['/api/interfaces','/api/scan','/api/connect','/api/stop','/api/device-control'])
 const debugActions = new Set<UiAction>([
   'emergencyStop', 'stopWatch', 'center', 'interrupt', 'toggleLayout', 'togglePreview',
   'nudgeLeft', 'nudgeRight', 'nudgeUp', 'nudgeDown',
@@ -190,7 +196,7 @@ function parseDeviceControlPayload(data: Record<string, unknown>): PanelDeviceCo
   if (scope === 'gimbal') {
     const keys = Object.keys(data)
     if (data.action === 'stop_gimbal') {
-      if (keys.some(k => !['epoch', 'scope', 'action', 'stopTracking'].includes(k))) return null
+      if (keys.some(k => !['epoch', 'scope', 'action', 'stopTracking', 'steerOrder'].includes(k))) return null
       if (data.stopTracking !== undefined && typeof data.stopTracking !== 'boolean') return null
       return { scope: 'gimbal', action: 'stop_gimbal', ...(data.stopTracking !== undefined ? { stopTracking: data.stopTracking } : {}) }
     }
@@ -218,7 +224,7 @@ function parseDeviceControlPayload(data: Record<string, unknown>): PanelDeviceCo
       return { scope: 'gimbal', path: out }
     }
     if (data.joystick !== undefined) {
-      if (keys.some(k => !['epoch', 'scope', 'joystick'].includes(k))) return null
+      if (keys.some(k => !['epoch', 'scope', 'joystick', 'steerOrder'].includes(k))) return null
       const j = data.joystick as Record<string, unknown>
       if (!j || typeof j !== 'object' || Array.isArray(j)) return null
       if (Object.keys(j).some(k => k !== 'x' && k !== 'y')) return null
@@ -396,7 +402,7 @@ function validConnection(data:Record<string,unknown>, candidates:Set<string>): P
       (mode === 'sta' && useKeychainPassword===true && (password!=='' || !validWifiSsid(ssid))) ||
       (mode === 'sta' && useSavedWifi===true && (password!=='' || !validWifiSsid(ssid))) ||
       (resolution!=='480p' && resolution!=='720p' && resolution!=='1080p') ||
-      (bitrateKbps!==undefined && (typeof bitrateKbps!=='number' || !Number.isInteger(bitrateKbps) || bitrateKbps<1000 || bitrateKbps>20000)) ||
+      (bitrateKbps!==undefined && !validBitrateKbps(bitrateKbps)) ||
       (fps!==undefined && fps!==25 && fps!==30) ||
       (controlRoute!=='ble' && controlRoute!=='sta') ||
       (publisher!==undefined && (!privateAddress(publisher) || (localAddress !== '' && publisher === localAddress))) || typeof requireNewPairing!=='boolean' ||
@@ -448,7 +454,7 @@ const actions: ReadonlySet<UiAction> = new Set([
   'emergencyStop', 'mute', 'startWatch', 'stopWatch', 'center', 'interrupt', 'toggleLayout', 'togglePreview', 'togglePrivacy',
   'nudgeLeft', 'nudgeRight', 'nudgeUp', 'nudgeDown',
   'steerLeft', 'steerRight', 'steerUp', 'steerDown', 'steerStop', 'selfie',
-  'inputCamera', 'inputUser', 'inputBoth', 'profile480', 'profile720',
+  'profile480', 'profile720',
 ])
 const assetFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']], ['/panel.css', ['panel.css', 'text/css; charset=utf-8']],
@@ -458,7 +464,7 @@ const baseHeaders = {
   'Cache-Control': 'no-store',
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' dsh-app://app http://127.0.0.1:* http://localhost:*",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' dsh-app://app http://127.0.0.1:* http://localhost:*",
 }
 
 function response(status: number, body: BodyInit | null = null, type = 'text/plain; charset=utf-8') {
@@ -479,22 +485,45 @@ function initialView(): ViewState {
 export function createPocketPanel(options: PanelOptions = {}) {
   const diagnostics = options.diagnostics ?? createDiagnosticLog()
   let view = initialView()
-  let epoch = 0, revision = 0, artVersion = 0, previewVersion = 0
+  let epoch = 0, revision = 0, artVersion = 0, previewVersion = 0, previewGeneration = 0
   let closed = false, halted = false
   let sessionScope: 'bound'|'shared' = 'bound', handedOff = false
   let preview: Uint8Array | undefined
-  let lastPreviewAt = -Infinity
+  let queuedPreview: Uint8Array | undefined
+  let previewTimer: ReturnType<typeof setTimeout> | undefined
+  // A live preview is a latest-frame mailbox, independent of the meter refresh rate.
+  const previewInterval = 1000 / 30
+  let nextPreviewAt = -Infinity
   const input = new Set<(action: UiAction) => void>()
   const viewers = new Set<{ push(): void; end(): void }>()
+  const previewStreams = new Set<{ push(jpeg: Uint8Array): void; end(): void }>()
   const assets = new Map<string, string>()
   const encoder = new TextEncoder()
   let connection:PanelConnectionController|undefined
   let generation=0, scanGeneration=0, stage:PanelProgress='idle', connecting=false
+  // Closing a runtime also revokes media access. Keep the outcome distinct from
+  // that privacy barrier, including for viewers which join after shutdown.
+  let streamOutcome: 'stopped' | 'interrupted' | 'unconfirmed' | undefined
+  let directPreview = false
+  const steerOrders = new Map<string,number>()
+  // Optional for older clients. These numbers order concurrent POSTs from one
+  // page only. They carry no authority and never delay or suppress a brake.
+  function acceptSteerOrder(raw: unknown, audience: Audience, stop: boolean) {
+    if (raw === undefined) return true
+    if (!Array.isArray(raw) || raw.length !== 2 || typeof raw[0] !== 'string' ||
+        !/^[a-z0-9]{1,12}$/.test(raw[0]) || !Number.isSafeInteger(raw[1]) || raw[1] < 1) return false
+    const page = audience + '/' + raw[0]
+    if ((steerOrders.get(page) ?? 0) >= raw[1]) return stop
+    steerOrders.delete(page)
+    steerOrders.set(page,raw[1])
+    if (steerOrders.size > 32) steerOrders.delete(steerOrders.keys().next().value!)
+    return true
+  }
   let connectionError:StartupError|undefined
   type ConnectionListener=(stage:PanelProgress,error?:PublicDiagnostic)=>void
   const connectionListeners=new Set<ConnectionListener>()
   let stopping:Promise<void>|undefined
-  let pendingPublisher:{address:string; settle:(confirmed:boolean)=>void}|undefined
+  let publisherSelection:{receiver:string; detected?:string}|undefined
   const candidates=new Set<string>()
   let liveCandidates:{id:string;name:string;rssi:number|null}[]=[]
   let dbfs:number|null=null, attitude:PanelAttitude|null=null, device:PanelDeviceTelemetry|null=null
@@ -503,6 +532,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
   let debugAccess:DebugAccessStatus|undefined
   let savedWifi:SavedWifiMeta|null|undefined
   let wifiSaveWarning = false, wifiRestoreWarning = false
+  let capabilities: PanelCapabilities | undefined
   let telemetryTimer:ReturnType<typeof setTimeout>|undefined
   let diagTimer:ReturnType<typeof setTimeout>|undefined
   const offDiagnostics = diagnostics.onRecord(() => {
@@ -519,7 +549,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
     if (closed || stage===next) return
     stage=next
     if (next==='idle' || next==='stopping' || next==='error') {
-      pendingPublisher?.settle(false)
+      publisherSelection=undefined
       resetTelemetry()
     }
     connectionChanged()
@@ -535,7 +565,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
     generation++
     connectionError=undefined
     connecting=false
-    pendingPublisher?.settle(false)
+    publisherSelection=undefined
   }
   function clearScan() {
     scanGeneration=generation
@@ -546,14 +576,20 @@ export function createPocketPanel(options: PanelOptions = {}) {
     if (stopping) return stopping
     const owner=connection
     if (!owner) return Promise.resolve()
+    const hadStream = stage === 'connected' || view.rtmp === 'streaming'
     invalidate()
     const current=generation
     progress('stopping')
     const work=(async()=>{await owner.stop()})().then(()=>{
-      if (generation===current) progress('idle')
+      if (generation!==current) return
+      if (hadStream) streamOutcome = 'stopped'
+      progress('idle')
     },error=>{
       const failure=startupFailure(error,'STREAM_STOP')
-      if (generation===current) showConnectionFailure(failure)
+      if (generation===current) {
+        if (hadStream) streamOutcome = 'unconfirmed'
+        showConnectionFailure(failure)
+      }
       throw failure
     })
     stopping=work.finally(()=>{stopping=undefined})
@@ -568,25 +604,31 @@ export function createPocketPanel(options: PanelOptions = {}) {
     // Platform resource IDs and host-only extension properties never enter the browser.
     const local = audience === 'main', configure = local || audience === 'paired'
     const stream = local ? (localStream ?? connection?.getLocalStream?.()) : undefined
-    const debug = local ? (debugAccess ?? connection?.getDebugAccess?.()) : undefined
-    const savedWifiSupported = local && (savedWifi !== undefined || !!connection?.getSavedWifi)
+    const features = configure && capabilities ? panelCapabilities(capabilities,local) : undefined
+    const debug = features?.debugAccess ? (debugAccess ?? connection?.getDebugAccess?.()) : undefined
+    const savedWifiSupported = features?.wifiStore
     const saved = savedWifiSupported ? (savedWifi !== undefined ? savedWifi : connection?.getSavedWifi?.() ?? null) : undefined
     const conversation = local || audience === 'public'
-    return { epoch, revision, ...(conversation ? {artVersion} : {}), previewVersion, hasPreview: !!preview, interactive: input.size > 0 && !halted,
+    return { epoch, revision, ...(conversation ? {artVersion} : {}), previewVersion, previewGeneration,
+      hasPreview: !!preview, interactive: input.size > 0 && !halted,
       audience, sessionScope, handedOff,
+      ...(local || audience === 'debug' ? {release:{version,buildId}} : {}),
       ...(local || audience === 'debug' ? { diagnostics: diagnostics.meta() } : {}),
       ...(stream ? { localStream: stream } : {}),
       ...(debug ? { debugAccess: debugSummary(debug) } : {}),
       ...(savedWifiSupported ? { savedWifi:savedWifiSummary(saved) } : {}),
       ...(local && wifiSaveWarning ? {wifiSaveWarning:true} : {}),
-      ...(local && wifiRestoreWarning ? {wifiRestoreWarning:true} : {}),
-      connection:{available:configure && !!connection,stage,generation,scanGeneration,
+      ...(features?.wifiAutoSwitch && wifiRestoreWarning ? {wifiRestoreWarning:true} : {}),
+      connection:{available:!!features?.bridgeReady,stage,generation,scanGeneration,
+        ...(features ? {capabilities:features} : {}),
         ...(configure && stage === 'scanning' && liveCandidates.length ? {candidates: liveCandidates} : {}),
         ...(configure && connectionError ? {error:publicDiagnostic(connectionError,'START_FAILED')} : {}),
-        ...(configure && pendingPublisher ? {pendingPublisher:pendingPublisher.address} : {})},
+        ...(configure && publisherSelection?.detected ? {detectedPublisher:publisherSelection.detected} : {})},
       telemetry:{dbfs,attitude,...(device ? {device} : {})},
       view: { layout: view.layout, muted: view.muted, watching: view.watching, previewVisible: view.previewVisible,
         privacyPaused: view.privacyPaused === true,
+        ...(streamOutcome ? {streamOutcome} : {}),
+        ...(directPreview ? {directPreview:true} : {}),
         gimbalNotice:view.gimbalNotice,
         ...(conversation ? {subtitle:view.subtitle, hasExpression:!!view.expressionImage, hasCard:!!view.cardImage} : {}),
         ble: view.ble, sta: view.sta ?? 'disconnected', rtmp: view.rtmp, dsh: view.dsh, model: view.model,
@@ -596,16 +638,46 @@ export function createPocketPanel(options: PanelOptions = {}) {
 
   function changed() {
     revision++
-    for (const viewer of viewers) viewer.push()
+    for (const viewer of [...viewers]) viewer.push()
   }
   function resetPreview() {
+    clearTimeout(previewTimer)
+    previewTimer = queuedPreview = undefined
     preview = undefined
     previewVersion++
-    lastPreviewAt = -Infinity
+    // Privacy can be paused and resumed between two coalesced SSE snapshots.
+    // Invalidate earlier image requests without rotating the control epoch.
+    previewGeneration++
+    nextPreviewAt = -Infinity
+    for (const consumer of [...previewStreams]) consumer.end()
+  }
+  function publishPreview() {
+    clearTimeout(previewTimer)
+    previewTimer = undefined
+    if (closed || !queuedPreview || view.privacyPaused || view.rtmp !== 'streaming') {
+      queuedPreview = undefined
+      return
+    }
+    preview = queuedPreview
+    queuedPreview = undefined
+    // Preserve phase on coarse timers. After a longer gap, start a fresh period
+    // so paired arrivals do not alternate between 17 ms and 50 ms on screen.
+    const now = performance.now()
+    if (now - nextPreviewAt > previewInterval / 2) nextPreviewAt = now
+    nextPreviewAt += previewInterval
+    previewVersion++
+    // A frame notification carries current telemetry as well.
+    clearTimeout(telemetryTimer)
+    telemetryTimer = undefined
+    changed()
   }
   const display: HardwareBridge['display'] = {
     update(next) {
       if (closed) return
+      if (next.rtmp === 'streaming') streamOutcome = undefined
+      else if (next.rtmp === 'stopped' && view.rtmp === 'streaming' && stage !== 'stopping') {
+        streamOutcome = connection ? 'interrupted' : 'stopped'
+      }
       if (next.privacyPaused && !view.privacyPaused) resetPreview()
       if (next.previewId !== view.previewId || next.rtmp === 'stopped' && view.rtmp !== 'stopped') {
         resetPreview()
@@ -644,6 +716,59 @@ export function createPocketPanel(options: PanelOptions = {}) {
     for (const fn of [...input]) fn(action)
   }
 
+  function previewStream(signal: AbortSignal) {
+    if (previewStreams.size >= 16) return response(429)
+    let cleanup = () => {}
+    let flush = () => {}
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let pending: Uint8Array | undefined = preview
+        let ended = false
+        flush = () => {
+          if (ended || !pending || (controller.desiredSize ?? 0) <= 0) return
+          const frame = pending
+          pending = undefined
+          const head = encoder.encode(
+            `--openpocket-preview\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.byteLength}\r\n\r\n`,
+          )
+          const chunk = new Uint8Array(head.byteLength + frame.byteLength + 2)
+          chunk.set(head, 0)
+          chunk.set(frame, head.byteLength)
+          chunk[head.byteLength + frame.byteLength] = 13
+          chunk[head.byteLength + frame.byteLength + 1] = 10
+          try { controller.enqueue(chunk) } catch { cleanup() }
+        }
+        const consumer = {
+          push(jpeg: Uint8Array) {
+            if (ended) return
+            pending = jpeg
+            flush()
+          },
+          end() {
+            if (ended) return
+            cleanup()
+            try { controller.close() } catch {}
+          },
+        }
+        cleanup = () => {
+          ended = true
+          pending = undefined
+          previewStreams.delete(consumer)
+          signal.removeEventListener('abort', consumer.end)
+        }
+        previewStreams.add(consumer)
+        if (signal.aborted) consumer.end()
+        else { signal.addEventListener('abort', consumer.end, { once: true }); flush() }
+      },
+      pull() { flush() },
+      cancel() { cleanup() },
+    })
+    const res = response(200, stream, 'multipart/x-mixed-replace; boundary=openpocket-preview')
+    res.headers.set('X-OpenPocket-Preview-Epoch', String(epoch))
+    res.headers.set('X-OpenPocket-Preview-Generation', String(previewGeneration))
+    return res
+  }
+
   function events(signal: AbortSignal, audience:Audience) {
     if (viewers.size >= 16) return response(429)
     let cleanup = () => {}
@@ -654,12 +779,13 @@ export function createPocketPanel(options: PanelOptions = {}) {
         flush = () => {
           if (!ended && pending && (controller.desiredSize ?? 0) > 0) {
             pending = false
-            controller.enqueue(encoder.encode('event: view\ndata: ' + JSON.stringify(clientState(audience)) + '\n\n'))
+            try { controller.enqueue(encoder.encode('event: view\ndata: ' + JSON.stringify(clientState(audience)) + '\n\n')) }
+            catch { cleanup() }
           }
         }
         const viewer = {
           push() { pending = true; flush() },
-          end() { if (!ended) { cleanup(); controller.close() } },
+          end() { if (!ended) { cleanup(); try { controller.close() } catch {} } },
         }
         cleanup = () => { ended = true; viewers.delete(viewer); signal.removeEventListener('abort', viewer.end) }
         viewers.add(viewer)
@@ -673,6 +799,10 @@ export function createPocketPanel(options: PanelOptions = {}) {
   }
 
   async function routeConnection(path:string, req:Request, audience:Audience) {
+    const features=capabilities
+    if ((path==='/api/debug-access' && !features?.debugAccess) ||
+        (path==='/api/saved-wifi' && !features?.wifiStore) ||
+        (path==='/api/wifi-networks' && !features?.wifiPicker)) return response(404)
     if (path==='/api/diagnostics') {
       if (req.method!=='GET') return response(405)
       return json(diagnostics.snapshot())
@@ -693,6 +823,10 @@ export function createPocketPanel(options: PanelOptions = {}) {
       }
       const parsed = parseDeviceControlPayload(data)
       if (!parsed) return json({ message: '设备控制参数无效。' }, 400)
+      if (parsed.scope === 'gimbal' && ('joystick' in parsed || 'action' in parsed)) {
+        const stop = 'action' in parsed || (parsed.joystick.x === 0 && parsed.joystick.y === 0)
+        if (!acceptSteerOrder(data.steerOrder,audience,stop)) return response(409)
+      }
       if (audience === 'debug' && (
         parsed.scope === 'privacy' && !parsed.paused ||
         parsed.scope === 'camera' && (parsed.input.action || parsed.input.allowStreamInterrupt || parsed.input.captureMode)
@@ -775,6 +909,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
       if (Object.keys(data).length !== 1 || data.action !== 'clear') return json({ message: '已保存 Wi-Fi 操作参数无效。' }, 400)
       try {
         await owner.clearSavedWifi()
+        if (closed || owner!==connection) return response(409)
         savedWifi = null
         changed()
         return json({ savedWifi: null })
@@ -792,10 +927,8 @@ export function createPocketPanel(options: PanelOptions = {}) {
         const res=json(rows)
         res.headers.set('X-OpenPocket-Wifi-Security',picker.security==='wpa2' || picker.security==='wpa3' ? picker.security : 'unknown')
         res.headers.set('X-OpenPocket-Wifi-Current-Hidden',picker.currentHidden===true ? '1' : '0')
-        const hostPlatform=(globalThis as {process?:{platform?:string}}).process?.platform ?? 'unknown'
-        res.headers.set('X-OpenPocket-Platform',hostPlatform)
-        res.headers.set('X-OpenPocket-Keychain-Available',picker.keychainAvailable===false ? '0' : '1')
-        res.headers.set('X-OpenPocket-Auto-Wifi-Available',picker.autoWifiAvailable===false ? '0' : '1')
+        res.headers.set('X-OpenPocket-Keychain-Available',features?.wifiLookup && picker.keychainAvailable!==false ? '1' : '0')
+        res.headers.set('X-OpenPocket-Auto-Wifi-Available',features?.wifiAutoSwitch && picker.autoWifiAvailable!==false ? '1' : '0')
         return res
       } catch { return response(503) }
     }
@@ -810,17 +943,12 @@ export function createPocketPanel(options: PanelOptions = {}) {
     const data=await readPost(req,path==='/api/connect' ? 2048 : 256)
     if (data instanceof Response) return data
     if (closed || owner!==connection) return response(409)
-    if (path==='/api/confirm-publisher') {
-      if (Object.keys(data).length!==2 || before!==generation || data.generation!==generation ||
-          !pendingPublisher || data.address!==pendingPublisher.address) return response(409)
-      pendingPublisher.settle(true)
-      return response(204)
-    }
     if (path==='/api/stop') {
       if (Object.keys(data).length) return response(400)
       try { await stopController(); return response(204) }
       catch (error) { return json(publicDiagnostic(error,'STREAM_STOP'),503) }
     }
+    if (!features?.bridgeReady) return json(publicDiagnostic(null,'HELPER_START'),503)
     const canConnectWhileScanning = path === '/api/connect' && stage === 'scanning' && candidates.size > 0
     if (stopping || connecting || before!==generation || data.generation!==generation ||
         (!['idle','error'].includes(stage) && !canConnectWhileScanning)) return response(409)
@@ -849,9 +977,12 @@ export function createPocketPanel(options: PanelOptions = {}) {
     const input=validConnection(data,candidates)
     // Only the controller input needs these fields while activation is pending.
     data.ssid='';data.password=''
-    if (!input) return connectFailure(null,'FORM_INVALID',400)
+    if (!input || !allowsConnection(features,input)) return connectFailure(null,'FORM_INVALID',400)
     invalidate()
     const current=generation
+    streamOutcome=undefined
+    directPreview=input.networkMode==='ap'
+    publisherSelection=input.networkMode!=='ap' && !input.publisher ? {receiver:input.localAddress} : undefined
     connecting=true
     progress('connecting')
     try {
@@ -881,6 +1012,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
 
   async function route(req: Request, audience: Audience): Promise<Response> {
     if (closed) return response(410)
+    if (audience === 'debug' && !capabilities?.debugAccess) return response(403)
     const url = new URL(req.url), path = url.pathname
     const local = audience !== 'public'
     const connectionPath = connectionPaths.has(path)
@@ -900,8 +1032,11 @@ export function createPocketPanel(options: PanelOptions = {}) {
       const event = await readPost(req,256)
       if (event instanceof Response) return event
       if (audience === 'debug' && !debugActions.has(event.action as UiAction)) return response(403)
+      const steering = typeof event.action === 'string' && event.action.startsWith('steer')
       if (!actions.has(event.action as UiAction) || !Number.isSafeInteger(event.epoch)
-          || Object.keys(event).some(key => key !== 'action' && key !== 'epoch')) return response(400)
+          || Object.keys(event).some(key => key !== 'action' && key !== 'epoch' && !(steering && key === 'steerOrder'))) return response(400)
+      if (steering && (event.epoch !== epoch ||
+          !acceptSteerOrder(event.steerOrder,audience,event.action === 'steerStop'))) return response(409)
       try {
         dispatch(event.action as UiAction,event.epoch as number)
         if (local && event.action==='emergencyStop' && connection && stage!=='idle') await stopController()
@@ -912,7 +1047,22 @@ export function createPocketPanel(options: PanelOptions = {}) {
     if (path === '/api/state') return json(clientState(audience))
     if (path === '/api/events') return events(req.signal,audience)
     if (path === '/api/preview') {
-      return !view.privacyPaused && preview ? response(200, new Uint8Array(preview), 'image/jpeg') : response(404)
+      if (view.privacyPaused || view.rtmp !== 'streaming' || !preview) return response(404)
+      // The query is a cache key. An SSE notification can be older than the
+      // latest frame by the time this GET reaches the panel.
+      const image = response(200, new Uint8Array(preview), 'image/jpeg')
+      image.headers.set('X-OpenPocket-Preview-Version', String(previewVersion))
+      image.headers.set('X-OpenPocket-Preview-Epoch', String(epoch))
+      image.headers.set('X-OpenPocket-Preview-Generation', String(previewGeneration))
+      return image
+    }
+    if (path === '/api/preview-stream') {
+      if (view.privacyPaused || view.rtmp !== 'streaming') return response(404)
+      const qEpoch = url.searchParams.get('e')
+      const qGen = url.searchParams.get('g')
+      if ((qEpoch !== null && qEpoch !== String(epoch)) ||
+          (qGen !== null && qGen !== String(previewGeneration))) return response(409)
+      return previewStream(req.signal)
     }
     if (path === '/api/card' || path === '/api/expression') {
       if (audience === 'debug' || audience === 'paired') return response(403)
@@ -937,7 +1087,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
     let content = assets.get(name)!
     // Pre-reveal local loopback controls in initial HTML so the page renders in its final layout
     // on first paint without flashing hidden sections after the SSE handshake completes.
-    if (path === '/' && audience === 'main' && connection) {
+    if (path === '/' && audience === 'main' && connection && capabilities?.bridgeReady) {
       const wizardOpen = stage !== 'connected'
       content = content
         .replace('<details id="wizard" class="wizard" open hidden>',
@@ -948,7 +1098,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
         content = content.replace('<section id="local-stream-card" class="local-stream" aria-label="本机音视频流输出" hidden>',
           '<section id="local-stream-card" class="local-stream" aria-label="本机音视频流输出">')
       }
-      if (debugAccess ?? connection.getDebugAccess?.()) {
+      if (capabilities.debugAccess && (debugAccess ?? connection.getDebugAccess?.())) {
         content = content.replace('<div id="debug-access-row" class="debug-access-bar" hidden>',
           '<div id="debug-access-row" class="debug-access-bar">')
       }
@@ -981,10 +1131,12 @@ export function createPocketPanel(options: PanelOptions = {}) {
     bindConnection(controller:PanelConnectionController) {
       if (closed || connection) throw Error('Connection controller already bound or closed')
       wifiRestoreWarning = wifiSaveWarning = false
+      capabilities=controllerCapabilities(controller)
       connection=controller
       changed()
       return () => {
         if (connection!==controller) return
+        capabilities = undefined
         connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry();stage='idle';changed()
       }
     },
@@ -1003,24 +1155,20 @@ export function createPocketPanel(options: PanelOptions = {}) {
       savedWifi = next
       changed()
     },
-    confirmPublisher(address:string,signal:AbortSignal):Promise<void> {
-      if (closed || !connection || (!connecting && stage!=='connected') || stopping || stage==='stopping' ||
-          stage==='error' || !privateAddress(address) || signal.aborted || pendingPublisher)
-        return Promise.reject(Error('Publisher confirmation unavailable'))
-      return new Promise((resolve,reject)=>{
-        const cancel=()=>ticket.settle(false)
-        const ticket={address, settle(confirmed:boolean) {
-          if (pendingPublisher!==ticket) return
-          pendingPublisher=undefined
-          signal.removeEventListener('abort',cancel)
+    setDetectedPublisher(address:string,signal:AbortSignal):boolean {
+      const attempt=publisherSelection
+      if (!attempt || !connection || closed || !capabilities?.bridgeReady || signal.aborted || stopping ||
+          (!connecting && stage!=='connected') || !privateAddress(address) || address===attempt.receiver) return false
+      if (attempt.detected) return attempt.detected===address
+      attempt.detected=address
+      signal.addEventListener('abort',()=>{
+        if (publisherSelection===attempt) {
+          publisherSelection=undefined
           changed()
-          if (confirmed) resolve()
-          else reject(Error('Publisher confirmation cancelled'))
-        }}
-        pendingPublisher=ticket
-        signal.addEventListener('abort',cancel,{once:true})
-        changed()
-      })
+        }
+      },{once:true})
+      changed()
+      return true
     },
     reportScanCandidate(row: { id: string; name: string; rssi: number | null }) {
       if (closed || stage !== 'scanning' || !cameraId.test(row.id) || typeof row.name !== 'string') return
@@ -1064,6 +1212,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
         const d = update.device
         device = d ? {
           batteryPercent: typeof d.batteryPercent === 'number' && Number.isFinite(d.batteryPercent) ? d.batteryPercent : null,
+          batteryCharging: typeof d.batteryCharging === 'boolean' ? d.batteryCharging : null,
           temperatureC: typeof d.temperatureC === 'number' && Number.isFinite(d.temperatureC) ? d.temperatureC : null,
           overheat: typeof d.overheat === 'boolean' ? d.overheat : null,
           voltageMv: typeof d.voltageMv === 'number' && Number.isFinite(d.voltageMv) ? d.voltageMv : null,
@@ -1072,6 +1221,9 @@ export function createPocketPanel(options: PanelOptions = {}) {
           yawRelativeDeg: typeof d.yawRelativeDeg === 'number' && Number.isFinite(d.yawRelativeDeg) ? d.yawRelativeDeg : null,
           ...(Array.isArray(d.limitAxes)
             ? { limitAxes: d.limitAxes.filter((a): a is GimbalLimitAxis => a === 'yaw' || a === 'pitch' || a === 'roll') }
+            : {}),
+          ...(Array.isArray(d.softLimitAxes)
+            ? { softLimitAxes: d.softLimitAxes.filter((a): a is GimbalLimitAxis => a === 'yaw' || a === 'pitch' || a === 'roll') }
             : {}),
           recording: typeof d.recording === 'boolean' ? d.recording : null,
           playback: typeof d.playback === 'boolean' ? d.playback : null,
@@ -1097,21 +1249,37 @@ export function createPocketPanel(options: PanelOptions = {}) {
     },
     setPreview(id: string, jpeg: Uint8Array) {
       if (closed || view.privacyPaused || view.previewId !== id || view.rtmp !== 'streaming' || !jpeg.length || jpeg.length > 8 * 1024 * 1024) return
-      const now = performance.now()
-      if (now - lastPreviewAt < 100) return
-      lastPreviewAt = now
-      preview = new Uint8Array(jpeg)
-      previewVersion++
-      changed()
+      // Own the bytes before the producer reuses its buffer.
+      const owned = new Uint8Array(jpeg)
+      if (previewStreams.size > 0) {
+        const hadPreview = !!preview
+        preview = owned
+        previewVersion++
+        for (const consumer of [...previewStreams]) consumer.push(owned)
+        // Only wake SSE immediately on the first frame or when a non-streaming viewer is also listening.
+        if (!hadPreview) {
+          clearTimeout(previewTimer)
+          previewTimer = queuedPreview = undefined
+          changed()
+          return
+        }
+        if (viewers.size <= previewStreams.size) return
+      }
+      // Keep at most one pending frame for polling / non-streaming viewers.
+      queuedPreview = owned
+      const wait = nextPreviewAt - performance.now()
+      if (wait <= 1) publishPreview()
+      else if (!previewTimer) previewTimer = setTimeout(publishPreview,Math.ceil(wait))
     },
     clearPreview() { resetPreview(); changed() },
     close() {
       if (closed) return
       closed = true
+      capabilities = undefined
       clearTimeout(diagTimer); diagTimer = undefined; offDiagnostics()
       connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry()
       connectionListeners.clear()
-      for (const viewer of viewers) viewer.end()
+      for (const viewer of [...viewers]) viewer.end()
       resetPreview()
       view = initialView()
       assets.clear()

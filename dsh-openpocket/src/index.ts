@@ -13,8 +13,9 @@ import { createPocketHost } from './host.js'
 import type { HostContext, PluginConfig } from './host.js'
 import { formatEntryLine } from './diagnostic-log.js'
 import type { CropRegion, Source, Stamp } from './bridge.js'
-import { bindMacCommands } from './mac-bootstrap.js'
-import type { MacContext } from './mac-bootstrap.js'
+import { platformConfig } from './platform-config.js'
+import { bindPocketCommands } from './bootstrap.js'
+import type { ConsoleContext } from './bootstrap.js'
 
 export const name = 'dsh-openpocket'
 export const inject = ['tools']
@@ -195,7 +196,9 @@ export interface Status {
   model: 'unknown' | 'image' | 'text' | 'vl-fallback'
   attitude: { yawDeg: number; yawRelativeDeg?: number; pitchDeg: number; rollDeg: number; blocked: boolean; limit: boolean } | null
   limitAxes?: readonly GimbalLimitAxis[]
+  softLimitAxes?: readonly GimbalLimitAxis[]
   batteryPercent: number | null
+  batteryCharging?: boolean | null
   temperatureC: number | null
   overheat: boolean | null
   gimbalMode?: GimbalMode | null
@@ -282,7 +285,7 @@ interface PluginLogger {
 interface SystemPromptService {
   section(spec: { name: string; order: number; interpolate?: boolean; text: (input: { agent?: { id: string } }) => string }): (() => void) | void
 }
-interface Context extends HostContext, MacContext {
+interface Context extends HostContext, ConsoleContext {
   provide?(name:string, value:unknown): unknown
   inject?(deps: readonly string[], callback: (scope: Context) => unknown): unknown
   effect?(setup:()=>((() => void) | (() => Promise<void>) | void), label:string): unknown
@@ -307,7 +310,7 @@ function idleStatus(): Status {
   return {
     ble: 'disconnected', rtmp: 'stopped', control: 'none', activeInputs: [],
     dsh: 'registered', modelLink: 'unknown', model: 'unknown', attitude: null, limitAxes: [],
-    batteryPercent: null, temperatureC: null, overheat: null,
+    batteryPercent: null, batteryCharging: null, temperatureC: null, overheat: null,
     rotationSpeedDegPerSec: motionLimits.defaultRotationSpeedDegPerSec,
     steerCurve: defaultSteerCurve,
     privacyPaused: false,
@@ -393,7 +396,7 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
   })
   ctx.tools.register({
     name: 'pocket_move_gimbal',
-    description: 'Rotate Pocket 3 3-axis gimbal in one mutually exclusive mode — (1) relative delta, (2) handle-relative absolute target (yawRelative [-235°, +58°], pitch [-70°, +120°], roll [-45°, +45°]; prefer this over yaw_delta_deg when returning to a known angle like -180° selfie), or (3) one-way timed velocity sweep (04/0C, <=90°/s, 200–5000 ms; effective hardware rate is ~0.5x commanded dps, single direction only — use pocket_gimbal_path with dwell_ms=0 for rapid back-and-forth gestures) — then wait to settle and return post-settle JPEG + settled attitude (yawRelativeDeg/pitchDeg/rollDeg/limitAxes). Passing multiple axes moves simultaneously in a diagonal arc; pass a single axis for pure horizontal/vertical movement. Unmirrored first-person centering rule (all orientations, 1x FOV ~80°H x 48°V): subject left -> yaw_delta_deg < 0, right -> > 0, up -> pitch_delta_deg > 0, down -> < 0. Constraints: 1 s throttle between calls; absolute target within 1° throws; does not auto-cancel ActiveTrack; limit hits stop safely and report escape guidance.',
+    description: 'Rotate Pocket 3 3-axis gimbal in one mutually exclusive mode — (1) relative delta, (2) handle-relative absolute target (yawRelative [-235°, +58°], pitch [-70°, +120°], roll [-45°, +45°]; prefer this over yaw_delta_deg when returning to a known angle like -180° selfie), or (3) one-way timed velocity sweep (04/0C, calibrated 1:1 physical deg/s <=120°/s, 200–5000 ms, single direction only — use pocket_gimbal_path with dwell_ms=0 for rapid back-and-forth gestures) — then wait to settle and return post-settle JPEG + settled attitude (yawRelativeDeg/pitchDeg/rollDeg/limitAxes). Passing multiple axes moves simultaneously in a diagonal arc; pass a single axis for pure horizontal/vertical movement. Unmirrored first-person centering rule (all orientations, 1x FOV ~80°H x 48°V): subject left -> yaw_delta_deg < 0, right -> > 0, up -> pitch_delta_deg > 0, down -> < 0. Constraints: 1 s throttle between calls; absolute target within 1° throws; does not auto-cancel ActiveTrack; limit hits stop safely and report escape guidance.',
     parameters: parameters({
       yaw_delta_deg: { type: 'number', minimum: -motionLimits.maxToolYawDeltaDeg, maximum: motionLimits.maxToolYawDeltaDeg, description: '[Mode 1 relative — do not mix with target_* or velocity_*] Pan deg: -left (chases subject on left of image, increases yawRelativeDeg toward +58°), +right (chases subject on right, decreases yawRelativeDeg toward -235°). Auto-segmented >45°.' },
       pitch_delta_deg: { type: 'number', minimum: -motionLimits.maxToolPitchDeltaDeg, maximum: motionLimits.maxToolPitchDeltaDeg, description: '[Mode 1 relative] Tilt deg: +up (chases subject near top of image, toward +120°), -down (chases subject near bottom, toward -70°). Auto-segmented >30°.' },
@@ -401,9 +404,9 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
       target_yaw_relative_deg: { type: 'number', minimum: motionLimits.minTargetYawDeg, maximum: motionLimits.maxTargetYawDeg, description: '[Mode 2 absolute — do not mix with *_delta_deg or velocity_*] Handle-relative absolute yaw target in [-235°, +58°] (0°=front, -180°=selfie; use yawRelativeDeg, NOT attitude.yawDeg).' },
       target_pitch_deg: { type: 'number', minimum: motionLimits.minTargetPitchDeg, maximum: motionLimits.maxTargetPitchDeg, description: '[Mode 2 absolute] Level-referenced absolute pitch target in [-70°, +120°] (-70°=down stop, 0°=level, +120°=up stop).' },
       target_roll_deg: { type: 'number', minimum: -motionLimits.maxTargetRollDeg, maximum: motionLimits.maxTargetRollDeg, description: '[Mode 2 absolute] Absolute roll target in [-45°, +45°].' },
-      velocity_yaw_dps: { type: 'number', minimum: -motionLimits.maxDegreesPerSecond, maximum: motionLimits.maxDegreesPerSecond, description: '[Mode 3 velocity — do not mix with *_delta_deg or target_*] One-way yaw rate deg/s (+right, -left, -90..+90; requires duration_ms; combined norm <= 90 deg/s).' },
-      velocity_pitch_dps: { type: 'number', minimum: -motionLimits.maxDegreesPerSecond, maximum: motionLimits.maxDegreesPerSecond, description: '[Mode 3 velocity] One-way pitch rate deg/s (+up, -down, -90..+90; requires duration_ms).' },
-      velocity_roll_dps: { type: 'number', minimum: -motionLimits.maxDegreesPerSecond, maximum: motionLimits.maxDegreesPerSecond, description: '[Mode 3 velocity] One-way roll rate deg/s (-90..+90; requires duration_ms).' },
+      velocity_yaw_dps: { type: 'number', minimum: -motionLimits.maxDegreesPerSecond, maximum: motionLimits.maxDegreesPerSecond, description: '[Mode 3 velocity — do not mix with *_delta_deg or target_*] One-way yaw rate deg/s (+right, -left, -120..+120; requires duration_ms; combined norm <= 120 deg/s).' },
+      velocity_pitch_dps: { type: 'number', minimum: -motionLimits.maxDegreesPerSecond, maximum: motionLimits.maxDegreesPerSecond, description: '[Mode 3 velocity] One-way pitch rate deg/s (+up, -down, -120..+120; requires duration_ms).' },
+      velocity_roll_dps: { type: 'number', minimum: -motionLimits.maxDegreesPerSecond, maximum: motionLimits.maxDegreesPerSecond, description: '[Mode 3 velocity] One-way roll rate deg/s (-120..+120; requires duration_ms).' },
       duration_ms: { type: 'integer', minimum: motionLimits.minVelocityDurationMs, maximum: motionLimits.maxVelocityDurationMs, description: '[Mode 3 velocity] Required sweep duration in ms (200–5000 ms), followed by an automatic stop brake.' },
       speed_deg_per_sec: {
         type: 'number',
@@ -414,7 +417,7 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
       speed_preset: {
         type: 'string',
         enum: ['slow', 'normal', 'fast', 'turbo'],
-        description: 'Optional speed preset for Mode 1/2 moves: slow (10°/s), normal (30°/s), fast (60°/s), turbo (90°/s). Mutually exclusive with speed_deg_per_sec.',
+        description: 'Optional speed preset for Mode 1/2 moves: slow (30°/s), normal (60°/s), fast (90°/s), turbo (120°/s). Mutually exclusive with speed_deg_per_sec.',
       },
     }), output,
     async execute(args, { signal, agent }) {
@@ -532,7 +535,7 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
   })
   ctx.tools.register({
     name: 'pocket_gimbal_settings',
-    description: 'Configure Pocket 3 gimbal work mode, handheld handle follow speed, remote rotation speed (5–90 deg/s), steer curve, or A/B/C presets. Presets store handle-relative absolute {yawRelativeDeg, pitchDeg, rollDeg} in session memory only (cleared on disconnect); verify exact saved poses in status.presetPoses. preset.goto settles within ±1.5° without returning an image. Note: tilt_locked sends follow+tiltLock=on so hardware status.gimbalMode still reports "follow".',
+    description: 'Configure Pocket 3 gimbal work mode, handheld handle follow speed, remote rotation speed (5–120 deg/s), steer curve, or A/B/C presets. Presets store handle-relative absolute {yawRelativeDeg, pitchDeg, rollDeg} in session memory only (cleared on disconnect); verify exact saved poses in status.presetPoses. preset.goto settles within ±1.5° without returning an image. Note: tilt_locked sends follow+tiltLock=on so hardware status.gimbalMode still reports "follow".',
     parameters: parameters({
       mode: {
         type: 'string', enum: ['follow', 'tilt_locked', 'fpv', 'lock'],
@@ -548,7 +551,7 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
       rotation_speed_preset: {
         type: 'string',
         enum: ['slow', 'normal', 'fast', 'turbo'],
-        description: 'Set default gimbal rotation speed preset: slow (10°/s), normal (30°/s), fast (60°/s), turbo (90°/s). Mutually exclusive with rotation_speed_deg_per_sec.',
+        description: 'Set default gimbal rotation speed preset: slow (30°/s), normal (60°/s), fast (90°/s), turbo (120°/s). Mutually exclusive with rotation_speed_deg_per_sec.',
       },
       steer_curve: {
         type: 'string',
@@ -982,7 +985,7 @@ function registerSystemPrompt(ctx: Context): void {
   }
 }
 
-/** Register tools and the Mac operator command. Device operations begin in the GUI. */
+/** Register tools and the desktop operator command. Device operations begin in the GUI. */
 export function apply(ctx: Context, config: PluginConfig = {}): void {
   // Cordis 4 throws on direct access to optional services absent from `inject`.
   function optional<K extends keyof HostContext | 'openpocket'>(key: K): Context[K] {
@@ -1014,11 +1017,11 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
     else if (entry.level === 'warn') logger.warn?.(line)
     else logger.info?.(line)
   }) : undefined
-  const mac = bindMacCommands(ctx, host, config.helperPath)
+  const consoleBinding = bindPocketCommands(ctx, host, platformConfig(config))
   ctx.provide?.('openpocket', host)
   const dispose = async () => {
     offLog?.()
-    try { await mac.dispose() }
+    try { await consoleBinding.dispose() }
     finally { await host.dispose() }
   }
   if (ctx.effect) ctx.effect(() => dispose, 'openpocket.close()')
@@ -1026,6 +1029,10 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
 }
 
 export { createPocketHost, validatePluginConfig } from './host.js'
+export type { PlatformConfig, WindowsPaths } from './platform-config.js'
+export type { PanelCapabilities } from './capabilities.js'
+export { createPocketConsole } from './console.js'
+export { version, buildId } from './release.js'
 export { createCordisConversation } from './cordis-session.js'
 export { createOpenAICompatibleSpeech, createOpenAICompatibleCaption } from './providers/openai-compat.js'
 export { createLivestream, validateStreamConfig } from './livestream.js'

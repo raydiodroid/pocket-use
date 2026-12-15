@@ -6,7 +6,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPocketHost } from '../lib/host.js'
-import { createMacConsole } from '../lib/mac-console.js'
+import { createPocketConsole } from '../lib/console.js'
 import { fakeSavedWifiStore } from './fixtures/saved-wifi.mjs'
 import { createPocketPanel } from '../lib/ui-server.js'
 import { StartupError } from '../lib/startup-diagnostics.js'
@@ -22,8 +22,12 @@ const post=(panel,route,payload)=>panel.handleLoopback(new Request(origin+'/api/
 const setup=(generation,overrides={})=>({generation,deviceId:target,localAddress:'192.168.2.1',
   ...sec,controlRoute:'ble',resolution:'720p',requireNewPairing:true,...overrides})
 const sideEffects=()=>({scan:0,start:0,stop:0})
+const basicBridge={bridgeReady:true,cameraAp:false,wifiPicker:false,wifiAutoSwitch:false,
+  wifiLookup:false,wifiStore:false,debugAccess:false}
+const fullBridge={bridgeReady:true,cameraAp:true,wifiPicker:true,wifiAutoSwitch:true,
+  wifiLookup:true,wifiStore:true,debugAccess:true}
 function controller(count,patch={}) {
-  return {async interfaces(){return [{name:'en0',address:'172.20.10.2'}]},
+  return {capabilities:fullBridge,async interfaces(){return [{name:'en0',address:'172.20.10.2'}]},
     async scan(){count.scan++;return [{id:target,name:'Pocket 3',rssi:-43}]},
     async connect(){count.start++},async stop(){count.stop++},...patch}
 }
@@ -43,7 +47,7 @@ test('loading wizard and SSE never scans; only a current click-selected candidat
   assert.match(html,/type="checkbox" id="require-new-pairing"/)
   const sse=await get(p,'events'),reader=sse.body.getReader()
   const initial=await readEvent(reader)
-  assert.deepEqual(initial.connection,{available:true,stage:'idle',generation:0,scanGeneration:0})
+  assert.deepEqual(initial.connection,{available:true,capabilities:fullBridge,stage:'idle',generation:0,scanGeneration:0})
   assert.deepEqual(await (await get(p,'interfaces')).json(),[{name:'en0',address:'172.20.10.2'}])
   assert.deepEqual(calls,sideEffects())
   assert.equal((await get(p,'scan')).status,405)
@@ -265,12 +269,12 @@ test('Wi-Fi picker exposes only names through the exact private GET and never in
   await reader.cancel();assert.equal(reads,1);assert.deepEqual(calls,sideEffects())
 })
 
-async function openWizard(panel) {
+async function openWizard(panel, clock={}) {
   const {readFile}=await import('node:fs/promises'),{runInNewContext}=await import('node:vm')
   class Element {
-    dataset={};children=[];attrs={};listeners=new Map();value='';hidden=false;checked=false
+    dataset={};children=[];attrs={};listeners=new Map();value='';hidden=false;checked=false;required=false
     addEventListener(name,fn){this.listeners.set(name,fn)}
-    fire(name){return this.listeners.get(name)?.({preventDefault(){}})}
+    fire(name,properties={}){return this.listeners.get(name)?.({target:this,preventDefault(){},...properties})}
     focus(){this.focused=true}
     setAttribute(k,v){this.attrs[k]=v}
     getAttribute(k){return this.attrs[k]??null}
@@ -302,19 +306,20 @@ async function openWizard(panel) {
   byId('wizard').querySelectorAll=()=>[byId('use-keychain-password'),byId('wifi-password')]
   const code=await readFile(new URL('../web/panel.mjs',import.meta.url),'utf8')
   // Only this in-memory DOM and HTTP transport are exposed. The page has no storage or console.
-  runInNewContext(code,{document,fetch,EventSource,AbortSignal})
+  runInNewContext(code,{document,fetch,EventSource,AbortSignal,AbortController,...clock})
   await refresh();await new Promise(r=>setImmediate(r))
   return {byId,html,action,refresh,requests,stream,dropConnect(){dropNextConnect=true}}
 }
 
-test('iOS wizard persists Wi-Fi only after explicit selection and cannot reuse a cleared credential', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'openpocket-ios-wifi-'))
+for(const wifiPicker of [false,true]) test(`Wi-Fi storage ${wifiPicker?'with':'without'} a picker requires consent and cannot reuse cleared credentials`, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'openpocket-wifi-'))
   const store = fakeSavedWifiStore(dir)
   const host = createPocketHost({})
   const connections = []
-  const ssid = 'Fixture Hotspot', password = 'synthetic-ios-password'
+  const ssid = 'Fixture Hotspot', password = 'synthetic-only-password'
   host.startOnBridge = async device => { connections.push([device.ssid, device.password]) }
-  const consolePanel = await createMacConsole(host, { sessionId: 'wifi-consent-test', localConsole: true }, {
+  const consolePanel = await createPocketConsole(host, { sessionId: 'wifi-consent-test', localConsole: true }, {
+    capabilities: {...basicBridge, wifiPicker, wifiStore:true},
     defaultHelper: () => '/synthetic/helper',
     interfaces: () => [{ name: 'bridge100', address: '172.20.10.1' }],
     wifiNetworks: async () => ({ networks: [], keychainAvailable: false, autoWifiAvailable: false }),
@@ -324,16 +329,14 @@ test('iOS wizard persists Wi-Fi only after explicit selection and cannot reuse a
     createSavedWifiStore: () => store,
   })
   t.after(async () => { await consolePanel.close(); await host.dispose(); await rm(dir, { recursive: true }) })
-  const iosPanel = {
-    handle: req => host.panel.handle(req),
-    async handleLoopback(req) {
-      const res = await host.panel.handleLoopback(req)
-      if (new URL(req.url).pathname === '/api/wifi-networks') res.headers.set('X-OpenPocket-Platform', 'ios')
-      return res
-    },
-  }
-  const firstPage = await openWizard(iosPanel)
-  assert.match(firstPage.byId('wifi-hint').textContent, /iOS/)
+  const firstPage = await openWizard(host.panel)
+  assert.equal(firstPage.requests.includes('api/wifi-networks'),wifiPicker)
+  assert.equal(firstPage.byId('wifi-picker-row').hidden,!wifiPicker)
+  assert.equal(firstPage.byId('saved-wifi-row').hidden,false)
+  assert.equal(firstPage.byId('remember-wifi').disabled,false)
+  assert.equal(firstPage.byId('clear-saved-wifi').disabled,true)
+  assert.match(firstPage.byId('saved-wifi-status').textContent,/起播成功.*网络名称和密码.*系统凭据库/)
+  assert.equal(firstPage.byId('wifi-lookup-row').hidden,true)
   const remember = firstPage.byId('remember-wifi')
   assert.equal(remember.checked, false)
   async function submit({ byId, refresh }, network, pass) {
@@ -362,8 +365,14 @@ test('iOS wizard persists Wi-Fi only after explicit selection and cannot reuse a
   assert.deepEqual(connections, [[ssid, password], [ssid, password]])
   assert.equal(await store.readPassword(ssid), password)
   assert.equal(remember.checked, false)
-
-  const secondPage = await openWizard(iosPanel)
+  assert.equal(firstPage.byId('clear-saved-wifi').disabled,false)
+  for(const path of ['state','saved-wifi','diagnostics']){
+    assert(!(await (await get(host.panel,path)).text()).includes(password))
+  }
+  const remote=await host.panel.handlePaired(new Request(origin+'/api/state'))
+  assert(!(await remote.text()).includes(ssid))
+  assert.equal((await host.panel.handlePaired(new Request(origin+'/api/saved-wifi'))).status,403)
+  const secondPage = await openWizard(host.panel)
   assert.equal(secondPage.byId('ssid').value, ssid)
   assert.equal(secondPage.byId('remember-wifi').checked, false)
   await submit(secondPage, 'Temporary Hotspot', 'synthetic-one-time-password')
@@ -394,10 +403,10 @@ test('web form loads networks and interfaces without scanning, selects or edits 
     inputs.push({...input});panel.setProgress('pairing')
   }}));t.after(()=>panel.close())
   const {byId,html,action,refresh,requests,stream,dropConnect}=await openWizard(panel)
-  assert.ok(html.includes('id="publisher-check" hidden'))
-  assert.ok(html.includes('id="confirm-publisher"'))
+  assert.match(html,/id="publisher-status"[^>]*hidden/)
+  assert.doesNotMatch(html,/id="confirm-publisher"|id="publisher-check"/)
   assert.match(action,/iPhone.*解锁.*「设置 → 个人热点」.*「配对并起播」/)
-  assert.match(html,/<p id="iphone-hotspot-hint"[^>]*>.*约 90 秒.*Mac.*Pocket 3.*搜不到/)
+  assert.match(html,/<p id="iphone-hotspot-hint"[^>]*>.*最大兼容性.*约 90 秒.*Pocket 3.*搜不到/)
   assert.match(html,/<button[^>]*id="pair"[^>]*aria-describedby="iphone-hotspot-hint"/)
   assert.deepEqual(requests,['api/interfaces','api/wifi-networks']);assert.equal(count.scan,0)
   assert.equal(byId('local-address').value,'172.20.10.2')
@@ -472,7 +481,7 @@ test('web form loads networks and interfaces without scanning, selects or edits 
   assert.equal(byId('wizard-notice').textContent,'')
 })
 
-test('Keychain checkbox clears manual input, requests access only on pair, and permits manual retry',async t=>{
+test('password lookup clears manual input, requests access only on pair, and permits manual retry',async t=>{
   const panel=createPocketPanel(),calls=sideEffects(),inputs=[]
   let denyAccess
   panel.bindConnection(controller(calls,{
@@ -488,15 +497,16 @@ test('Keychain checkbox clears manual input, requests access only on pair, and p
   }))
   t.after(()=>panel.close())
   const {byId,html,refresh,requests,stream}=await openWizard(panel)
-  assert.match(html,/<label>Wi-Fi 密码<input[^>]*><\/label>\s*<label class="toggle"><input type="checkbox" id="use-keychain-password">起播时从 macOS 钥匙串申请密码<\/label>/)
-  assert.match(byId('wifi-hint').textContent,/仅显示已保存.*可手动输入.*点击「配对并起播」.*网络名称和密码存到系统钥匙串.*不会回传网页/)
+  assert.match(html,/id="use-keychain-password">起播时向系统申请读取 Wi-Fi 密码<\/label>/)
+  assert.match(byId('wifi-hint').textContent,/仅显示已保存.*可手动输入.*点击「配对并起播」.*不会回传网页/)
+  assert.equal(byId('wifi-lookup-row').hidden,false)
   const choice=byId('use-keychain-password'), password=byId('wifi-password'), picker=byId('wifi-select')
   assert.equal(choice.checked,false)
   assert.equal(password.disabled,false)
   password.value='discarded manual input'
   choice.checked=true;choice.fire('change')
   assert.equal(password.value,'');assert.equal(password.disabled,true)
-  assert.equal(password.placeholder,'将在起播时弹出 macOS 钥匙串授权')
+  assert.equal(password.placeholder,'起播时向系统申请读取密码')
   picker.value=sec.ssid;picker.fire('change');await refresh()
   assert.equal(password.disabled,true)
   await byId('scan').fire('click');await refresh()
@@ -513,7 +523,7 @@ test('Keychain checkbox clears manual input, requests access only on pair, and p
   assert.equal(password.value,'');assert.equal(choice.disabled,true)
   assert.equal(byId('connection-progress').textContent,'请在系统弹窗中授权读取 Wi-Fi 密码…')
   denyAccess();await pending;await refresh()
-  assert.equal(byId('connection-progress').textContent,'钥匙串授权失败')
+  assert.equal(byId('connection-progress').textContent,'系统密码授权失败')
   assert.match(byId('wizard-notice').textContent,/取消勾选.*手动输入密码.*WIFI_KEYCHAIN_UNAVAILABLE/)
   assert.equal(byId('pair').disabled,false);assert.equal(choice.disabled,false)
   assert.equal(password.disabled,true)
@@ -529,42 +539,41 @@ test('Keychain checkbox clears manual input, requests access only on pair, and p
   assert.equal(calls.scan,1);assert.equal(byId('wizard').open,false)
 })
 
-test('inferred STA publisher requires the exact local click and stop, abort or close cancel pending confirmation',async()=>{
-  for (const ending of ['confirm','stop','abort','close']) {
-    const p=createPocketPanel(), calls=sideEffects(), abort=new AbortController()
-    const address='192.168.2.156'
-    let waiting
-    const ready=new Promise(resolve=>{waiting=resolve})
-    p.bindConnection(controller(calls,{async connect(){
-      const permission=p.confirmPublisher(address,abort.signal)
-      waiting()
-      await permission;calls.start++
-    }}))
-    const scan=await (await post(p,'scan',{generation:0})).json()
-    const attempt=post(p,'connect',setup(scan.generation,{controlRoute:'sta'}))
-    await ready
-    const {generation,pendingPublisher}=((await (await get(p,'state')).json()).connection)
-    assert.equal(pendingPublisher,address);assert.equal(calls.start,0)
-    const publicState=await (await p.handle(new Request(origin+'/api/state'))).text()
-    assert.ok(!publicState.includes(address))
-    const privateReader=(await get(p,'events')).body.getReader()
-    assert.equal((await readEvent(privateReader)).connection.pendingPublisher,address)
-    await privateReader.cancel()
-    assert.equal((await post(p,'confirm-publisher',{address,generation:generation-1})).status,409)
-    assert.equal((await post(p,'confirm-publisher',{generation,address:'192.168.2.155'})).status,409)
-    assert.equal((await post(p,'confirm-publisher',{generation,address,extra:true})).status,409)
-    if (ending==='confirm') {
-      assert.equal((await post(p,'confirm-publisher',{generation,address})).status,204)
-      assert.equal((await attempt).status,204);assert.equal(calls.start,1)
-      assert.equal((await post(p,'confirm-publisher',{generation,address})).status,409)
-    } else {
-      if(ending==='stop') await post(p,'stop',{})
-      if(ending==='abort') abort.abort()
-      if(ending==='close') p.close()
-      assert.ok((await attempt).status>=400);assert.equal(calls.start,0)
-      assert.ok((await post(p,'confirm-publisher',{generation,address})).status>=400)
+test('only the live connection can expose one private IPv4 to its main and paired panels',async t=>{
+  const panel=createPocketPanel(), calls=sideEffects()
+  t.after(()=>panel.close())
+  panel.bindConnection(controller(calls))
+  const state=async()=> (await (await get(panel,'state')).json()).connection
+  const signal=new AbortController().signal
+  assert.equal(panel.setDetectedPublisher('192.168.2.156',signal),false)
+  const {scanGeneration}=await (await post(panel,'scan',{generation:0})).json()
+  for (const subnet of ['10.0.0','172.16.0','172.31.0','192.168.2']) {
+    const address=subnet+'.156', abort=new AbortController()
+    const input=setup((await state()).generation,{scanGeneration,controlRoute:'sta',localAddress:subnet+'.1'})
+    assert.equal((await post(panel,'connect',input)).status,204)
+    assert.equal(panel.setDetectedPublisher(address,AbortSignal.abort()),false)
+    for(const invalid of ['8.8.8.8','127.0.0.1','169.254.1.2','172.15.1.1','172.32.1.1','192.168.0.256','::1']) {
+      assert.equal(panel.setDetectedPublisher(invalid,signal),false)
     }
-    p.close()
+    assert.equal((await state()).detectedPublisher,undefined)
+    assert.equal(panel.setDetectedPublisher(address,abort.signal),true)
+    assert.equal(panel.setDetectedPublisher(subnet+'.155',signal),false)
+    assert.equal((await state()).detectedPublisher,address)
+    const reader=(await get(panel,'events')).body.getReader()
+    assert.equal((await readEvent(reader)).connection.detectedPublisher,address)
+    await reader.cancel()
+    const request=()=>new Request(origin+'/api/state')
+    assert.equal((await (await panel.handlePaired(request())).json()).connection.detectedPublisher,address)
+    for(const view of [await panel.handle(request()),await panel.handleLoopback(request(),true)]) {
+      assert.ok(!(await view.text()).includes(address))
+    }
+    if (subnet==='10.0.0') {
+      abort.abort()
+      assert.equal((await state()).detectedPublisher,undefined)
+    }
+    assert.equal((await post(panel,'stop',{})).status,204)
+    assert.equal((await state()).detectedPublisher,undefined)
+    assert.equal(panel.setDetectedPublisher(address,signal),false)
   }
 })
 
@@ -584,9 +593,9 @@ test('loopback /api/device-control validates epoch and schema, forwards gimbal/c
   const g = await post(p, 'device-control', { epoch: st.epoch, scope: 'gimbal', mode: 'fpv', speed: 'fast', rotationSpeedDegPerSec: 60 })
   assert.equal(g.status, 200)
   assert.deepEqual((await g.json()).applied, ['mode=fpv'])
-  // Strict bounds protection on /api/device-control rotationSpeedDegPerSec (5..90 deg/s).
+  // Strict bounds protection on /api/device-control rotationSpeedDegPerSec (5..120 deg/s).
   assert.equal((await post(p, 'device-control', { epoch: st.epoch, scope: 'gimbal', rotationSpeedDegPerSec: 4.9 })).status, 400)
-  assert.equal((await post(p, 'device-control', { epoch: st.epoch, scope: 'gimbal', rotationSpeedDegPerSec: 91 })).status, 400)
+  assert.equal((await post(p, 'device-control', { epoch: st.epoch, scope: 'gimbal', rotationSpeedDegPerSec: 121 })).status, 400)
   assert.equal((await post(p, 'device-control', { epoch: st.epoch, scope: 'gimbal', rotationSpeedDegPerSec: 'fast' })).status, 400)
   const c = await post(p, 'device-control', { epoch: st.epoch, scope: 'camera', zoom: 2, ev: -0.7, color: 'dlog_m' })
   assert.equal(c.status, 200)
@@ -621,8 +630,8 @@ test('loopback /api/device-control validates epoch and schema, forwards gimbal/c
   assert.match(loopbackHtml, /<details id="diagnostics" class="diagnostics">/)
   assert.match(loopbackHtml, /id="track-toggle"/)
   assert.match(loopbackHtml, /id="track-overlay"/)
-  assert.match(html, /id="gimbal-rate-slider"[^>]*min="5"[^>]*max="90"/)
-  for (const preset of ['10', '30', '60', '90']) {
+  assert.match(html, /id="gimbal-rate-slider"[^>]*min="5"[^>]*max="120"/)
+  for (const preset of ['30', '60', '90', '120']) {
     assert.ok(html.includes(`data-rate-preset="${preset}"`), `missing preset ${preset}`)
   }
 })
@@ -632,16 +641,64 @@ test('panel shows host privacy pause independently of camera SD recording', asyn
   t.after(() => panel.close())
   const {byId, refresh} = await openWizard(panel)
   const {view} = await (await get(panel,'state')).json()
-  panel.display.update({...view, privacyPaused:true, previewVisible:true})
+  panel.display.update({...view, rtmp:'streaming', privacyPaused:true, previewVisible:true})
   panel.telemetry({device:{recording:true, captureMode:'video'}})
   await refresh()
-  assert.equal(byId('privacy-toggle').textContent, '恢复宿主音视频')
+  assert.equal(byId('privacy-toggle').textContent, '恢复音视频')
   assert.equal(byId('privacy-veil').hidden, false)
   assert.equal(byId('camera-state').textContent, '视频 · SD 卡录制中')
   panel.telemetry({device:{recording:false, captureMode:'video'}})
   await refresh()
   assert.equal(byId('camera-state').textContent, '视频 · SD 卡未录制')
   assert.equal(byId('privacy-veil').hidden, false)
+})
+
+for (const outcome of ['stopped','unconfirmed','interrupted','direct']) test('stop does not become a privacy pause: '+outcome, async t => {
+  const panel=createPocketPanel(), finish=Promise.withResolvers(), closing=Promise.withResolvers()
+  t.after(()=>{ finish.resolve(); panel.close() })
+  const {byId,refresh,html}=await openWizard(panel)
+  assert.equal(byId('preview-message').textContent,'等待取景')
+  assert.doesNotMatch(html,/宿主隐私暂停|断开停播|> 急停/)
+  const revoke=()=>panel.display.update({...panel.snapshot(),rtmp:'stopped',previewId:null,privacyPaused:true})
+  panel.bindConnection(controller(sideEffects(),{
+    async connect(){panel.display.update({...panel.snapshot(),rtmp:'streaming',previewId:'sim',privacyPaused:true})},
+    async stop(){
+      revoke()
+      closing.resolve()
+      await finish.promise
+      if(outcome==='unconfirmed')throw Error('stop failed')
+    },
+  }))
+  const scan=await (await post(panel,'scan',{generation:0})).json()
+  const config=setup(scan.generation,outcome==='direct'?{networkMode:'ap',ssid:'',password:'',controlRoute:'sta',localAddress:'192.168.2.2'}:{})
+  assert.equal((await post(panel,'connect',config)).status,204)
+  await refresh()
+  assert.equal(byId('privacy-veil').hidden,false)
+  assert.equal(byId('stream-stop').textContent,outcome==='direct'?'断开直连':'停止直播')
+  if(outcome==='interrupted') {
+    revoke()
+    panel.setProgress('error')
+  } else {
+    const stopping=post(panel,'stop',{})
+    await closing.promise
+    await refresh()
+    assert.equal(byId('preview-message').textContent,outcome==='direct'?'正在断开直连…':'正在停播…')
+    assert.equal(byId('privacy-veil').hidden,true)
+    finish.resolve()
+    assert.equal((await stopping).status,outcome==='unconfirmed'?503:204)
+  }
+  const expected={stopped:'已停播',unconfirmed:'停播未确认',interrupted:'连接中断',direct:'已断开直连'}[outcome]
+  assert.equal(panel.snapshot().privacyPaused,true)
+  assert.equal((await get(panel,'preview')).status,404)
+  await refresh()
+  for(const el of [byId,(await openWizard(panel)).byId]) {
+    assert.equal(el('preview-message').textContent,expected)
+    assert.equal(el('rtmp').textContent,expected)
+    assert.equal(el('preview-message').hidden,false)
+    assert.equal(el('privacy-veil').hidden,true)
+    assert.equal(el('privacy-toggle').disabled,true)
+    assert.equal(el('privacy-toggle').textContent,'隐私暂停')
+  }
 })
 
 test('streaming BLE scan publishes discovered candidates live over SSE and permits connect without waiting for scan to finish', async t => {
@@ -673,6 +730,106 @@ test('streaming BLE scan publishes discovered candidates live over SSE and permi
   assert.equal((await pendingScan).status, 409)
   assert.equal((await (await get(p, 'state')).json()).connection.stage, 'connected')
   await reader.cancel()
+})
+
+test('live frames, meter and pose update without rewriting the wizard or controls',async t=>{
+  const panel=createPocketPanel()
+  t.after(()=>panel.close())
+  panel.display.onAction(()=>{})
+  panel.bindConnection(controller(sideEffects(),{capabilities:basicBridge}))
+  const state=await (await get(panel,'state')).json()
+  state.connection.stage='connected'
+  state.hasPreview=true
+  state.view.rtmp='streaming'
+  state.telemetry={dbfs:-35,attitude:{yawDeg:2,pitchDeg:4,rollDeg:0,blocked:false,limit:false},
+    device:{cameraParams:{iso:400},presets:[]}}
+  const {byId,refresh,stream}=await openWizard({handle:panel.handle,handleLoopback:req=>
+    new URL(req.url).pathname==='/api/state' ? Response.json(state) : panel.handleLoopback(req)})
+  const preview=byId('preview'),iso=byId('ctrl-iso'),sync=byId('camera-sync-params')
+  assert.equal(iso.value,'400')
+  assert.equal(sync.disabled,false)
+  preview.onload()
+  const writes=[]
+  function countWrites(id,property) {
+    const field=byId(id)
+    let value=field[property]
+    Object.defineProperty(field,property,{get(){return value},set(next){writes.push(id);value=next}})
+  }
+  for (const id of ['scan','camera-sync-params','wifi-password']) countWrites(id,'disabled')
+  for (const id of ['ctrl-iso','camera-level']) countWrites(id,'value')
+  for (const id of ['session-scope','camera-sync-state','level-value','yaw','pitch','roll']) countWrites(id,'textContent')
+  countWrites('preview','src')
+  const push=async()=>{state.revision++;await refresh()}
+  state.previewVersion++
+  await push()
+  assert.deepEqual(writes.splice(0),['preview'])
+  preview.onload()
+  state.telemetry.dbfs=-32
+  await push()
+  assert.deepEqual(writes.splice(0),['camera-level','level-value'])
+  state.telemetry.attitude.yawDeg=3.2
+  state.telemetry.attitude.limit=true
+  await push()
+  assert.deepEqual(writes.splice(0),['yaw'])
+  assert.equal(byId('yaw').textContent,'3.2°')
+  assert.equal(byId('alarm-limit').hidden,false)
+  state.telemetry.attitude=null
+  state.telemetry.dbfs=null
+  await push()
+  assert.equal(byId('alarm-limit').hidden,true)
+  assert.equal(byId('yaw').textContent,'—')
+  assert.equal(byId('level-value').textContent,'— dBFS')
+  byId('preview-frame').getBoundingClientRect=()=>({width:100,height:100})
+  const live=byId('track-box-live')
+  live.style={}
+  state.telemetry.device.tracking={active:true,centerX:.4,centerY:.4,width:.2,height:.2}
+  await push()
+  assert.equal(live.style.left,'30.0px')
+  assert.equal(byId('track-stop').hidden,false)
+  writes.length=0
+  state.telemetry.device.tracking.centerX=.6
+  state.diagnostics.revision++
+  state.diagnostics.count=2
+  await push()
+  assert.equal(live.style.left,'50.0px')
+  assert.equal(byId('diagnostics-count').textContent,'2 条')
+  assert.deepEqual(writes,[])
+  stream.onerror()
+  assert.equal(sync.disabled,true)
+  await refresh()
+  assert.equal(sync.disabled,false)
+  state.interactive=false
+  await push()
+  assert.equal(sync.disabled,true)
+  state.interactive=true
+  state.view.privacyPaused=true
+  await push()
+  assert.equal(preview.hidden,true)
+  assert.equal(byId('track-toggle').disabled,true)
+  assert.equal(byId('privacy-veil').hidden,false)
+  assert.equal(sync.disabled,false)
+  assert.ok(!writes.includes('ctrl-iso'))
+})
+
+test('a device update deferred by a busy control renders on the next matching snapshot',async t=>{
+  const panel=createPocketPanel(),release=Promise.withResolvers()
+  t.after(()=>{release.resolve();panel.close()})
+  panel.display.onAction(()=>{})
+  panel.bindConnection(controller(sideEffects()))
+  panel.bindDeviceControl(async()=>{await release.promise;return {applied:[],status:{}}})
+  panel.telemetry({device:{cameraParams:{iso:800}}})
+  const {byId,refresh}=await openWizard(panel)
+  const sync=byId('camera-sync-params'),iso=byId('ctrl-iso')
+  sync.fire('click')
+  assert.equal(sync.disabled,true)
+  panel.telemetry({device:{cameraParams:{iso:400}}})
+  await refresh()
+  assert.equal(iso.value,'800')
+  release.resolve()
+  await new Promise(r=>setImmediate(r))
+  assert.equal(sync.disabled,false)
+  await refresh()
+  assert.equal(iso.value,'400')
 })
 
 test('panel rolls back rejected controls, renders returned camera parameters and distinguishes read failures',async t=>{
@@ -715,15 +872,13 @@ test('panel rolls back rejected controls, renders returned camera parameters and
   assert.match(status.textContent,/部分读取失败 ISO 上限/)
 })
 
-test('legacy Wi-Fi is neither selected nor reused, and an interrupted microphone can select its original mode',async t=>{
-  const panel=createPocketPanel(),actions=[]
+test('legacy Wi-Fi is neither selected nor reused after a panel handoff',async t=>{
+  const panel=createPocketPanel()
   t.after(()=>panel.close())
   panel.bindConnection(controller(sideEffects(),{async clearSavedWifi(){}}))
-  panel.display.onAction(action=>actions.push(action))
   panel.setSavedWifi({ssid:'unused-fixture',legacy:true,hasPassword:false,savedAt:''})
   panel.setSessionScope('shared')
   panel.setHandedOff(true)
-  panel.display.update({...panel.snapshot(),activeInputs:['camera_mic'],inputMode:'both'})
   const {byId,html,refresh}=await openWizard(panel)
   assert.match(byId('session-scope').textContent,/各会话.*模型、对话.*原会话/)
   assert.doesNotMatch(html,/默认勾选|默认保存/)
@@ -734,43 +889,68 @@ test('legacy Wi-Fi is neither selected nor reused, and an interrupted microphone
   await byId('clear-saved-wifi').fire('click')
   await refresh()
   assert.equal(byId('legacy-wifi-note').hidden,true)
-  const mic=byId('mic-source')
-  assert.equal(mic.value,'')
-  assert.equal(byId('mic-retry').hidden,false)
-  mic.value='both'
-  mic.listeners.get('change')({target:mic})
-  await new Promise(r=>setImmediate(r))
-  assert.deepEqual(actions,['inputBoth'])
-  panel.display.update({...panel.snapshot(),activeInputs:['camera_mic','user_mic']})
-  await refresh()
-  assert.equal(mic.value,'both')
-  assert.equal(byId('mic-retry').hidden,true)
 })
 
-test('pending STA publisher stays visible and requires a real panel click before connect resolves',async t=>{
-  const panel=createPocketPanel(),calls=sideEffects()
+test('the workbench shows only the Pocket 3 meter regardless of the host audio selection',async t=>{
+  const panel=createPocketPanel(),actions=[]
   t.after(()=>panel.close())
-  const waiting=Promise.withResolvers(),address='192.168.2.156'
-  panel.bindConnection(controller(calls,{async connect(){
-    const confirmation=panel.confirmPublisher(address,new AbortController().signal)
-    waiting.resolve()
-    await confirmation
-    calls.start++
+  panel.bindConnection(controller(sideEffects()))
+  panel.display.onAction(action=>actions.push(action))
+  const {byId,refresh,requests}=await openWizard(panel)
+  for (const inputMode of ['camera_mic','user_mic','both']) {
+    const activeInputs=inputMode==='both' ? ['camera_mic','user_mic'] : [inputMode]
+    panel.display.update({...panel.snapshot(),activeInputs,inputMode})
+    panel.telemetry({dbfs:-23.5})
+    await refresh()
+    assert.equal(byId('camera-level').value,-23.5)
+    assert.equal(byId('level-value').textContent,'-23.5 dBFS')
+    assert.equal(panel.snapshot().inputMode,inputMode)
+  }
+  panel.telemetry({dbfs:null})
+  await refresh()
+  assert.equal(byId('camera-level').value,-96)
+  assert.equal(byId('level-value').textContent,'— dBFS')
+  assert.deepEqual(actions,[])
+  assert.equal(requests.includes('api/action'),false)
+})
+
+test('a detected publisher fills only empty inputs and clears on disconnect or failed startup',async t=>{
+  const panel=createPocketPanel(),address='192.168.2.156',fixed='192.168.2.180'
+  const finish=Promise.withResolvers()
+  t.after(()=>{finish.resolve();panel.close()})
+  panel.bindConnection(controller(sideEffects(),{async connect(){
+    panel.setDetectedPublisher(address,new AbortController().signal)
+    await finish.promise
+    throw new StartupError('START_FAILED')
   }}))
+  const main=await openWizard(panel)
+  const other=await openWizard({handle:panel.handle,handleLoopback:panel.handlePaired})
+  const manual=other.byId('publisher')
+  manual.value=fixed
+  manual.fire('input')
   const scan=await (await post(panel,'scan',{generation:0})).json()
   const attempt=post(panel,'connect',setup(scan.generation,{controlRoute:'sta'}))
-  await waiting.promise
-  const {byId,refresh}=await openWizard(panel)
-  assert.equal(byId('publisher-check').hidden,false)
-  assert.equal(byId('publisher-address').textContent,address)
-  assert.equal(byId('confirm-publisher').disabled,false)
-  assert.equal(calls.start,0)
-  await byId('confirm-publisher').fire('click')
-  assert.equal((await attempt).status,204)
-  await refresh()
-  assert.equal(calls.start,1)
-  assert.equal(byId('publisher-check').hidden,true)
-  assert.equal(byId('publisher-address').textContent,'')
+  await new Promise(r=>setImmediate(r))
+  await main.refresh();await other.refresh()
+  const field=main.byId('publisher'), status=main.byId('publisher-status')
+  assert.equal(field.value,address)
+  assert.equal(manual.value,fixed)
+  assert.equal(status.hidden,false)
+  assert.match(status.textContent,/本次自动识别/)
+  assert.ok(status.textContent.includes(address))
+  main.stream.onerror()
+  assert.equal(field.value,'')
+  assert.equal(status.hidden,true)
+  await main.refresh()
+  assert.equal(field.value,address)
+  finish.resolve()
+  assert.equal((await attempt).status,503)
+  await main.refresh();await other.refresh()
+  assert.equal(field.value,'')
+  assert.equal(manual.value,fixed)
+  assert.equal(status.hidden,true)
+  assert.equal(status.textContent,'')
+  assert.equal((await (await get(panel,'state')).json()).connection.detectedPublisher,undefined)
 })
 
 test('Wi-Fi failures remain visible when the wizard is collapsed and stay on the main panel',async t=>{
@@ -790,4 +970,619 @@ test('Wi-Fi failures remain visible when the wizard is collapsed and stay on the
   await refresh()
   assert.equal(byId('wifi-save-warning').hidden,true)
   assert.equal(byId('wifi-restore-warning').hidden,true)
+})
+
+test('release label retains build identity, patches and prerelease details only for authorized diagnostics',async t=>{
+  const panel=createPocketPanel()
+  t.after(()=>panel.close())
+  const state=await (await get(panel,'state')).json(),buildId='0123456789abcdef0123'
+  state.release={version:'1.0.0',buildId}
+  const {byId,refresh}=await openWizard({handle:panel.handle,handleLoopback:()=>Response.json(state)})
+  const label=byId('release-version')
+  assert.equal(label.hidden,false)
+  assert.equal(label.textContent,'OpenPocket 1.0 · 构建 '+buildId)
+  state.audience='debug'
+  for(const version of ['1.0.1','1.0.0-rc.2']){
+    state.release.version=version
+    await refresh()
+    assert.equal(label.textContent,'OpenPocket '+version+' · 构建 '+buildId)
+  }
+  state.audience='paired'
+  await refresh()
+  assert.equal(label.hidden,true)
+  assert.equal(label.textContent,'')
+  state.audience='main'
+  delete state.release
+  await refresh()
+  assert.equal(label.hidden,true)
+})
+
+test('picker headers may narrow lookup and automatic switching, but cannot grant either permission',async t=>{
+  const panel=createPocketPanel()
+  t.after(()=>panel.close())
+  panel.bindConnection(controller(sideEffects()))
+  const state=await (await get(panel,'state')).json()
+  let flag='0'
+  const {byId,refresh}=await openWizard({handle:panel.handle,handleLoopback:req=>{
+    const path=new URL(req.url).pathname
+    if (path==='/api/state') return Response.json(state)
+    if (path==='/api/wifi-networks') return Response.json([],{headers:{
+      'X-OpenPocket-Keychain-Available':flag,'X-OpenPocket-Auto-Wifi-Available':flag,
+    }})
+    return panel.handleLoopback(req)
+  }})
+  const lookup=byId('use-keychain-password'),auto=byId('auto-switch-wifi')
+  assert.equal(lookup.disabled,true)
+  assert.equal(auto.disabled,true)
+  assert.equal(byId('remember-wifi').disabled,false)
+  assert.equal(byId('network-mode').disabled,false)
+  assert.match(byId('ap-mode-hint').textContent,/手动连接/)
+  flag='1'
+  state.connection.capabilities={...fullBridge,wifiLookup:false,wifiAutoSwitch:false}
+  await refresh()
+  await new Promise(r=>setImmediate(r))
+  assert.equal(lookup.disabled,true)
+  assert.equal(auto.disabled,true)
+  assert.equal(byId('wifi-lookup-row').hidden,true)
+  assert.equal(byId('auto-switch-row').hidden,true)
+  state.connection.capabilities={...fullBridge,wifiPicker:false}
+  await refresh()
+  assert.equal(lookup.disabled,false)
+  assert.equal(auto.disabled,false)
+  assert.equal(byId('wifi-picker-row').hidden,true)
+})
+
+test('a paired wizard can use manual camera AP but cannot inherit local account privileges',async t=>{
+  const panel=createPocketPanel()
+  t.after(()=>panel.close())
+  panel.bindConnection(controller(sideEffects()))
+  // Simulate a stale main snapshot projected into a paired page.
+  const state=await (await get(panel,'state')).json()
+  state.audience='paired'
+  state.savedWifi={ssid:sec.ssid,hasPassword:true}
+  state.debugAccess={enabled:true}
+  const {byId,requests}=await openWizard({handle:panel.handle,handleLoopback:req=>
+    new URL(req.url).pathname==='/api/state' ? Response.json(state) : panel.handlePaired(req)})
+  assert.equal(byId('ssid').value,'')
+  assert.equal(byId('network-mode').disabled,false)
+  byId('network-mode').value='ap'
+  byId('network-mode').fire('change')
+  assert.equal(byId('ap-mode-fields').hidden,false)
+  assert.match(byId('ap-mode-hint').textContent,/手动连接/)
+  for (const id of ['auto-switch-row','wifi-picker-row','wifi-lookup-row','saved-wifi-row','debug-access-row','diagnostics']) {
+    assert.equal(byId(id).hidden,true,id)
+  }
+  await byId('wifi-select').fire('focus')
+  await byId('clear-saved-wifi').fire('click')
+  await byId('debug-access-toggle').fire('change')
+  assert.ok(requests.every(path=>path==='api/interfaces'))
+})
+
+test('loss of capabilities removes saved metadata and discards stale network responses',async t=>{
+  const panel=createPocketPanel(),late=Promise.withResolvers()
+  t.after(()=>{late.resolve();panel.close()})
+  panel.bindConnection(controller(sideEffects()))
+  const state=await (await get(panel,'state')).json()
+  state.savedWifi={ssid:sec.ssid,hasPassword:true}
+  state.debugAccess={enabled:true}
+  const {byId,refresh,requests}=await openWizard({handle:panel.handle,handleLoopback:req=>{
+    const path=new URL(req.url).pathname
+    if (path==='/api/state') return Response.json(state)
+    if (path==='/api/wifi-networks') return late.promise
+    return panel.handleLoopback(req)
+  }})
+  assert.equal(byId('ssid').value,sec.ssid)
+  assert.equal(byId('debug-access-toggle').disabled,false)
+  byId('remember-wifi').checked=true
+  byId('network-mode').value='ap'
+  byId('auto-switch-wifi').checked=true
+  state.connection.capabilities={bridgeReady:true}
+  await refresh()
+  late.resolve(Response.json([{ssid:'late-fixture'}]))
+  await new Promise(r=>setImmediate(r))
+  assert.equal(byId('scan').disabled,false)
+  assert.equal(byId('ssid').value,'')
+  assert.equal(byId('wifi-select').children.length,0)
+  assert.equal(byId('saved-wifi-status').textContent,'')
+  assert.equal(byId('saved-wifi-row').hidden,true)
+  assert.equal(byId('debug-access-row').hidden,true)
+  assert.equal(byId('network-mode').value,'sta')
+  for (const id of ['remember-wifi','auto-switch-wifi','use-keychain-password','debug-access-toggle']) {
+    assert.equal(byId(id).checked,false)
+    assert.equal(byId(id).disabled,true)
+  }
+  const count=requests.length
+  await byId('clear-saved-wifi').fire('click')
+  await byId('debug-access-toggle').fire('change')
+  await byId('wifi-select').fire('focus')
+  delete state.connection.capabilities
+  await refresh()
+  assert.equal(byId('scan').disabled,true)
+  assert.equal(byId('connection-form').hidden,true)
+  await byId('scan').fire('click')
+  assert.equal(requests.length,count)
+})
+
+test('an unready bridge blocks scans and connections and exposes its setup hint only to the local operator',async t=>{
+  const panel=createPocketPanel(),calls=sideEffects()
+  t.after(()=>panel.close())
+  const capabilities={...basicBridge,bridgeReady:false,setupHint:'请检查 <helper> 的配置。'}
+  const unbind=panel.bindConnection(controller(calls,{capabilities}))
+  const reader=(await get(panel,'events')).body.getReader()
+  const initial=await readEvent(reader)
+  assert.deepEqual(initial.connection,{capabilities,available:false,
+    stage:'idle',generation:0,scanGeneration:0})
+  const {byId,requests,refresh}=await openWizard(panel)
+  assert.equal(byId('wizard').hidden,false)
+  assert.equal(byId('bridge-setup').hidden,false)
+  assert.equal(byId('bridge-setup').textContent,capabilities.setupHint)
+  assert.equal(byId('connection-form').hidden,true)
+  const paired=await openWizard({handle:panel.handle,handleLoopback:panel.handlePaired})
+  assert.match(paired.byId('bridge-setup').textContent,/硬件桥尚未就绪/)
+  assert.doesNotMatch(paired.byId('bridge-setup').textContent,/helper/)
+  assert.deepEqual(paired.requests,[])
+  assert.equal(byId('scan').disabled,true)
+  assert.equal(byId('pair').disabled,true)
+  await byId('wifi-select').fire('focus')
+  await byId('scan').fire('click')
+  await byId('connection-form').fire('submit')
+  assert.deepEqual(requests,[])
+  assert.equal((await get(panel,'wifi-networks')).status,404)
+  for (const [route,input] of [['scan',{generation:0}],['connect',setup(0)]]){
+    const res=await post(panel,route,input)
+    assert.equal(res.status,503)
+    assert.equal((await res.json()).code,'HELPER_START')
+  }
+  assert.deepEqual(calls,sideEffects())
+  unbind()
+  const unbound=await readEvent(reader)
+  assert.equal(unbound.connection.capabilities,undefined)
+  panel.bindConnection(controller(calls))
+  assert.deepEqual((await readEvent(reader)).connection.capabilities,fullBridge)
+  await reader.cancel()
+  await refresh()
+  assert.equal(byId('bridge-setup').hidden,true)
+  assert.equal(byId('bridge-setup').textContent,'')
+  assert.equal(byId('connection-form').hidden,false)
+  assert.equal(byId('scan').disabled,false)
+  assert.equal(byId('publisher').required,false)
+  assert.equal(byId('ap-mode-option').disabled,false)
+  assert.equal(byId('network-mode').disabled,false)
+  assert.equal(byId('wifi-select').disabled,false)
+  assert.equal(byId('saved-wifi-row').hidden,false)
+  assert.ok(requests.includes('api/wifi-networks'))
+})
+
+test('a picker-only bridge offers saved names but no lookup, persistence, AP or debug access',async t=>{
+  const panel=createPocketPanel(),calls=sideEffects(),inputs=[]
+  const network={ssid:'Fixture WLAN',current:false,saved:true}
+  t.after(()=>panel.close())
+  const capabilities={...basicBridge,wifiPicker:true}
+  panel.bindConnection(controller(calls,{
+    capabilities,
+    async wifiNetworks(){return [{...network,password:sec.password}]},
+    async scan(){calls.scan++;return [{id:'aabbccddeeff',name:'Excluded'},{id:target,name:'Camera'}]},
+    async connect(input){inputs.push({...input})},
+    getDebugAccess(){throw Error('Disabled debug access must not be queried')},
+    getSavedWifi(){throw Error('Disabled Wi-Fi storage must not be queried')},
+  }))
+  const state=await (await get(panel,'state')).json()
+  assert.deepEqual(state.connection.capabilities,capabilities)
+  assert.equal(state.connection.available,true)
+  assert.equal(state.savedWifi,undefined)
+  assert.equal(state.debugAccess,undefined)
+  const paired=await (await panel.handlePaired(new Request(origin+'/api/state'))).json()
+  assert.deepEqual(paired.connection.capabilities,basicBridge)
+  assert.equal((await panel.handleLoopback(new Request(origin+'/api/state'),true)).status,403)
+  for(const path of ['debug-access','saved-wifi']){
+    assert.equal((await get(panel,path)).status,404)
+    assert.equal((await post(panel,path,{})).status,404)
+  }
+  const list=await get(panel,'wifi-networks')
+  assert.equal(list.headers.get('X-OpenPocket-Keychain-Available'),'0')
+  assert.equal(list.headers.get('X-OpenPocket-Auto-Wifi-Available'),'0')
+  assert.deepEqual(await list.json(),[network])
+  const {byId,requests,refresh,html}=await openWizard(panel)
+  assert.deepEqual(requests,['api/interfaces','api/wifi-networks'])
+  const picker=byId('wifi-select')
+  assert.equal(picker.disabled,false)
+  assert.equal(picker.children[0].textContent,network.ssid)
+  picker.value=picker.children[0].value
+  picker.fire('change')
+  assert.equal(byId('ssid').value,network.ssid)
+  assert.equal(byId('wifi-password').value,'')
+  assert.equal(byId('wifi-password').focused,true)
+  assert.match(byId('wifi-hint').textContent,/已知 Wi-Fi.*手动输入/)
+  assert.equal(byId('network-mode').value,'sta')
+  assert.equal(byId('network-mode').disabled,true)
+  assert.equal(byId('ap-mode-option').hidden,true)
+  assert.equal(byId('auto-switch-wifi').disabled,true)
+  assert.equal(byId('use-keychain-password').disabled,true)
+  assert.equal(byId('remember-wifi').disabled,true)
+  assert.equal(byId('saved-wifi-row').hidden,true)
+  assert.equal(byId('debug-access-row').hidden,true)
+  assert.equal(byId('debug-access-toggle').disabled,true)
+  assert.equal(byId('iphone-hotspot-hint').hidden,false)
+  assert.equal(byId('publisher').required,false)
+  assert.match(html,/id="publisher-title">相机推流 IPv4（可选）.*留空自动识别/)
+  assert.doesNotMatch(html.match(/<input id="publisher"[^>]*>/)[0],/required/)
+  await byId('scan').fire('click')
+  await refresh()
+  assert.equal(byId('candidates').children.length,1)
+  assert.ok(byId('candidates').children[0].children[2].textContent.includes(target))
+  byId('wifi-password').value=sec.password
+  byId('resolution').value='720p'
+  byId('control-route').value='sta'
+  const {generation}=(await (await get(panel,'state')).json()).connection
+  const publisher='172.20.10.4'
+  for(const bad of [{publisher:'8.8.8.8'},{publisher:'192.168.2.1'},
+      {networkMode:'ap',ssid:'',password:''},{rememberWifi:true},{autoSwitchWifi:true},
+      {useKeychainPassword:true,password:''},{useSavedWifi:true,password:''},{restoreSsid:sec.ssid}]){
+    const result=await post(panel,'connect',setup(generation,{publisher,...bad}))
+    assert.equal(result.status,400)
+    assert.equal((await result.json()).code,'FORM_INVALID')
+  }
+  assert.equal(inputs.length,0)
+  byId('publisher').value=publisher
+  await byId('connection-form').fire('submit')
+  assert.equal(inputs.length,1)
+  assert.equal(inputs[0].publisher,publisher)
+  assert.equal(inputs[0].localAddress,'172.20.10.2')
+  assert.equal(inputs[0].ssid,network.ssid)
+  assert.equal(inputs[0].password,sec.password)
+  assert.equal(inputs[0].rememberWifi,undefined)
+  assert.equal(inputs[0].useKeychainPassword,undefined)
+  assert.equal(inputs[0].useSavedWifi,undefined)
+  assert.equal(byId('wifi-password').value,'')
+  assert.equal(requests.filter(path=>path==='api/wifi-networks').length,1)
+  await refresh()
+  await byId('stream-stop').fire('click')
+  await refresh()
+  assert.equal(byId('publisher').value,publisher)
+})
+
+for (const paired of [false,true]) test(`${paired?'paired':'main'} wizard accepts manual Wi-Fi and never resubmits an inferred publisher`,async t=>{
+  const panel=createPocketPanel(),calls=sideEffects(),addresses=['172.20.10.4','172.20.10.5']
+  let reads=0,received,abort
+  t.after(()=>panel.close())
+  panel.bindConnection(controller(calls,{
+    capabilities:{...basicBridge,wifiPicker:true},
+    async wifiNetworks(){reads++;throw Error('fixture list unavailable')},
+    async connect(input){
+      received={...input}
+      abort=new AbortController()
+      panel.setDetectedPublisher(addresses[calls.start],abort.signal)
+      calls.start++
+    },
+  }))
+  const client=paired ? {handle:panel.handle,handleLoopback:panel.handlePaired} : panel
+  const {byId,requests,refresh}=await openWizard(client)
+  assert.equal(byId('wifi-select').disabled,paired)
+  if (paired) {
+    assert.match(byId('wifi-hint').textContent,/配对面板.*手动输入/)
+    assert.equal((await get(client,'wifi-networks')).status,403)
+  }
+  await byId('wifi-select').fire('focus')
+  await byId('scan').fire('click')
+  await refresh()
+  assert.equal(requests.includes('api/wifi-networks'),!paired)
+  assert.equal(reads>0,!paired)
+  byId('ssid').value=sec.ssid
+  byId('ssid').fire('input')
+  byId('resolution').value='720p'
+  byId('control-route').value='sta'
+  for (const address of addresses) {
+    byId('wifi-password').value=sec.password
+    await byId('connection-form').fire('submit')
+    await refresh()
+    assert.equal(received.ssid,sec.ssid)
+    assert.equal(received.password,sec.password)
+    assert.equal(received.publisher,undefined)
+    assert.equal(byId('wizard').open,false)
+    assert.equal(byId('publisher').value,address)
+    assert.equal(byId('publisher-status').hidden,false)
+    assert.ok(byId('publisher-status').textContent.includes(address))
+    assert.equal(byId('wifi-password').value,'')
+    if (calls.start===2) {
+      abort.abort()
+      await refresh()
+      assert.equal(byId('publisher').value,'')
+      assert.equal(byId('publisher-status').hidden,true)
+    }
+    await byId('stream-stop').fire('click')
+    await refresh()
+    assert.equal(byId('publisher').value,'')
+    assert.equal(byId('publisher-status').hidden,true)
+  }
+  assert.equal(calls.start,2)
+  assert.equal(requests.includes('api/confirm-publisher'),false)
+})
+
+test('bitrate menu exposes a real adaptive target, follows resolution and never posts RTMP settings for AP', async t=>{
+  const p=createPocketPanel(),inputs=[]
+  t.after(()=>p.close())
+  p.bindConnection(controller(sideEffects(),{async connect(input){inputs.push({...input})}}))
+  const {byId,refresh,html}=await openWizard(p)
+  const menu=html.match(/<select id="stream-bitrate"[^>]*>([\s\S]*?)<\/select>/)[1]
+  assert.deepEqual([...menu.matchAll(/option value="([^"]+)"/g)].map(m=>m[1]),
+    ['auto','1000','1500','2000','3000','4000','6000'])
+  assert.match(menu,/value="3000" selected/)
+  assert.doesNotMatch(html,/stream-bitrate-adaptive|Mimo 上限|超频/)
+  const rate=byId('stream-bitrate'),target=byId('adaptive-target'),profile=byId('resolution')
+  const mode=byId('network-mode')
+  const change=(field,value)=>{field.value=value;field.fire('change')}
+  async function submit(){
+    await byId('scan').fire('click')
+    await refresh()
+    const pick=byId('candidates').children[0].children[0]
+    pick.checked=true;pick.fire('change')
+    byId('local-address').value='172.20.10.2'
+    byId('control-route').value='sta'
+    byId('ssid').value='mock'
+    byId('stream-fps').value='30'
+    await byId('connection-form').fire('submit')
+    await refresh()
+    await byId('stream-stop').fire('click')
+    await refresh()
+  }
+  change(profile,'720p')
+  assert.equal(rate.value,'3000')
+  change(rate,'6000')
+  change(rate,'auto')
+  assert.equal(target.value,'6000')
+  assert.equal(target.disabled,false)
+  assert.equal(byId('adaptive-target-field').hidden,false)
+  change(profile,'480p')
+  assert.equal(rate.value,'auto')
+  assert.equal(target.value,'1500')
+  change(profile,'1080p')
+  assert.equal(target.value,'4000')
+  change(target,'6000')
+  await submit()
+  assert.equal(inputs[0].bitrateKbps,6000)
+  assert.equal(inputs[0].bitrateAdaptive,true)
+  change(rate,'1000')
+  assert.equal(target.disabled,true)
+  assert.equal(byId('adaptive-target-field').hidden,true)
+  await submit()
+  assert.equal(inputs[1].bitrateKbps,1000)
+  assert.notEqual(inputs[1].bitrateAdaptive,true)
+  change(rate,'auto')
+  change(mode,'ap')
+  assert.equal(byId('adaptive-target-field').hidden,true)
+  assert.equal(rate.disabled,true)
+  assert.equal(byId('stream-fps').disabled,true)
+  await submit()
+  assert.equal(inputs[2].networkMode,'ap')
+  for(const k of ['bitrateAdaptive','bitrateKbps','fps'])assert.equal(inputs[2][k],undefined)
+})
+
+test('joystick reversals, trailing input, returning to center and release never wait on an old vector',async t=>{
+  const panel=createPocketPanel(),sent=[],waiting=[],stops=[]
+  t.after(()=>panel.close())
+  panel.display.onAction(a=>stops.push(a))
+  panel.bindConnection(controller(sideEffects(),{capabilities:basicBridge}))
+  const state=await (await get(panel,'state')).json()
+  state.connection.stage='connected'
+  const timers=new Map()
+  let now=0,id=0,hold=false
+  const tick=ms=>{
+    now+=ms
+    for(const [key,task] of timers)if(task.at<=now){timers.delete(key);task.fn()}
+  }
+  const {byId,refresh}=await openWizard({handle:panel.handle,handleLoopback:async req=>{
+    const path=new URL(req.url).pathname
+    if(path==='/api/state') return Response.json(state)
+    if(path==='/api/device-control'){
+      const {epoch,joystick:{x,y}}=await req.json()
+      sent.push([epoch,x,y])
+      if(hold && x)await new Promise(resolve=>waiting.push(resolve))
+      return Response.json({})
+    }
+    return panel.handleLoopback(req)
+  }},{performance:{now:()=>now},setTimeout(fn,ms){timers.set(++id,{fn,at:now+ms});return id},clearTimeout(key){timers.delete(key)}})
+  const pad=byId('gimbal-joystick')
+  pad.getBoundingClientRect=()=>({width:140,height:140,left:0,top:0})
+  const fire=(ev,x)=>pad.fire(ev,{pointerId:9,clientX:70+x*50,clientY:70,button:0,pointerType:'mouse'})
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  const values=()=>sent.map(row=>row[1])
+  fire('pointerdown',0)
+  fire('pointermove',.5)
+  await flush()
+  assert.deepEqual(values(),[.5])
+  tick(12);fire('pointermove',-.6)
+  await flush()
+  assert.deepEqual(values(),[.5,-.6])
+  tick(2);fire('pointermove',-.8);fire('pointermove',-.9)
+  tick(30);await flush()
+  assert.deepEqual(values(),[.5,-.6,-.9])
+  tick(200);await flush()
+  assert.deepEqual(values(),[.5,-.6,-.9,-.9])
+  fire('pointermove',-.6);fire('pointermove',0)
+  tick(240);await flush()
+  assert.deepEqual(values().slice(4),[0])
+  hold=true
+  fire('pointermove',.8);await flush()
+  tick(40);fire('pointermove',-.7);await flush()
+  assert.equal(values().at(-1),.8)
+  fire('pointerup',-.7);await flush()
+  assert.deepEqual(stops,['steerStop'])
+  waiting.shift()();await flush();tick(500);await flush()
+  assert.deepEqual(values().slice(4),[0,.8])
+  hold=false
+  fire('pointerdown',.6);await flush();fire('pointermove',0)
+  fire('pointerup',0);await flush()
+  assert.deepEqual(stops,['steerStop','steerStop'])
+  fire('pointerdown',.6);await flush();fire('pointermove',.9)
+  state.epoch++;state.revision++;await refresh()
+  tick(300);await flush()
+  assert.deepEqual(values().slice(6),[.6,0,.6])
+  assert.equal(timers.size,0)
+})
+
+test('late motion cannot overtake a release, center vector or manual brake on another request', async t=>{
+  const panel=createPocketPanel(), actions=[], calls=[]
+  t.after(()=>panel.close())
+  panel.display.onAction(action=>actions.push(action))
+  panel.bindDeviceControl(async req=>{ calls.push(req); return {applied:[],status:{}} })
+  const {epoch}=await (await get(panel,'state')).json()
+  const vector=(x,i,tab='abc')=>post(panel,'device-control',{scope:'gimbal',epoch,joystick:{x,y:0},steerOrder:[tab,i]})
+  const button=(action,i)=>post(panel,'action',{action,epoch,steerOrder:['abc',i]})
+  assert.equal((await vector(1,1)).status,200)
+  assert.equal((await button('steerStop',3)).status,204)
+  assert.equal((await vector(1,2)).status,409)
+  assert.equal((await button('steerRight',2)).status,409)
+  assert.equal((await vector(0,5)).status,200)
+  assert.equal((await vector(-1,4)).status,409)
+  assert.equal((await vector(-1,1,'def')).status,200)
+  assert.equal((await post(panel,'device-control',{epoch,scope:'gimbal',action:'stop_gimbal',steerOrder:['abc',7]})).status,200)
+  assert.equal((await vector(-1,6)).status,409)
+  assert.equal((await button('steerStop',3)).status,204)
+  assert.equal((await vector(1,8)).status,200)
+  assert.deepEqual(actions,['steerStop','steerStop'])
+  assert.deepEqual(calls.map(r=>r.joystick?.x??r.action),[1,0,-1,'stop_gimbal',1])
+  assert(calls.every(c=>!('steerOrder' in c)))
+})
+
+test('panel displays battery charging indicator and supports dragging the floating preview window', async t => {
+  const panel = createPocketPanel()
+  t.after(() => panel.close())
+  panel.display.update({
+    muted: false, watching: false, layout: 'viewfinder', previewVisible: true, subtitle: '',
+    expressionImage: null, cardImage: null, previewId: 'live',
+    ble: 'connected', rtmp: 'streaming', dsh: 'connected', model: 'unknown', activeInputs: ['camera_mic'],
+    sta: 'connected', privacyPaused: false,
+  })
+  panel.setPreview('live', Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))
+  panel.telemetry({
+    device: {
+      batteryPercent: 12, batteryCharging: true, temperatureC: 48.5, overheat: false,
+      voltageMv: 4057, currentMa: 2252, gimbalMode: 'follow', yawRelativeDeg: 0,
+      recording: false, playback: false, captureMode: 'livestream', sdPresent: true, presets: [],
+    },
+  })
+  const { byId, refresh } = await openWizard(panel, { innerWidth: 500, innerHeight: 800 })
+  const bat = byId('battery')
+  assert.equal(bat.textContent, '⚡ 12%')
+  assert.equal(bat.dataset.charging, 'true')
+  assert.equal(bat.dataset.alarm, 'false')
+  assert.match(byId('battery-chip').title, /充电中.*4\.06 V.*\+2252 mA/)
+
+  // Unplugging USB power turns off charging and raises low-battery alarm at 12%.
+  panel.telemetry({
+    device: {
+      batteryPercent: 12, batteryCharging: false, temperatureC: 48.0, overheat: false,
+      voltageMv: 3650, currentMa: -800, gimbalMode: 'follow', yawRelativeDeg: 0,
+      recording: false, playback: false, captureMode: 'livestream', sdPresent: true, presets: [],
+    },
+  })
+  await refresh()
+  assert.equal(bat.textContent, '12%')
+  assert.equal(bat.dataset.charging, 'false')
+  assert.equal(bat.dataset.alarm, 'true')
+
+  // Pin floating preview and verify drag + clamping + trailing click suppression.
+  const img = byId('preview')
+  img.hidden = false
+  const surface = byId('preview-surface')
+  surface.style = {}
+  surface.getBoundingClientRect = () => ({ left: 260, top: 10, width: 220, height: 124 })
+  byId('preview-pin').fire('click')
+  assert.equal(surface.dataset.floating, 'true')
+
+  surface.fire('pointerdown', { pointerId: 3, button: 0, pointerType: 'mouse', clientX: 300, clientY: 50 })
+  surface.fire('pointermove', { pointerId: 3, clientX: 120, clientY: 250 })
+  assert.equal(surface.dataset.dragging, 'true')
+  assert.equal(surface.style.left, '80px')
+  assert.equal(surface.style.top, '210px')
+  assert.equal(surface.style.right, 'auto')
+  // Clamp to viewport bounds when dragged far past bottom-right.
+  surface.fire('pointermove', { pointerId: 3, clientX: 900, clientY: 1200 })
+  assert.equal(surface.style.left, '272px')
+  assert.equal(surface.style.top, '668px')
+  surface.fire('pointerup', { pointerId: 3 })
+  assert.equal(surface.dataset.dragging, 'false')
+
+  // Trailing click right after drag must NOT close the floating window.
+  byId('preview-return').fire('click')
+  assert.equal(surface.dataset.floating, 'true')
+
+  // Clicking 框选跟随 while PiP is pinned unpins the floating preview immediately.
+  panel.display.onAction(() => {})
+  await refresh()
+  byId('track-toggle').fire('click')
+  assert.equal(surface.dataset.floating, 'false')
+})
+
+test('soft-boundary amber pill, joystick JSON fault preservation, merged rate+curve sync, and pointerId isolation', async t => {
+  const panel = createPocketPanel()
+  t.after(() => panel.close())
+  const actions = [], controlReqs = []
+  panel.bindDeviceControl(async req => {
+    controlReqs.push(req)
+    if (req.scope === 'gimbal' && 'joystick' in req) {
+      throw new Error('云台已到达右限位，请向反方向移动或点击回中。')
+    }
+    return { applied: ['ok'], status: { ble: 'connected', rtmp: 'streaming', control: 'sta', activeInputs: ['camera_mic'], dsh: 'registered', modelLink: 'online', model: 'image', attitude: null, batteryPercent: 80, temperatureC: 35, overheat: false, rotationSpeedDegPerSec: req.input?.rotationSpeedDegPerSec ?? 60, steerCurve: req.input?.steerCurve ?? 'progressive' } }
+  })
+  // Open panel while disconnected (interactive=false) so pre-connect rate & curve are buffered locally.
+  const { byId, refresh } = await openWizard(panel, { performance, setTimeout, clearTimeout })
+
+  // Pre-connect: change BOTH speed (90°/s) and curve (linear) before connecting.
+  const rateSlider = byId('gimbal-rate-slider')
+  rateSlider.value = '90'
+  rateSlider.fire('change', { target: rateSlider })
+  byId('panel').fire('click', {
+    target: { closest: sel => sel === 'button[data-steer-curve]' ? { disabled: false, dataset: { steerCurve: 'linear' } } : null },
+  })
+  assert.equal(controlReqs.length, 0)
+
+  // Now connect (interactive becomes true) and push softLimitAxes without hardware limit bit.
+  panel.display.onAction(a => actions.push(a))
+  panel.display.update({
+    ...panel.snapshot(), ble: 'connected', sta: 'connected', rtmp: 'streaming', previewId: 'live',
+  })
+  panel.telemetry({
+    attitude: { yawDeg: 57, pitchDeg: 0, rollDeg: 0, blocked: false, limit: false },
+    device: {
+      batteryPercent: 80, temperatureC: 36, overheat: false, voltageMv: 3900, currentMa: -400,
+      gimbalMode: 'follow', yawRelativeDeg: 57, limitAxes: [], softLimitAxes: ['yaw'],
+      recording: false, playback: false, captureMode: 'livestream', sdPresent: true, presets: [],
+      rotationSpeedDegPerSec: 60, steerCurve: 'progressive',
+    },
+  })
+  await refresh()
+  await new Promise(r => setImmediate(r))
+
+  // Merged speed + curve sync must send BOTH fields in one single POST.
+  assert.equal(controlReqs.length, 1)
+  assert.deepEqual(controlReqs[0], { scope: 'gimbal', input: { rotationSpeedDegPerSec: 90, steerCurve: 'linear' } })
+
+  // Soft-boundary shows amber pill on #alarm-limit without hardware alarm.
+  assert.equal(byId('alarm-limit').hidden, false)
+  assert.equal(byId('alarm-limit').dataset.soft, 'true')
+  assert.equal(byId('limit').textContent, '软边界')
+
+  // Hardware limit overrides soft-boundary with red 触发.
+  panel.telemetry({ attitude: { yawDeg: 58, pitchDeg: 0, rollDeg: 0, blocked: false, limit: true } })
+  await refresh()
+  assert.equal(byId('alarm-limit').dataset.soft, 'false')
+  assert.equal(byId('limit').textContent, '触发')
+
+  // Joystick rejection preserves server JSON message and does NOT emit clobbering steerStop.
+  const pad = byId('gimbal-joystick')
+  pad.getBoundingClientRect = () => ({ left: 0, top: 0, width: 120, height: 120 })
+  actions.length = 0
+  pad.fire('pointerdown', { pointerId: 7, button: 0, pointerType: 'mouse', clientX: 110, clientY: 60 })
+  await new Promise(r => setTimeout(r, 30))
+  assert.match(byId('device-ctrl-status').textContent, /云台已到达右限位/)
+  assert.equal(actions.includes('steerStop'), false)
+
+  // Unrelated second-finger pointerup on main must not terminate an active joystick pointer.
+  pad.fire('pointerdown', { pointerId: 11, button: 0, pointerType: 'touch', clientX: 60, clientY: 60 })
+  assert.equal(pad.dataset.dragging, 'true')
+  byId('panel').fire('pointerup', { pointerId: 99 })
+  assert.equal(pad.dataset.dragging, 'true')
+  pad.fire('pointerup', { pointerId: 11 })
+  assert.equal(pad.dataset.dragging, 'false')
 })
