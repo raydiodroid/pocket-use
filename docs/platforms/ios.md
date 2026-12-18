@@ -1,6 +1,6 @@
 # 将 OpenPocket 接入单个 Fish Pocket App
 
-将[原生源码](../bridges/apple/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
+将[原生源码](../../bridges/apple/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
 
 当前 **1.0.0 本地候选版** 配套使用 `AppleOpenPocketBridge-1.0.0-src.zip` 和 `dsh-openpocket-1.0.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
 
@@ -21,7 +21,7 @@ Apple 本机控制通道在 `ready` 消息中声明 `motionPolicy=2`。该版使
 if (openpocket_register(env, exports) != napi_ok) return NULL;
 ~~~
 
-3. 将[权限片段](../bridges/apple/InfoPlist_OpenPocket_Additions.xml)的三个键合入主 target 的 Info.plist；保留现有条目。首次蓝牙连接、局域网接收以及选择本机/耳机麦时分别触发相应系统权限。该链路采用私有 socketpair 和定向 RTMP 接收，不需要额外配置公网监听或 Bonjour 浏览。
+3. 将[权限片段](../../bridges/apple/InfoPlist_OpenPocket_Additions.xml)的三个键合入主 target 的 Info.plist；保留现有条目。首次蓝牙连接、局域网接收以及选择本机/耳机麦时分别触发相应系统权限。该链路采用私有 socketpair 和定向 RTMP 接收，不需要额外配置公网监听或 Bonjour 浏览。
 4. 通过 Fish Pocket 的本地插件导入流程或现有 DSH bundle 打包流程将已核验的 tgz 纳入同一 App。确认内嵌 Node 能从包名导入 ESM 并加载 `cordis.patch.yml`。从 `dsh-openpocket/release` 导入的 `version` 和 `buildId` 应与 `release.json` 一致。如需重建，请在完整仓库根目录用已有的 Node.js 22.13+、npm 和 Python 执行以下命令。若目录已有其他构建，请换用新目录。
 
 ~~~sh

@@ -15,7 +15,7 @@
 3. **外部相关仓库为何不能用于 Pocket 3 自定义屏显**：
    - `ggurov/dji-goggles3-display-unit`（`retail_root`、`o3_fileio.py`）：依赖 FPV Goggles 3 / O3 图传侧的显示服务与 DDS 运行时（如 `dji_gui_server`、`disp_config_for_gui.json`、`libddsc.so`）及系统 root 权限；经实机路径存在性校验与 DUML 探测，Pocket 3 上不存在上述服务文件，且 `08/75` 与 `53/*` 命令均返回拒绝（`0xE0`），类 `o3_fileio` 明文读取在 Pocket 3 上也被收窄到仅 `/blackbox/info/export_list.json` 可读。
    - `YuhuanStudio/Pocket3-Controller`：定位为 BLE/Wi-Fi 无线控制客户端（与 OpenPocket 已实现的无线链路同类），不涉及自定义固件或机身屏显注入。
-4. **工程落点**：Pocket 3 机载屏幕继续保留相机原生状态与取景指示；任何自定义表情、文本卡片、字幕与可编程显示交互，统一收敛在宿主侧实现（[DSH 原生控制台 / 远程网页](MAC_GUI_QUICKSTART.md) 及 [iOS Fish Pocket](IOS_FISH_POCKET_INTEGRATION.md) 等前端承载视图）。
+4. **工程落点**：Pocket 3 机载屏幕继续保留相机原生状态与取景指示；任何自定义表情、文本卡片、字幕与可编程显示交互，统一收敛在宿主侧实现（[DSH 原生控制台 / 远程网页](../platforms/macos.md) 及 [iOS Fish Pocket](../platforms/ios.md) 等前端承载视图）。
 
 ---
 

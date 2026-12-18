@@ -28,7 +28,7 @@ flowchart LR
   Plugin --> Ext
 ```
 
-All platforms use the same plugin for DSH sessions, connection steps, camera commands, tools and privacy pause. Local adapters select the bridge, network interfaces, credential store and media devices. The workbench and server check both the adapter's capabilities and the caller's access. Windows uses STA mode. macOS also supports the camera's access point and can switch networks with permission. See the [architecture guide (CN)](docs/DSH_OPENPOCKET_ARCHITECTURE.md).
+All platforms use the same plugin for DSH sessions, connection steps, camera commands, tools and privacy pause. Local adapters select the bridge, network interfaces, credential store and media devices. The workbench and server check both the adapter's capabilities and the caller's access. Windows uses STA mode. macOS also supports the camera's access point and can switch networks with permission. See the [architecture guide (CN)](docs/ARCHITECTURE.md).
 
 ---
 
@@ -46,14 +46,14 @@ All platforms use the same plugin for DSH sessions, connection steps, camera com
 
 ## Platform Support & Validation Status
 
-> Offline synthetic/loopback verification is strictly distinguished from on-device hardware acceptance. See [Current Status (CN)](docs/STATUS.md) and [Delivery & Field Acceptance (CN)](docs/OPENPOCKET_DELIVERY.md).
+> Offline synthetic/loopback verification is strictly distinguished from on-device hardware acceptance. See [Current Status (CN)](docs/STATUS.md) and [Delivery & Field Acceptance (CN)](docs/DELIVERY.md).
 
 | Platform | Form Factor | Native Bridge | Current Status |
 |---|---|---|---|
 | **macOS** | Official Desktop DSH Plugin / Standalone Local Console | Apple Swift (CoreBluetooth / VideoToolbox / AudioToolbox / CoreWLAN) | Primary hardware-verified platform (`HG212 / 01.07.05.01` verified for core flows; latest RC offline hardening awaiting on-device re-acceptance) |
-| **iOS** | Single Sideloaded App ([`imsai-sh/fish-pocket`](https://github.com/imsai-sh/fish-pocket)) | Shared `ios/FishPocketOpenPocketBridge/` Swift + static N-API | Shared source, offline Swift self-tests & iOS SDK typecheck pass (including `expectedPeer == nil` auto-lock); awaiting signed device acceptance |
-| **Windows** | Official Desktop DSH Plugin | [Windows bridge and setup](desktop/windows/README.md) (WinRT GATT C++ + Python/FFmpeg/WinMM worker) | Verified on Windows x64 with real Pocket 3 (`01.07.05.01`): `480p/720p/1080p` (including portrait), bitrate sweep, continuous `04/0C` joystick, `/api/preview-stream`, Privacy Pause, and live DSH deployment |
-| **Android** | DSH Go Host Plugin | Same pure-ESM plugin + `createDesktopBridge` / loopback bridge | JS adapter & [Android Bridge Contract (CN)](docs/ANDROID_DSH_GO_BRIDGE.md) ready; awaiting Kotlin/Java host implementation & device acceptance |
+| **iOS** | Single Sideloaded App ([`imsai-sh/fish-pocket`](https://github.com/imsai-sh/fish-pocket)) | Shared `bridges/apple/` Swift + static N-API | Shared source, offline Swift self-tests & iOS SDK typecheck pass (including `expectedPeer == nil` auto-lock); awaiting signed device acceptance |
+| **Windows** | Official Desktop DSH Plugin | [Windows bridge and setup](bridges/windows/README.md) (WinRT GATT C++ + Python/FFmpeg/WinMM worker) | Verified on Windows x64 with real Pocket 3 (`01.07.05.01`): `480p/720p/1080p` (including portrait), bitrate sweep, continuous `04/0C` joystick, `/api/preview-stream`, Privacy Pause, and live DSH deployment |
+| **Android** | DSH Go Host Plugin | Same pure-ESM plugin + `createDesktopBridge` / loopback bridge | JS adapter & [Android Bridge Contract (CN)](docs/platforms/android.md) ready; awaiting Kotlin/Java host implementation & device acceptance |
 | **Remote Web** | `@linxin666/dsh-remote-web-ui` Sidebar Proxy / Optional Reverse WSS | Same-origin `/sidebar/openpocket` proxy + `remote-bridge.ts` | Covered by offline unit tests; awaiting outdoor end-to-end phone validation |
 
 ---
@@ -65,7 +65,7 @@ Requirements: macOS 14+, Node.js `22.13+`, Swift command-line tools.
 ### Option 1: Standalone Local GUI Console
 
 ```sh
-sh tools/openpocket-mac-gui.sh
+sh bridges/apple/macos/build-mac-helper.sh
 ```
 
 This compiles the Apple native helper `openpocket-mac` (default `~/.local/share/openpocket/bin/openpocket-mac`), builds `dsh-openpocket`, and prints an ephemeral loopback URL (`127.0.0.1` random port + 64-hex-character private path). After the first build, launch directly with:
@@ -78,11 +78,11 @@ node dsh-openpocket/bin/openpocket-console.mjs
 
 1. Build the Apple native helper from the repository root:
    ```sh
-   sh tools/openpocket-mac-gui.sh --build-only
+   sh bridges/apple/macos/build-mac-helper.sh --build-only
    ```
 2. Build the local packages and verify their checksums from the repository root.
    ```sh
-   python3 -B tools/package_openpocket.py ./outputs/release
+   python3 -B scripts/package_openpocket.py ./outputs/release
    (cd outputs/release && shasum -a 256 -c SHA256SUMS)
    ```
 3. In DSH (`Settings → Plugins → Add Plugin → Install Third-Party Plugin`), install `outputs/release/dsh-openpocket-1.0.0.tgz` and restart DSH.
@@ -107,7 +107,7 @@ For a source checkout, first run `(cd dsh-openpocket && node build.mjs)` from th
 - **Windows** — Upgrade the plugin and Windows bridge together. OpenPocket uses `windowsPaths` from `~/.dsh/profiles/desktop/cordis.patch.yml` only if it finds one supported OpenPocket configuration. For multiple instances or other YAML formats pass `--windows-paths /abs/path.json` or all four executable paths explicitly.
 - Call `pocket_console` for the loopback URL or use `--open` on macOS. The URL grants control and remains reusable until the service closes. Keep it private. End each JSON-RPC message with a newline. Closing standard input cancels device tasks.
 
-See [Mac GUI Quickstart (CN)](docs/MAC_GUI_QUICKSTART.md), [Desktop & Remote Bridge (CN)](docs/DESKTOP_DSH_BRIDGE.md), [iOS Fish Pocket Integration (CN)](docs/IOS_FISH_POCKET_INTEGRATION.md), and [Android DSH Go Bridge (CN)](docs/ANDROID_DSH_GO_BRIDGE.md).
+See [macOS Quickstart (CN)](docs/platforms/macos.md), [Architecture & Remote Bridge (CN)](docs/ARCHITECTURE.md), [Windows Bridge (CN)](bridges/windows/README.md), [iOS Fish Pocket Integration (CN)](docs/platforms/ios.md), and [Android DSH Go Bridge (CN)](docs/platforms/android.md).
 
 ---
 
@@ -132,7 +132,7 @@ See [Mac GUI Quickstart (CN)](docs/MAC_GUI_QUICKSTART.md), [Desktop & Remote Bri
 
 ## Design & Operational Boundaries
 
-- **Onboard Display & USB Boundary**: Read-only hardware audits of `2ca3:0020` (USB IF4 + RNDIS) and `2ca3:0023` (USB Webcam) on `HG212 / 01.07.05.01` confirmed that un-jailbroken retail firmware provides no custom OSD/GUI injection path and no hidden debug shell. Custom expressions, cards, captions, and interactive UI therefore live cleanly on the host side ([USB & Display Boundary Report (CN)](docs/USB_AND_DISPLAY_BOUNDARY.md)).
+- **Onboard Display & USB Boundary**: Read-only hardware audits of `2ca3:0020` (USB IF4 + RNDIS) and `2ca3:0023` (USB Webcam) on `HG212 / 01.07.05.01` confirmed that un-jailbroken retail firmware provides no custom OSD/GUI injection path and no hidden debug shell. Custom expressions, cards, captions, and interactive UI therefore live cleanly on the host side ([USB & Display Boundary Report (CN)](docs/research/USB_AND_DISPLAY_BOUNDARY.md)).
 - **Publisher Verification & Delay Bounds**: Leave the camera IPv4 field blank to have the panel check and fill in the current stream’s source address automatically. Enter a fixed address to accept only that source. If `pocket_status.canConfirmPostMotionFrame` is false, preview and manual control remain available. `pocket_move_gimbal` declines the request before moving. After manual motion, vision and observation also require a confirmed new frame. Enter a measured upper delay bound in advanced settings and reconnect.
 - **Privacy & Stop Ordering**: Privacy pause immediately drops queued media; stopping a stream disables host media fan-out before awaiting camera stop ACKs. Pure recenter checks attitude without invoking external vision services.
 - **Session Scope**: Default `sessionScope: shared` allows panel handoff across sessions while proactive observation stays bound to the originating session. Configure `sessionScope: bound` for strict single-session isolation.
@@ -143,19 +143,20 @@ See [Mac GUI Quickstart (CN)](docs/MAC_GUI_QUICKSTART.md), [Desktop & Remote Bri
 
 Detailed design and platform documentation lives under `docs/` (currently authored in Chinese):
 
-- [GOALS.md](docs/GOALS.md) · [STATUS.md](docs/STATUS.md) · [OPENPOCKET_DELIVERY.md](docs/OPENPOCKET_DELIVERY.md)
-- [MAC_GUI_QUICKSTART.md](docs/MAC_GUI_QUICKSTART.md) · [DSH_OPENPOCKET_ARCHITECTURE.md](docs/DSH_OPENPOCKET_ARCHITECTURE.md)
-- [DESKTOP_DSH_BRIDGE.md](docs/DESKTOP_DSH_BRIDGE.md) · [IOS_FISH_POCKET_INTEGRATION.md](docs/IOS_FISH_POCKET_INTEGRATION.md) · [ANDROID_DSH_GO_BRIDGE.md](docs/ANDROID_DSH_GO_BRIDGE.md)
-- [DUML_COMMAND_TABLE.md](docs/DUML_COMMAND_TABLE.md) · [USB_AND_DISPLAY_BOUNDARY.md](docs/USB_AND_DISPLAY_BOUNDARY.md) · [MIGRATION.md](docs/MIGRATION.md)
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [STATUS.md](docs/STATUS.md) · [DELIVERY.md](docs/DELIVERY.md) · [MIGRATION.md](docs/MIGRATION.md)
+- Platforms: [macos.md](docs/platforms/macos.md) · [Windows README](bridges/windows/README.md) · [ios.md](docs/platforms/ios.md) · [android.md](docs/platforms/android.md)
+- Research: [DUML_COMMAND_TABLE.md](docs/research/DUML_COMMAND_TABLE.md) · [USB_AND_DISPLAY_BOUNDARY.md](docs/research/USB_AND_DISPLAY_BOUNDARY.md)
 
 ```text
 OpenPocket/
-├── dsh-openpocket/              # Zero-dependency DSH plugin (TS source, prebuilt ESM, Web workbench, Node tests)
-├── ios/FishPocketOpenPocketBridge/  # Shared Apple Swift native bridge core (macOS & iOS)
-├── desktop/                     # macOS helper entrypoint (desktop/apple/) & Windows bridge (desktop/windows/)
-├── tools/                       # DUML / UDP Datalink / RTMP tools, Mac launcher, packaging & doc verifier
-├── tests/                       # Offline protocol & Windows bridge unit tests
-└── docs/                        # Architecture, platform integration, protocol & acceptance docs
+├── dsh-openpocket/          # Zero-dependency DSH / MCP plugin (acyclic TS layers, ESM, Web workbench, Node tests)
+├── bridges/                 # Native hardware bridges
+│   ├── apple/               #   Shared Apple Swift core (macOS & iOS) + macos/ helper entrypoint & build script
+│   └── windows/             #   Self-contained Windows bridge (WinRT GATT C++, Python/FFmpeg/WinMM worker & RTMP receiver)
+├── scripts/                 # Offline packaging (package_openpocket.py) & doc verifier (check_openpocket_docs.py)
+├── tools/                   # DJI protocol reference & offline CLI tools (DUML / UDP Datalink / RNDIS / Livestream)
+├── tests/                   # Offline Python unit tests, Swift smoke (swift/), host harnesses (harness/) & benchmarks (bench/)
+└── docs/                    # Architecture, status, delivery, platform guides (platforms/) & research (research/)
 ```
 
 > Early hardware reverse-engineering notes, firmware experiments, and probe scripts are kept in the `.gitignore`-excluded `archive/` directory and are not distributed in the public repository.
@@ -170,7 +171,7 @@ All checks below run offline without touching a camera, SD card, or system netwo
 python3 -B tools/duml.py
 python3 -B -m unittest discover -s tests -v
 (cd dsh-openpocket && node build.mjs && node --test test/*.test.mjs)
-python3 -B tools/check_openpocket_docs.py
+python3 -B scripts/check_openpocket_docs.py
 ```
 
 Run the strict TypeScript check with a local compiler before release. Normal builds and the plugin runtime do not require `tsc`.
@@ -183,18 +184,18 @@ Apple native bridge offline self-test (macOS):
 
 ```sh
 swiftc -swift-version 5 -target "$(uname -m)-apple-macos14" -warnings-as-errors \
-  -D OPENPOCKET_SELF_TEST ios/FishPocketOpenPocketBridge/*.swift -o /tmp/openpocket-selftest
+  -D OPENPOCKET_SELF_TEST bridges/apple/*.swift -o /tmp/openpocket-selftest
 /tmp/openpocket-selftest --self-test
 ```
 
 Use an existing Node.js 22.13+, npm and Python installation to package the local candidate. Choose a new directory for a different build of the same version.
 
 ```sh
-python3 -B tools/package_openpocket.py ./outputs/release
+python3 -B scripts/package_openpocket.py ./outputs/release
 (cd outputs/release && shasum -a 256 -c SHA256SUMS)
 ```
 
-The output contains `dsh-openpocket-1.0.0.tgz`, `FishPocketOpenPocketBridge-1.0.0-src.zip`, `WindowsOpenPocketBridge-1.0.0-src.zip`, `release.json` and `SHA256SUMS`. The version comes from [package.json](dsh-openpocket/package.json). Compare the build identifier in the local workbench diagnostics with `buildId` in `release.json` to distinguish different plugin builds of the same version. Verify each native bridge using the full SHA-256 of its ZIP. See [reproduction and verification (CN)](docs/OPENPOCKET_DELIVERY.md#复现与校验).
+The output contains `dsh-openpocket-1.0.0.tgz`, `AppleOpenPocketBridge-1.0.0-src.zip`, `WindowsOpenPocketBridge-1.0.0-src.zip`, `release.json` and `SHA256SUMS`. The version comes from [package.json](dsh-openpocket/package.json). Compare the build identifier in the local workbench diagnostics with `buildId` in `release.json` to distinguish different plugin builds of the same version. Verify each native bridge using the full SHA-256 of its ZIP. See [reproduction and verification (CN)](docs/DELIVERY.md#复现与校验).
 
 ---
 

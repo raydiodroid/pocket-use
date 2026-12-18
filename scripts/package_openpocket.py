@@ -23,7 +23,7 @@ MEMBERS = sorted(ASSETS + SOURCES + LIB)
 APPLE = ['bridges/apple/'+p for p in """OpenPocketBridgeProtocol.swift EmbeddedBinding.swift OpenPocketBridgeRouter.swift
 MediaDecoder.swift OpenPocketAudioCore.swift OpenPocketBleCore.swift PocketMedia.swift OpenPocketRtmpCore.swift OpenPocketBinding.c
 OpenPocketIOSLifecycle.swift OpenPocketBridgeSelfTest.swift OpenPocketBinding.h InfoPlist_OpenPocket_Additions.xml
-macos/main.swift macos/Info.plist macos/build-mac-helper.sh""".split()] + ['docs/IOS_FISH_POCKET_INTEGRATION.md', 'LICENSE']
+macos/main.swift macos/Info.plist macos/build-mac-helper.sh""".split()] + ['docs/platforms/ios.md', 'LICENSE']
 WINDOWS = ['bridges/windows/'+p for p in ['ble.cpp','win_media.py','win_audio.py','win_wifi.py','win_saved_wifi.py','worker.py','rtmp_receiver.py','README.md']] + ['LICENSE']
 SECRET = re.compile(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{24,}|gh[pousr]_[A-Za-z0-9]{32,}|AKIA[A-Z0-9]{16})'
                     rb'|/(?:Users|home)/[a-z0-9_.-]+/|[a-z]:\\+Users\\+[a-z0-9_.-]+\\+'

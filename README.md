@@ -28,7 +28,7 @@ flowchart LR
   Plugin --> Ext
 ```
 
-各端使用同一份插件处理 DSH 会话、连接流程、控制指令、工具与隐私暂停。平台适配器负责选用本机桥、网络接口、系统凭据和音视频设备。工作台与服务端依据适配器提供的能力和访问身份决定哪些操作可用。例如 Windows 使用 STA，Mac 还可选择相机 AP 和经授权的自动切网。详见[插件与宿主契约](docs/DSH_OPENPOCKET_ARCHITECTURE.md)。
+各端使用同一份插件处理 DSH 会话、连接流程、控制指令、工具与隐私暂停。平台适配器负责选用本机桥、网络接口、系统凭据和音视频设备。工作台与服务端依据适配器提供的能力和访问身份决定哪些操作可用。例如 Windows 使用 STA，Mac 还可选择相机 AP 和经授权的自动切网。详见[架构与宿主契约](docs/ARCHITECTURE.md)。
 
 ---
 
@@ -46,14 +46,14 @@ flowchart LR
 
 ## 平台支持与验证状态
 
-> 以下明确区分「实机验证记录」与「离线编译/单测/契约」，详见 [当前进展与实机验证状态](docs/STATUS.md) 与 [交付与现场验收](docs/OPENPOCKET_DELIVERY.md)。
+> 以下明确区分「实机验证记录」与「离线编译/单测/契约」，详见 [当前进展与实机验证状态](docs/STATUS.md) 与 [交付与现场验收](docs/DELIVERY.md)。
 
 | 平台 | 运行形态 | 硬件桥实现 | 当前状态 |
 |---|---|---|---|
 | **macOS** | 官方桌面 DSH 插件 / 独立本机控制台 | Apple Swift（CoreBluetooth / VideoToolbox / AudioToolbox / CoreWLAN） | 主开发与真机验证平台（`HG212 / 01.07.05.01` 已验证核心链路；最新 RC 离线加固变更待实机复验） |
-| **iOS** | 单 App 侧载（[`imsai-sh/fish-pocket`](https://github.com/imsai-sh/fish-pocket)） | 共享 `ios/FishPocketOpenPocketBridge/` Swift + 静态 N-API | 共享源码、离线自测与 iOS SDK 类型检查通过（含 `expectedPeer == nil` 自动锁源），待签名侧载实机验收 |
-| **Windows** | 官方桌面 DSH 插件 | [Windows 桥与配置](desktop/windows/README.md)（WinRT GATT C++ + Python/FFmpeg/WinMM worker） | 已在 Windows x64 + 真实 Pocket 3（`01.07.05.01`）完成 `480p/720p/1080p`（含竖屏）推流、逐档码率、`04/0C` 连续摇杆、`/api/preview-stream`、隐私暂停与日常 DSH 部署验收 |
-| **Android** | DSH Go 宿主插件 | 复用同一份 ESM + `createDesktopBridge` / 127.0.0.1 本机桥 | JS 适配与 [Android 桥接契约](docs/ANDROID_DSH_GO_BRIDGE.md) 就绪，待 Kotlin/Java 宿主侧实现与实机验收 |
+| **iOS** | 单 App 侧载（[`imsai-sh/fish-pocket`](https://github.com/imsai-sh/fish-pocket)） | 共享 `bridges/apple/` Swift + 静态 N-API | 共享源码、离线自测与 iOS SDK 类型检查通过（含 `expectedPeer == nil` 自动锁源），待签名侧载实机验收 |
+| **Windows** | 官方桌面 DSH 插件 | [Windows 桥与配置](bridges/windows/README.md)（WinRT GATT C++ + Python/FFmpeg/WinMM worker） | 已在 Windows x64 + 真实 Pocket 3（`01.07.05.01`）完成 `480p/720p/1080p`（含竖屏）推流、逐档码率、`04/0C` 连续摇杆、`/api/preview-stream`、隐私暂停与日常 DSH 部署验收 |
+| **Android** | DSH Go 宿主插件 | 复用同一份 ESM + `createDesktopBridge` / 127.0.0.1 本机桥 | JS 适配与 [Android 桥接契约](docs/platforms/android.md) 就绪，待 Kotlin/Java 宿主侧实现与实机验收 |
 | **远程网页** | `@linxin666/dsh-remote-web-ui` 侧栏代理 / 可选 WSS 反向桥 | `/sidebar/openpocket` 同源代理 + `remote-bridge.ts` | 离线单测覆盖完整，户外真机端到端验收待开展 |
 
 ---
@@ -65,7 +65,7 @@ flowchart LR
 ### 方式一：独立本机图形控制台
 
 ```sh
-sh tools/openpocket-mac-gui.sh
+sh bridges/apple/macos/build-mac-helper.sh
 ```
 
 脚本会编译 Apple 原生助手 `openpocket-mac`（默认输出至 `~/.local/share/openpocket/bin/openpocket-mac`）、构建 `dsh-openpocket`，并在终端打印本次服务运行期间有效的本机回环地址（`127.0.0.1` 随机端口 + 64 位十六进制随机路径）。后续可直接启动：
@@ -78,11 +78,11 @@ node dsh-openpocket/bin/openpocket-console.mjs
 
 1. 在仓库根目录仅编译原生助手：
    ```sh
-   sh tools/openpocket-mac-gui.sh --build-only
+   sh bridges/apple/macos/build-mac-helper.sh --build-only
    ```
 2. 在仓库根目录生成本地候选包并核对摘要。
    ```sh
-   python3 -B tools/package_openpocket.py ./outputs/release
+   python3 -B scripts/package_openpocket.py ./outputs/release
    (cd outputs/release && shasum -a 256 -c SHA256SUMS)
    ```
 3. 在 DSH「设置 → 插件管理 → 添加插件 → 安装第三方插件」中导入 `outputs/release/dsh-openpocket-1.0.0.tgz` 并重启。
@@ -107,7 +107,7 @@ node dsh-openpocket/bin/openpocket-console.mjs
 - **Windows**　请同时升级本次插件与 Windows 桥。默认从 `~/.dsh/profiles/desktop/cordis.patch.yml` 中读取唯一可识别的 OpenPocket `windowsPaths` 配置。多个实例或自定义 YAML 结构请用 `--windows-paths /abs/path.json` 或分别指定 `--python`、`--worker`、`--ble`、`--ffmpeg`。
 - 调用 `pocket_console` 可按需获取本机控制台链接，macOS 也可用 `--open`。该地址在服务运行期间可重复使用，拥有面板操作权限，请勿分享。关闭 MCP 服务后地址失效。标准输入关闭会取消设备任务，每条 JSON-RPC 消息须以换行结束。
 
-详细连接向导、热点排查与错误码说明见 [Mac 图形控制台快速上手](docs/MAC_GUI_QUICKSTART.md)。其他平台接入见 [桌面与远程桥接](docs/DESKTOP_DSH_BRIDGE.md)、[iOS Fish Pocket 集成](docs/IOS_FISH_POCKET_INTEGRATION.md) 与 [Android DSH Go 桥接](docs/ANDROID_DSH_GO_BRIDGE.md)。
+详细连接向导、热点排查与错误码说明见 [macOS 图形控制台快速上手](docs/platforms/macos.md)。其他平台接入见 [架构与传输协议](docs/ARCHITECTURE.md)、[Windows 桥与配置](bridges/windows/README.md)、[iOS Fish Pocket 集成](docs/platforms/ios.md) 与 [Android DSH Go 桥接](docs/platforms/android.md)。
 
 ---
 
@@ -132,11 +132,11 @@ node dsh-openpocket/bin/openpocket-console.mjs
 
 ## 设计与操作边界
 
-- **机身屏显与 USB 边界**：已在实机（`HG212 / 01.07.05.01`）完成 `2ca3:0020`（USB IF4 + RNDIS）与 `2ca3:0023`（USB Webcam）纯只读核验，确认未越狱零售固件不存在自定义屏幕 OSD/GUI 注入入口或隐藏调试 Shell。所有表情、卡片、字幕与交互界面均收敛于宿主侧（详见 [USB 与机身屏显边界实测](docs/USB_AND_DISPLAY_BOUNDARY.md)）。
+- **机身屏显与 USB 边界**：已在实机（`HG212 / 01.07.05.01`）完成 `2ca3:0020`（USB IF4 + RNDIS）与 `2ca3:0023`（USB Webcam）纯只读核验，确认未越狱零售固件不存在自定义屏幕 OSD/GUI 注入入口或隐藏调试 Shell。所有表情、卡片、字幕与交互界面均收敛于宿主侧（详见 [USB 与机身屏显边界实测](docs/research/USB_AND_DISPLAY_BOUNDARY.md)）。
 - **推流核验与延迟上界**：相机 IPv4 留空时，工作台自动校验并回填本次推流来源。手填地址时只接受指定来源。控制台高级选项默认预填 Pocket 3 5 GHz STA 实测保守延迟上界 `600 ms`（720p 解码落稳 ≤ 159 ms、1080p ≤ 244 ms），可按实际网络调大或清空。清空或通过接口省略 `maximumDelayMs` 导致 `pocket_status.canConfirmPostMotionFrame` 为 `false` 时，仍可预览和手动控制，`pocket_move_gimbal` 会在发令前拒绝请求，手动移动后取景与主动观察也需填回实测延迟上界后重连。
 - **隐私与停播顺序**：隐私暂停会立即丢弃排队媒体，停播先关闭宿主媒体分发再等待相机应答；纯回中仅核对姿态，配置独立视觉服务时仅在需要画面时调用。
 - **会话作用域**：默认 `sessionScope: shared` 允许跨会话转交面板控制（原会话仍接收主动观察和模型回复）；需要严格单会话隔离时可配置 `sessionScope: bound`。
-- **源码与安装包边界**：插件 `.tgz` 安装包不含仓库测试与构建脚本，请在完整仓库执行离线验证；现场验收顺序见 [交付与现场验收](docs/OPENPOCKET_DELIVERY.md#验收顺序)。
+- **源码与安装包边界**：插件 `.tgz` 安装包不含仓库测试与构建脚本，请在完整仓库执行离线验证；现场验收顺序见 [交付与现场验收](docs/DELIVERY.md#验收顺序)。
 
 ---
 
@@ -144,26 +144,27 @@ node dsh-openpocket/bin/openpocket-console.mjs
 
 | 文档 | 说明 |
 |---|---|
-| [docs/GOALS.md](docs/GOALS.md) | 产品目标、工程契约与真机验收标准 |
-| [docs/STATUS.md](docs/STATUS.md) | 当前实机验证记录与发布候选状态 |
-| [docs/MAC_GUI_QUICKSTART.md](docs/MAC_GUI_QUICKSTART.md) | Mac 独立控制台与 DSH 插件快速上手 |
-| [docs/DSH_OPENPOCKET_ARCHITECTURE.md](docs/DSH_OPENPOCKET_ARCHITECTURE.md) | `dsh-openpocket` 插件架构、五原语与协议设计 |
-| [docs/OPENPOCKET_DELIVERY.md](docs/OPENPOCKET_DELIVERY.md) | 三件源码发行物构建、安全检查与现场验收顺序 |
-| [docs/DESKTOP_DSH_BRIDGE.md](docs/DESKTOP_DSH_BRIDGE.md) | macOS / Windows 桌面本地桥与可选 WSS 远程桥 |
-| [docs/IOS_FISH_POCKET_INTEGRATION.md](docs/IOS_FISH_POCKET_INTEGRATION.md) | iOS Fish Pocket 单 App 侧载集成指南 |
-| [docs/ANDROID_DSH_GO_BRIDGE.md](docs/ANDROID_DSH_GO_BRIDGE.md) | Android DSH Go 桥接契约 |
-| [docs/DUML_COMMAND_TABLE.md](docs/DUML_COMMAND_TABLE.md) | 离线解析的 DUML 命令表与协议坐标 |
-| [docs/USB_AND_DISPLAY_BOUNDARY.md](docs/USB_AND_DISPLAY_BOUNDARY.md) | USB 控制面与机身屏显边界只读实测报告 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 插件分层、五原语、原生管道与 WSS 远程桥、主动观察与语音契约 |
+| [docs/STATUS.md](docs/STATUS.md) | 各平台实测状态、已标定基线与待验项 |
+| [docs/DELIVERY.md](docs/DELIVERY.md) | 三件源码发行物构建、复现校验、宿主离线联测与现场验收顺序 |
+| [docs/platforms/macos.md](docs/platforms/macos.md) | macOS 控制台、DSH 安装、工作台操作与错误码排查 |
+| [bridges/windows/README.md](bridges/windows/README.md) | Windows 原生桥编译、配置与桌面接入 |
+| [docs/platforms/ios.md](docs/platforms/ios.md) | iOS Fish Pocket 单 App 侧载集成指南 |
+| [docs/platforms/android.md](docs/platforms/android.md) | Android DSH Go 桥接契约 |
+| [docs/research/DUML_COMMAND_TABLE.md](docs/research/DUML_COMMAND_TABLE.md) | 离线解析的 DUML 命令表与协议坐标 |
+| [docs/research/USB_AND_DISPLAY_BOUNDARY.md](docs/research/USB_AND_DISPLAY_BOUNDARY.md) | USB 控制面与机身屏显边界只读实测报告 |
 | [docs/MIGRATION.md](docs/MIGRATION.md) | 早期调研迁入与文件隔离说明 |
 
 ```text
 OpenPocket/
-├── dsh-openpocket/              # 跨平台零依赖 DSH 插件（TS 源码、预构建 ESM、Web 工作台、Node 单测）
-├── ios/FishPocketOpenPocketBridge/  # Apple 原生 Swift 桥接核心（macOS 与 iOS 共用）
-├── desktop/                     # macOS 助手入口（desktop/apple/）与 Windows 原生桥（desktop/windows/）
-├── tools/                       # DUML / UDP Datalink / RTMP 协议工具、Mac 启动脚本、打包与文档校验
-├── tests/                       # 核心协议与 Windows 桥离线单元测试
-└── docs/                        # 架构、平台集成、协议与验收文档
+├── dsh-openpocket/          # 跨平台零依赖 DSH / MCP 插件（无环分层 TS 源码、ESM、Web 工作台、Node 单测）
+├── bridges/                 # 原生硬件桥接
+│   ├── apple/               #   Apple 共享 Swift 核心（macOS & iOS）与 macos/ 助手入口及构建脚本
+│   └── windows/             #   Windows 自包含桥（WinRT GATT C++、Python/FFmpeg/WinMM worker 与 RTMP 接收器）
+├── scripts/                 # 离线打包（package_openpocket.py）与文档校验（check_openpocket_docs.py）
+├── tools/                   # DJI 协议参考与离线 CLI 工具（DUML / UDP Datalink / RNDIS / Livestream）
+├── tests/                   # Python 离线单测、Swift 冒烟（swift/）、宿主联测（harness/）与性能基准（bench/）
+└── docs/                    # 架构、状态、交付、分平台指南（platforms/）与协议调研（research/）
 ```
 
 > 早期硬件逆向、固件分析与探针脚本已隔离在 `.gitignore` 忽略目录 `archive/`，不包含在公开代码库中。
@@ -178,7 +179,7 @@ OpenPocket/
 python3 -B tools/duml.py
 python3 -B -m unittest discover -s tests -v
 (cd dsh-openpocket && node build.mjs && node --test test/*.test.mjs)
-python3 -B tools/check_openpocket_docs.py
+python3 -B scripts/check_openpocket_docs.py
 ```
 
 发布前使用本机已有的 TypeScript 编译器执行严格检查。普通构建和插件运行无需 `tsc`。
@@ -191,18 +192,18 @@ Apple 原生桥接离线自测（macOS）：
 
 ```sh
 swiftc -swift-version 5 -target "$(uname -m)-apple-macos14" -warnings-as-errors \
-  -D OPENPOCKET_SELF_TEST ios/FishPocketOpenPocketBridge/*.swift -o /tmp/openpocket-selftest
+  -D OPENPOCKET_SELF_TEST bridges/apple/*.swift -o /tmp/openpocket-selftest
 /tmp/openpocket-selftest --self-test
 ```
 
 用已有的 Node.js 22.13+、npm 和 Python 构建三个本地发行件。如需保留另一份同版本构建，请选用新目录。
 
 ```sh
-python3 -B tools/package_openpocket.py ./outputs/release
+python3 -B scripts/package_openpocket.py ./outputs/release
 (cd outputs/release && shasum -a 256 -c SHA256SUMS)
 ```
 
-输出包含 `dsh-openpocket-1.0.0.tgz`、`FishPocketOpenPocketBridge-1.0.0-src.zip`、`WindowsOpenPocketBridge-1.0.0-src.zip`、`release.json` 和 `SHA256SUMS`。版本号只取自 [package.json](dsh-openpocket/package.json)。核对本机工作台「脱敏诊断日志与调试」下的构建号与 `release.json` 中的 `buildId`，可区分同版本的不同插件内容。原生桥分别按 ZIP 的完整 SHA-256 核验。参见[复现与校验](docs/OPENPOCKET_DELIVERY.md#复现与校验)。
+输出包含 `dsh-openpocket-1.0.0.tgz`、`AppleOpenPocketBridge-1.0.0-src.zip`、`WindowsOpenPocketBridge-1.0.0-src.zip`、`release.json` 和 `SHA256SUMS`。版本号只取自 [package.json](dsh-openpocket/package.json)。核对本机工作台「脱敏诊断日志与调试」下的构建号与 `release.json` 中的 `buildId`，可区分同版本的不同插件内容。原生桥分别按 ZIP 的完整 SHA-256 核验。参见[复现与校验](docs/DELIVERY.md#复现与校验)。
 
 ---
 

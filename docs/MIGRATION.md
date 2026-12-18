@@ -28,4 +28,4 @@
 - bruteforce_md5.py 使用项目自己的 extracted/。
 - sdcard_exp/build_test_media.py 使用自身目录，不再写回原项目。
 
-未改变硬件通信/数据库写入逻辑。其他脚本仍需检查 /Volumes 与 /tmp 目标。本页记录早期迁入过程。公开交付文件及其校验方式见[离线交付说明](OPENPOCKET_DELIVERY.md)。
+未改变硬件通信/数据库写入逻辑。其他脚本仍需检查 /Volumes 与 /tmp 目标。本页记录早期迁入过程。公开交付文件及其校验方式见[离线交付说明](DELIVERY.md)。
