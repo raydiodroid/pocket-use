@@ -8,9 +8,21 @@
 
 DSH 启动、工作台、连接与断开流程已移入共用模块。本机桥、网络、凭据与音视频设备由平台适配器提供，面板和服务端按能力限制操作。旧的 Mac 入口保留兼容转接。职责划分见[插件与宿主契约](DSH_OPENPOCKET_ARCHITECTURE.md#共用流程与平台适配)。
 
+### 12 月 16 日候选版修复、端到端实测延迟与升级范围
+
+本轮涉及云台停止与位置确认（含开环多段移动相对容差修复）、隐私暂停、会话切换、MCP 退出、真实 DSH `cordis.patch.yml` 顶层列表解析与 Windows 持续收流。请同时更新插件和对应平台桥。Apple 需要重新编译，Windows 需完整替换桥源码包及其接收器（`desktop/windows/*.py` 与 `tools/gate0_rtmp_wire.py`）。新版插件在控制会话握手时检查 Apple 云台规则（`motionPolicy: 2`）和 Windows 媒体接口版本（`--private-media-v2`），不匹配时提示更新。
+
+**真机端到端延迟实测（2026-12-16，Windows B550 + Pocket 3 `01.07.05.01`，5 GHz STA，RSSI `-41 dBm`）**：
+使用本轮新版 Windows 桥（`win_media.py` `sourceAtMs` 建链收帧时间戳 + QPC 统一时基），对 `720p · 30 fps · 3 Mbps`（300 帧，实测 `31.6 fps`）与 `1080p · 30 fps · 4 Mbps`（299 帧，实测 `31.7 fps`）各执行 4 次往返 `±20° @ 90°/s` 云台阶跃（实测位移 `20.0–20.1°`，`lumaGrid` 静止噪声 `max 0.30`、运动峰值 `13.28–15.26`），同步验证了真实 `cordis.patch.yml` 自动解析：
+- **720p · 30 fps · 3 Mbps**：起动视觉延迟至 TCP 收包 `sourceAtMs` 中位 `34 ms` / 最大 `48 ms`（至解码送达 `91 / 110 ms`）；停稳视觉延迟至 TCP 收包中位 `104 ms` / 最大 `112 ms`（至解码送达 `127 / 159 ms`）；FFmpeg 解码耗时 `p50 35.8 ms` / `p95 146.9 ms` / 突发最大 `468 ms`。
+- **1080p · 30 fps · 4 Mbps**：起动视觉延迟至 TCP 收包中位 `53 ms` / 最大 `105 ms`（至解码送达 `78 / 137 ms`）；停稳视觉延迟至 TCP 收包中位 `125 ms` / 最大 `180 ms`（至解码送达 `165 / 244 ms`）；FFmpeg 解码耗时 `p50 48.4 ms` / `p95 227.1 ms` / 突发最大 `547 ms`。
+- 据此在连接向导「高级选项」中为 `实测延迟上界（ms）` 预填保守实测值 **`600 ms`**（覆盖 1080p 稳态解码落稳 `> 2.4×` 余量及解码突发峰值；后端 API 省略 `maximumDelayMs` 时仍保持严格未标定拒动契约）。
+
+其余本轮硬件行为（停止效果、暂停恢复、Apple 重编桥实机复验与 Windows 跨小时直播）仍需按[现场验收](OPENPOCKET_DELIVERY.md#验收顺序)复核。
+
 ### 12 月 15 日真机定位、连续速度转向、竖屏 1080p 与实时流修复（构建 `b871cd7e63ce3056aa25`）
 
-已在 Windows x64（B550）对接真实 Pocket 3（固件 `01.07.05.01`、5 GHz STA 竖屏）完成端到端排查、修复与实机复验（完整记录见 [VERIFICATION-b871cd7e63ce3056aa25.md](../outputs/release-1.0.0/VERIFICATION-b871cd7e63ce3056aa25.md)）：
+已在 Windows x64（B550）对接真实 Pocket 3（固件 `01.07.05.01`、5 GHz STA 竖屏）完成端到端排查、修复与实机复验：
 
 - **修复 Windows 竖屏 1080p 无法出图**：`win_media.py` 的 `-max_pixels` 由 `2073600` 放宽至 `2359296`（覆盖竖屏 `1080×1920` H.264 宏块对齐后的 `1088×1920`），`-probesize` 增至 `524288`，7 档实机 `1080p` 全部正常出图。
 - **消除预览严重块状压缩与卡顿放大**：`win_media.py` 补全 MJPEG `-q:v 4`（真机实测 `blockAvg` 由 `30.7` 降至 `3.0–3.1`）、最长边等比 `720 px`（竖屏 `406×720`）、`select` 容差 `0.25` 与 RTMP `TCP_NODELAY`；面板新增原生持续 MJPEG 流 `/api/preview-stream`（背压丢旧帧、隐私暂停/停播立即断流并返回 `404`），将稳态 SSE 从 30 Hz 降至 ~7–8 Hz，真机 `720p` 静止 `30.5 fps` / 连续转向 `31.1 fps`，`1080p` 竖屏 `29.5 fps`。

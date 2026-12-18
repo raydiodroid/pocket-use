@@ -111,6 +111,35 @@ test('connect explicitly probes the exact current DSH model and resolves credent
   await h.mac.dispose()
 })
 
+test('late model availability and temporary failures recover without parallel or stale lookups', async t => {
+  let now = 0, route, calls = 0
+  t.mock.method(performance, 'now', () => now)
+  const a = agent('retry')
+  a.model = { current: () => route }
+  const h = setup({llm:{async resolveModelInfo(provider,id) {
+    if (++calls === 1) throw Error('temporary')
+    return {provider,id,inputModalities:['image']}
+  }}})
+  t.after(() => h.mac.dispose())
+  await h.run(a)
+  const platform = h.options()
+  const lifetime = new AbortController()
+  await platform.prepareSession(lifetime.signal)
+  route = {provider:'test', model:'alpha'}
+  assert.equal(platform.acceptsImages(), false)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(platform.acceptsImages(), false)
+  assert.equal(calls, 1)
+  now += 5001
+  assert.equal(platform.acceptsImages(), false)
+  assert.equal(platform.acceptsImages(), false)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(platform.acceptsImages(), true)
+  assert.equal(calls, 2)
+  lifetime.abort()
+  assert.equal(platform.acceptsImages(), false)
+})
+
 test('a slow provider cannot block GUI control, and user cancellation propagates', async () => {
   const a = agent('a')
   a.model = {current: () => ({provider:'test', model:'slow'})}

@@ -131,7 +131,7 @@ class WindowsAudio:
             if s:
                 s.stopped = True
                 self.cv.notify_all()
-                self.cv.wait_for(lambda: s.done)
+                self.cv.wait_for(lambda: getattr(self, field) is not s)
 
     def play(self, s):
         def report(phase):
@@ -223,13 +223,17 @@ class WindowsAudio:
                 s.closing = True
                 self.cv.notify_all()
             s.release()
-            with self.cv:
-                if self.mic is s:
-                    self.mic = None
-                self.cv.notify_all()
-                had_error = s.error
-            if had_error:
-                self.emit('lifecycle', dict(type='mediaGap', stream='user_mic', dropped=1))
+            try:
+                # Emit outside the lock, before another capture can acquire the
+                # endpoint. A gap alone leaves the host holding a dead handle.
+                if s.error and not s.stopped:
+                    self.emit('lifecycle', dict(type='mediaGap', stream='user_mic', dropped=1))
+                    self.emit('lifecycle', dict(type='micInvalidated'))
+            finally:
+                with self.cv:
+                    if self.mic is s:
+                        self.mic = None
+                    self.cv.notify_all()
 
     def close(self):
         with self.cv:

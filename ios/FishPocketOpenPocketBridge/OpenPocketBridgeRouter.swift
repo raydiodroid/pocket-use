@@ -13,6 +13,7 @@ final class FishPocketBridge: @unchecked Sendable {
     private let previewOwner = UUID()
     private var token:String, input:Int32, output:Int32
     private let display: ([String:Any])->Void
+    private let onClosed: (() -> Void)?
     private var reader: DispatchSourceRead?, writer: DispatchSourceWrite?, deadline: DispatchSourceTimer?
     private var received = Data(), outgoing = Data(), active = false, closed = false, finishing = false, lastID = 0, sequence = 0
     private var pending = [Int:(method:String, expires:Int64)]()
@@ -25,18 +26,18 @@ final class FishPocketBridge: @unchecked Sendable {
     }()
 
     static func embedded(deviceID:String?, address:String?, expectedPeer:String? = nil, maximumDelayMs:Double? = nil,
-                         display:@escaping ([String:Any])->Void = {_ in}) throws -> (bridge:FishPocketBridge, nodeFD:Int32, token:String) {
+                         onClosed:(() -> Void)? = nil, display:@escaping ([String:Any])->Void = {_ in}) throws -> (bridge:FishPocketBridge, nodeFD:Int32, token:String) {
         var fds:[Int32] = [-1,-1]
         guard socketpair(AF_UNIX,SOCK_STREAM,0,&fds) == 0 else { throw BridgeFault.unavailable }
         let secret = UUID().uuidString+UUID().uuidString
         do {
             let bridge = try FishPocketBridge(input:fds[0],output:fds[0],token:secret,deviceID:deviceID,address:address,
-                expectedPeer:expectedPeer,maximumDelayMs:maximumDelayMs,display:display)
+                expectedPeer:expectedPeer,maximumDelayMs:maximumDelayMs,onClosed:onClosed,display:display)
             return (bridge,fds[1],secret)
         } catch { Darwin.close(fds[0]);Darwin.close(fds[1]);throw error }
     }
     init(input:Int32,output:Int32,token:String,deviceID:String?,address:String?,expectedPeer:String?=nil,
-         maximumDelayMs:Double?=nil,display:@escaping ([String:Any])->Void = {_ in}) throws {
+         maximumDelayMs:Double?=nil,onClosed:(() -> Void)? = nil,display:@escaping ([String:Any])->Void = {_ in}) throws {
         let discoveryOnly = deviceID == nil && address == nil && expectedPeer == nil && maximumDelayMs == nil
         let selected = deviceID.flatMap(UUID.init(uuidString:)) != nil && address.flatMap(privateV4) != nil
         guard discoveryOnly || selected, token.utf8.count >= 32,token.utf8.count <= 256,
@@ -44,6 +45,7 @@ final class FishPocketBridge: @unchecked Sendable {
               maximumDelayMs.map({$0.isFinite && $0 > 0 && $0 <= 60000}) ?? true else { throw BridgeFault.rejected }
         self.input=input;self.output=output;self.token=token;self.deviceID=deviceID;self.address=address
         self.expectedPeer=expectedPeer;self.delay=maximumDelayMs;self.display=display
+        self.onClosed=onClosed
         for fd in Set([input,output]) {
             guard fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK) == 0 else { throw BridgeFault.unavailable }
             _ = fcntl(fd,F_SETNOSIGPIPE,1)
@@ -147,7 +149,8 @@ final class FishPocketBridge: @unchecked Sendable {
         if !active {
             guard obj["kind"] as? String == "auth",obj["token"] as? String == token else {shutdown();return}
             token="";active=true
-            packet(["kind":"ready","epoch":epoch,"atMs":Self.mono(),"clockProbe":true,"expires":Self.wall()+10000]);return
+            packet(["kind":"ready","epoch":epoch,"atMs":Self.mono(),"clockProbe":true,
+                    "motionPolicy":2,"expires":Self.wall()+10000]);return
         }
         let now=Self.wall()
         guard obj["epoch"] as? String == epoch,
@@ -277,6 +280,7 @@ final class FishPocketBridge: @unchecked Sendable {
         reader?.cancel();reader=nil;writer?.cancel();writer=nil;deadline?.cancel();deadline=nil
         for fd in Set([input,output]) {Darwin.close(fd)}
         input = -1;output = -1;releaseDevices()
+        onClosed?()
     }
 }
 

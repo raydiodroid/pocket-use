@@ -58,6 +58,8 @@ def audit(root, paths, source_paths=None):
                 checked+=1
                 if not dest.is_relative_to(root) or not dest.exists():
                     errors.append((path.relative_to(root),no,'missing local target'))
+                elif source_paths is not None and dest.is_file() and dest.relative_to(root).as_posix() not in source_paths:
+                    errors.append((path.relative_to(root),no,'local target excluded from source distribution'))
                 elif url.fragment and dest.suffix.lower()=='.md':
                     anchors+=1
                     if dest not in known:

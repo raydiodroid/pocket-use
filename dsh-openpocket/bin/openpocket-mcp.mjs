@@ -118,9 +118,10 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
         localConsole: true,
         acceptsImages: () => true,
       })
-      log(`[openpocket-mcp] console ${consolePanel.url}`)
       if (options.openBrowser && consolePanel.url) {
-        void openBrowser(consolePanel.url, AbortSignal.timeout(5000)).catch(() => {})
+        void openBrowser(consolePanel.url, AbortSignal.timeout(5000)).catch(() => {
+          log('[openpocket-mcp] Browser unavailable. Use pocket_console to open the local console.')
+        })
       }
     }
     const server = createPocketMcpServer({
@@ -177,12 +178,15 @@ if (isEntryPoint()) {
       '  --helper /abs/path          macOS helper executable path override',
       '  --windows-paths /abs/file   Windows JSON with { python, worker, ble, ffmpeg }',
       '  --python/--worker/--ble/--ffmpeg  Explicit Windows executable/script paths',
-      '  --open                      Automatically open the local browser console on startup',
+      '  --open                      Open the local browser console on macOS',
       '  --no-console                Start MCP stdio without local browser console',
     ].join('\n') + '\n')
   } else if (parsed) {
     try {
       const windowsPaths = resolveWindowsPathsConfig(parsed)
+      if (process.platform === 'win32' && !parsed.noConsole && !windowsPaths) {
+        process.stderr.write('[openpocket-mcp] No unique OpenPocket bridge configuration. Specify --windows-paths.\n')
+      }
       const runtime = await startOpenPocketMcp({
         helperPath: parsed.helperPath,
         windowsPaths,
@@ -197,7 +201,11 @@ if (isEntryPoint()) {
       process.once('SIGINT', shutdown)
       process.once('SIGTERM', shutdown)
       await stdio.done
-      await runtime.close()
+      try { await runtime.close() }
+      catch { process.exitCode = 1 }
+      // Node's process.stdout can keep a pending pipe write alive even after
+      // destroy(). Only abandon it after the drain deadline and device cleanup.
+      if (process.stdout.writableLength) process.exit(process.exitCode ?? 0)
     } catch (error) {
       process.stderr.write(`[openpocket-mcp] startup failed: ${error instanceof Error ? error.message : String(error)}\n`)
       process.exitCode = 1

@@ -130,6 +130,7 @@ test('held steering avoids duplicate views and still enforces cadence, release, 
   assert.deepEqual([...commands().at(-1).payload],Array(8).fill(0))
   assert.equal(views.length,prior+1)
   assert.match(views.at(-1).gimbalNotice,/已请求停止云台/)
+  await tick(0) // allow the simulated BLE brake ACK to arrive before its deadline
   await tick(600)
   assert.equal(commands().length,3)
 
@@ -137,6 +138,7 @@ test('held steering avoids duplicate views and still enforces cadence, release, 
   await joystick(1)
   await joystick(0,AbortSignal.abort())
   await assert.rejects(joystick(-1,AbortSignal.abort()),{name:'AbortError'})
+  await tick(0)
   await tick(600)
   assert.equal(commands().length,5)
 

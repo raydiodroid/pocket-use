@@ -96,6 +96,7 @@ function setup({ armed = true, image } = {}) {
     // Inertial yaw stays fixed; sign and wrap of the handle-relative yaw prove rotation.
     view.setInt16(8, Math.round(yaw * 10), true)
     view.setInt16(0, Math.round((opts.pitch ?? 0) * 10), true)
+    view.setInt16(2, Math.round((opts.roll ?? 0) * 10), true)
     bytes[6] = opts.ctrl ?? 6
     bytes[10] = opts.flags ?? 0
     const packet = encodeDuml({sender:opts.sender ?? 4, receiver:2, seq:opts.seq ?? ++seq, flags:0,
@@ -111,6 +112,12 @@ function setup({ armed = true, image } = {}) {
 }
 const forever = () => new AbortController().signal
 const drain = () => new Promise(resolve => setImmediate(resolve))
+async function acknowledgeBrake(a) {
+  assert.equal(a.writes.at(-1).cmdId, 0x0c)
+  assert.deepEqual([...a.writes.at(-1).payload], Array(8).fill(0))
+  a.accept()
+  await drain()
+}
 function traverse(a, target) {
   for (const t of [1250, 1500, 1750, 2000, 2110, 2220]) a.push(t, target)
 }
@@ -229,6 +236,7 @@ test('unwitnessed or reverse rotation times out cleanly, requests stop, logs dia
   assert.ok(traces.some(e => e.event === 'gimbal.tx' && e.fields?.cmd === '04/14'))
   assert.ok(traces.some(e => e.event === 'gimbal.ack' && e.fields?.ok === true))
   assert.ok(traces.some(e => e.event === 'gimbal.fail' && e.fields?.fault === 'settle' && e.fields?.terminal === false))
+  await acknowledgeBrake(a)
   // Session remains alive for look and throttled retry rather than bricking the camera stream.
   assert.ok((await a.session.look('stable',forever())).attachment)
   await assert.rejects(a.session.move(1,0,forever()),/throttled/)
@@ -255,12 +263,10 @@ test('hardware safety flags latch terminally while recoverable action faults fai
     await assert.rejects(move)
     assert.equal(a.interrupts(),1)
     const terminal = reason === 'block'
-    assert.equal(a.writes.length,terminal || reason === 'user' ? 2 : 1)
+    const braked = terminal || reason === 'limit' || reason === 'user'
+    assert.equal(a.writes.length,braked ? 2 : 1)
     assert.deepEqual(a.masks, [true, false])
-    if (terminal || reason === 'user') {
-      assert.equal(a.writes[1].cmdId, 0x0c)
-      assert.ok(a.writes[1].payload.every(b => b === 0))
-    }
+    if (braked) await acknowledgeBrake(a)
     if (terminal) {
       await assert.rejects(a.session.recenter('center', forever()), { code: 'blocked' })
       assert.ok((await a.session.look('stable', forever())).attachment)
@@ -379,6 +385,7 @@ test('manual preflight, busy, throttle, ACK failure and timeout release only tha
     }
     const words={rejected:/BLE 04\/4C.*0xe0.*STA UDP:9004/,malformed:/应答格式/,ack:/等待相机 ACK 超时/,settle:/成功 ACK.*转稳超时/}
     await outcome(motion,reason,words[reason])
+    if (reason !== 'rejected') await acknowledgeBrake(a)
     assert.equal(a.masks.at(-1),false)
     assert.ok((await a.session.look('stable',forever())).attachment)
     await outcome(run(),'throttle',/间隔/)
@@ -398,6 +405,7 @@ test('blocked latches only motion while hitting a limit permits look, recenter a
   const blockedMove = b.session.manualMotion({ kind: 'angle', yawDeg: 5, pitchDeg: 0 }, forever())
   b.push(1100, 1, { flags: 0x40 })
   await assert.rejects(blockedMove, { code: 'blocked' })
+  await acknowledgeBrake(b)
   assert.equal(b.interrupts(), 1)
   assert.deepEqual(b.masks, [true, false])
   b.push(2500, 0)
@@ -412,6 +420,7 @@ test('blocked latches only motion while hitting a limit permits look, recenter a
   a.accept()
   a.push(1100, 45, { flags: 4 })
   await assert.rejects(hitLimit, { code: 'limit' })
+  await acknowledgeBrake(a)
   assert.equal(a.interrupts(), 1)
   assert.deepEqual(a.masks, [true, false])
   // Look and attitude telemetry remain fully usable right at the limit edge!
@@ -554,7 +563,7 @@ test('continuous 04/0C steering cannot outlive its link, pose, hardware protecti
     await drain()
     assert.equal(summary?.fault?.code, fault === 'watchdog' ? undefined : fault)
     assert.equal(a.masks.at(-1), false)
-    const expectBrake = fault === 'blocked' || fault === 'limit' || fault === 'watchdog'
+    const expectBrake = fault !== 'link'
     assert.deepEqual(a.writes.map(f => f.cmdId), expectBrake ? [0x0c, 0x0c, 0x0c] : [0x0c, 0x0c])
     if (expectBrake) {
       assert.deepEqual([...a.writes.at(-1).payload], Array(8).fill(0))
@@ -652,6 +661,7 @@ test('manualSteer streams continuous 04/0C velocity, tolerates BUSY, auto-stops 
   a.push(2100, -12, { flags: 0x40 })
   assert.equal(a.interrupts(), 2)
   assert.throws(() => a.session.manualSteer(1, 0), { code: 'blocked' })
+  await acknowledgeBrake(a)
   a.push(2900, -12)
   assert.ok((await a.session.look('stable', forever())).attachment)
   a.session.dispose()
@@ -1365,8 +1375,16 @@ test('concurrent stops cancel a path once, match the brake ACK, and ignore late 
       assert.deepEqual(result.applied, ['gimbal=cancelled', 'brake=' + outcome])
     }
     await failed
-    assert.deepEqual((await a.session.stopGimbal({}, forever())).applied, ['gimbal=idle'])
     assert.equal(a.writes.length, 2)
+    if (outcome !== 'acked') {
+      a.port.writeBle = write
+      await assert.rejects(a.session.move(3, 0, forever()), { code: 'brake' })
+      const retry = a.session.stopGimbal({}, forever())
+      assert.equal(a.writes.length, 3)
+      await acknowledgeBrake(a)
+      assert.deepEqual((await retry).applied, ['gimbal=cancelled','brake=acked'])
+    }
+    assert.deepEqual((await a.session.stopGimbal({}, forever())).applied, ['gimbal=idle'])
     a.session.dispose()
   }
 })
@@ -1498,7 +1516,8 @@ test('never reaching the target or never dwelling at that target cannot complete
       }
     }
     await failed
-    assert.equal(a.writes.length, stuck ? 24 : 1)
+    assert.equal(a.writes.filter(w => w.cmdId === 0x14).length, stuck ? 24 : 1)
+    assert.equal(a.writes.at(-1).cmdId, 0x0c)
     assert.deepEqual(a.frames, [])
     a.session.dispose()
   }
@@ -1696,4 +1715,222 @@ test('04/0C soft-boundary detection latches until escape and catches outer-zone 
   assert.equal(a.session.status().softLimitAxes, undefined)
   a.session.stopSteer()
   a.session.dispose()
+})
+
+test('stale telemetry during a 9 s movement triggers a single brake shared with stop and retried after timeout', async t => {
+  t.mock.timers.enable({apis:['setTimeout', 'setInterval']})
+  const a = setup()
+  a.push(1000, 0)
+  const failed = assert.rejects(a.session.move(45, 0, forever(), 5), {code:'stale'})
+  assert.equal(a.writes[0].payload[7], 90)
+  a.accept()
+  await drain()
+  a.setTime(1501)
+  t.mock.timers.tick(100)
+  await failed
+  assert.deepEqual(a.writes.map(w => w.cmdId), [0x14, 0x0c])
+  assert.ok(a.writes[1].payload.every(n => n === 0))
+  const pending = a.session.stopGimbal({}, forever())
+  await drain()
+  t.mock.timers.tick(600)
+  assert.deepEqual((await pending).applied, ['gimbal=cancelled','brake=sent'])
+  assert.equal(a.writes.length, 2)
+  const retry = a.session.stopGimbal({}, forever())
+  await acknowledgeBrake(a)
+  assert.deepEqual((await retry).applied, ['gimbal=cancelled','brake=acked'])
+  assert.equal(a.writes.length, 3)
+  a.session.dispose()
+})
+
+test('an absolute target must hold throughout dwell and a segmented move must reach the requested displacement', async t => {
+  t.mock.timers.enable({apis:['setTimeout', 'setInterval']})
+  for (const absolute of [true, false]) {
+    const a = setup()
+    a.push(1000, 0)
+    const pending = absolute ? a.session.moveAbsolute({yawRelativeDeg:5}, forever()) : a.session.move(-90, 0, forever(), 120)
+    const failed = assert.rejects(pending, {code:'settle'})
+    a.accept()
+    a.push(1350, absolute ? 5 : -1)
+    await drain()
+    t.mock.timers.tick(absolute ? 310 : 370)
+    await drain()
+    if (!absolute) {
+      assert.equal(a.writes.length, 2)
+      a.accept()
+      a.push(1800, -1)
+      await drain()
+      t.mock.timers.tick(510)
+      await drain()
+    }
+    for (const at of [1900,2000,2100]) a.push(at, absolute ? -20 : -1)
+    await drain()
+    assert.deepEqual(a.frames, [])
+    t.mock.timers.tick(2500)
+    await failed
+    await acknowledgeBrake(a)
+    a.session.dispose()
+  }
+})
+
+test('a cancelled movement fences old images and fresh observations omit stale pose data', async () => {
+  const a = setup()
+  a.push(1000, 0)
+  const failed = assert.rejects(a.session.move(45, 0, forever(), 5), /motion stopped/)
+  a.accept()
+  a.push(1200, 1)
+  const stop = a.session.stopGimbal({}, forever())
+  a.accept()
+  await Promise.all([stop, failed])
+  a.push(1300, 1.2)
+  const image = a.port.image
+  a.port.image = a.port.zoomImage = async (_view, after) => {
+    assert.ok(after >= 1200)
+    return {epoch, receivedAtMs:999, captureEarliestMs:998}
+  }
+  await assert.rejects(a.session.look('stable', forever()), /No proven fresh frame/)
+  await assert.rejects(a.session.zoom({}, forever()), /No proven fresh frame/)
+  a.port.image = image
+  a.setTime(3000)
+  assert.equal(a.session.status().attitude, null)
+  assert.equal((await a.session.look('stable', forever())).attitude, undefined)
+  a.session.dispose()
+})
+
+test('recalling a level preset restores zero roll', async t => {
+  t.mock.timers.enable({apis:['setTimeout','setInterval']})
+  const a = setup()
+  a.push(1000,0)
+  await a.session.gimbalSettings({preset:{action:'save', slot:'A'}}, forever())
+  a.push(1100,0,{roll:15})
+  const recall = a.session.gimbalSettings({preset:{action:'goto', slot:'A'}}, forever())
+  const {payload} = a.writes[0]
+  assert.equal(new DataView(payload.buffer, payload.byteOffset).getInt16(2, true), -150)
+  assert.equal(payload[6], 0)
+  a.accept()
+  a.push(1400,0)
+  await drain()
+  t.mock.timers.tick(payload[7] * 100 + 110)
+  await drain()
+  for (const at of [1500,1600,1700]) a.push(at,0)
+  assert.equal((await recall).status.attitude.rollDeg, 0)
+  a.session.dispose()
+})
+
+test('late start or status polls cannot undo either tracking stop path', async () => {
+  for (const start of [true,false]) {
+    const a = setup()
+    a.push(1000,0)
+    const request = start ? {action:'start', centerX:0.5, centerY:0.5, width:0.25, height:0.2} : {action:'status'}
+    const superseded = assert.rejects(a.session.trackSubject(request, forever()), /superseded/)
+    if (start) {
+      a.accept(0, {sender:1})
+      await drain()
+    }
+    const poll = a.writes.at(-1)
+    assert.equal(poll.cmdId, 0xa5)
+    const stopped = start ? a.session.stopGimbal({stopTracking:true}, forever()) : a.session.trackSubject({action:'stop'}, forever())
+    a.accept(0, {sender:1})
+    assert.equal((await stopped).status.tracking.active, false)
+    a.accept(0, {sender:1, cmdId:poll.cmdId, seq:poll.seq, payload:Uint8Array.of(0,1,0,0)})
+    await superseded
+    assert.equal(a.session.status().tracking.active, false)
+    a.session.dispose()
+  }
+})
+
+test('pending mode changes and motion exclude one another while stop remains available', async () => {
+  const a = setup()
+  a.push(1000,0)
+  const setMode = () => a.session.gimbalSettings({mode:'fpv'}, forever())
+  const changing = setMode()
+  await assert.rejects(a.session.move(45,0,forever(),5), {code:'busy'})
+  a.accept()
+  await changing
+  const moving = assert.rejects(a.session.move(45,0,forever(),5), /motion stopped/)
+  a.accept()
+  await assert.rejects(setMode(), {code:'busy'})
+  await assert.rejects(a.session.trackSubject({action:'start'}, forever()), {code:'busy'})
+  assert.deepEqual(a.writes.map(w => w.cmdId), [0x4c, 0x14])
+  const stopped = a.session.stopGimbal({}, forever())
+  await acknowledgeBrake(a)
+  await Promise.all([moving,stopped])
+  a.session.dispose()
+})
+
+test('unachievable travel and dwell time budgets are rejected before writing', async () => {
+  const a = setup()
+  a.push(1000,20)
+  const waypoints = Array.from({length:8}, () => ({yawRelativeDeg:0,pitchDeg:0}))
+  await assert.rejects(a.session.runGimbalPath({waypoints, loops:5, dwellMs:10000}, forever()), /240/)
+  await assert.rejects(a.session.move(-240,0,forever(),5), /45/)
+  assert.deepEqual(a.writes, [])
+  assert.deepEqual(a.masks, [])
+  a.session.dispose()
+})
+
+test('acknowledged zoom and EV match the encoded camera values', async () => {
+  const a = setup()
+  const pending = a.session.cameraControl({zoom:1.25, ev:0.5}, forever())
+  a.accept(0,{sender:1})
+  await drain()
+  a.accept(0,{sender:1})
+  const {status,applied} = await pending
+  const [zoom,ev] = a.writes.map(w => w.payload)
+  assert.equal(status.cameraParams.zoom, (zoom[2] + 256 * zoom[3]) / 200)
+  assert.equal(status.cameraParams.ev, (ev[0] - 16) / 3)
+  assert.deepEqual(status.cameraParams, {zoom:1.25, ev:2/3})
+  assert.deepEqual(applied, ['zoom=1.25x','ev=+2/3'])
+  a.session.dispose()
+})
+
+test('a telemetry gap aborts the first long segment before any later movement write', async t => {
+  t.mock.timers.enable({apis:['setTimeout','setInterval']})
+  const a = setup()
+  a.push(1000,0)
+  const failed = assert.rejects(a.session.move(-90,0,forever(),5), {code:'stale'})
+  a.accept()
+  await drain()
+  a.setTime(1501)
+  t.mock.timers.tick(600)
+  await failed
+  assert.deepEqual(a.writes.map(w => w.cmdId), [0x14,0x0c])
+  await acknowledgeBrake(a)
+  t.mock.timers.tick(10000)
+  await drain()
+  assert.equal(a.writes.length,2)
+  a.session.dispose()
+})
+
+test('open-loop multi-step move tolerates real-world ~3 deg error while rejecting stalled moves', async () => {
+  const a = setup()
+  let curYaw = 0, clockMs = 1000, scale = 0.96
+  const origWrite = a.port.writeBle
+  a.port.writeBle = async (frame, sig) => {
+    await origWrite(frame, sig)
+    const f = decodeDuml(frame)
+    if (f.cmdSet === 4 && f.cmdId === 0x14) {
+      const dv = new DataView(f.payload.buffer, f.payload.byteOffset)
+      curYaw += (dv.getInt16(0, true) / 10) * scale
+      a.accept(0)
+      clockMs += 110
+      a.push(clockMs, curYaw)
+    }
+  }
+  const timer = setInterval(() => { try { clockMs += 110; a.push(clockMs, curYaw) } catch {} }, 20)
+  try {
+    a.push(clockMs, 0)
+    // 90 deg open-loop move landing at 86.4 deg (3.6 deg short, 4% error) must succeed.
+    const ok = await a.session.move(90, 0, forever(), 90)
+    assert.ok(ok.frame.attachment)
+    assert.ok(Math.abs(curYaw - 86.4) <= 0.2)
+
+    // Stalled open-loop move (-90 deg requested, only -1 deg actual) must still reject.
+    clockMs += 1200
+    a.push(clockMs, curYaw)
+    scale = 1 / 90
+    await assert.rejects(a.session.move(-90, 0, forever(), 90), { code: 'settle' })
+  } finally {
+    clearInterval(timer)
+    a.session.dispose()
+  }
 })

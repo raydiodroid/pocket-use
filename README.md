@@ -18,7 +18,7 @@ OpenPocket 让 **DJI Osmo Pocket 3** 成为 **DeepSeek Harness（DSH）**、**MC
 flowchart LR
   P3["DJI Osmo Pocket 3 (HG212)<br/>BLE GATT · RTMP 480p-1080p + 48kHz Mic · STA UDP:9004"]
   Bridge["原生硬件桥接<br/>macOS / iOS Swift · Windows WinRT/FFmpeg · Android 契约"]
-  Plugin["dsh-openpocket (纯 TS / ESM · 零运行时依赖)<br/>双层 DUML 白名单 · 状态机 · 16×9 差分 · 12 AI 工具 · MCP Server · Web 工作台"]
+  Plugin["dsh-openpocket (纯 TS / ESM · 零运行时依赖)<br/>DUML 白名单 · 状态机 · 16×9 差分 · 12 AI 工具 · MCP Server · Web 工作台"]
   Host["AI 宿主<br/>DeepSeek Harness 插件 / 标准 stdio MCP (openpocket-mcp)"]
   Ext["扩展消费端<br/>外部 SpeechProvider / 桌面宠物 / 127.0.0.1 只读流"]
 
@@ -40,7 +40,7 @@ flowchart LR
 - **机身原生 ActiveTrack 6.0 智能跟随**：直播不断流下支持在工作台取景窗点击/拖拽「框选跟随」，或由 AI 调用 `pocket_track_subject` 下发 `02/A6` 目标框、`02/A5` 状态轮询与 `02/89` 实时追踪框回传（已在 Pocket 3 `01.07.05.01` RTMP 直播态实测验证），机身端手动取消跟随后界面自动同步清除追踪框。
 - **直播态相机控参、省 Token 主动巡检与软隐私暂停**：常驻 `1.0×–4.0×` 数码变焦（`02/B8` 按 20 mm 等效焦距 `0.1 mm` 单位编码 `200..800`）与默认折叠、展开自动只读回读的高级参数区（对焦、产品展示、AE 锁、曝光 AE/M、EV、白平衡、ISO、ISO 上限、手动快门、抗频闪）；内置零均值曝光补偿 `16×9` 亮度网格差分（`pocket_compare_frames` 仅吐纯 JSON 热点，静止场景大幅节省 VLM Token）与保持连接的「隐私暂停」。
 - **多路音频、本机只读流与跨会话生态扩展**：默认启用跨会话共享（`sessionScope: shared`），不内置 STT/TTS，通过 `ctx.openpocket` 运行时扩展（`setSpeechProvider`、`notifyExternalPlayback`、`onVideoFrame`、`setInputMode`、`setWatch`）与 `openpocket/audio-input` 事件对接外部语音服务或宠物插件；工作台固定使用 Pocket 3 机身麦，DSH 宿主可独立选择输入源。工作台可按需在 `127.0.0.1` 暴露只读 `/video/mjpeg`、`/snapshot.jpg`、`/audio/wav`、`/audio/pcm`。
-- **双层安全与隐私边界**：所有设备写入经 TypeScript 与原生桥接双层白名单校验；仅在用户勾选且起播成功后，才将本次 Wi-Fi 凭据存入 Apple 钥匙串或 Windows 凭据管理器。密码不回传网页也不进诊断日志；本机调试入口默认关闭，开启后仅签发 `0600` 权限、30 分钟自动撤销的回环租约。
+- **设备写入与隐私边界**　TypeScript 校验设备指令。Apple 桥独立复核指令，Windows 适配器复用同一套规则，原生进程负责传输检查。仅在用户勾选且起播成功后，才将本次 Wi-Fi 凭据存入 Apple 钥匙串或 Windows 凭据管理器。密码不回传网页也不进诊断日志；本机调试入口默认关闭，开启后仅签发 `0600` 权限、30 分钟自动撤销的回环租约。
 
 ---
 
@@ -68,7 +68,7 @@ flowchart LR
 sh tools/openpocket-mac-gui.sh
 ```
 
-脚本会编译 Apple 原生助手 `openpocket-mac`（默认输出至 `~/.local/share/openpocket/bin/openpocket-mac`）、构建 `dsh-openpocket`，并在终端打印一次性本机回环地址（`127.0.0.1` 随机端口 + 64 位十六进制随机路径）。后续可直接启动：
+脚本会编译 Apple 原生助手 `openpocket-mac`（默认输出至 `~/.local/share/openpocket/bin/openpocket-mac`）、构建 `dsh-openpocket`，并在终端打印本次服务运行期间有效的本机回环地址（`127.0.0.1` 随机端口 + 64 位十六进制随机路径）。后续可直接启动：
 
 ```sh
 node dsh-openpocket/bin/openpocket-console.mjs
@@ -90,7 +90,7 @@ node dsh-openpocket/bin/openpocket-console.mjs
 
 ### 方式三：作为零依赖 MCP Server 接入 Antigravity / Codex / Claude Code / Cursor
 
-不依赖 DSH，直接通过标准 stdio MCP 协议暴露全部 12 个 `pocket_*` 工具（含直接返回标准 MCP `image/jpeg` 图像块）及本机控制台入口 `pocket_console`：
+从源码运行时，先在仓库根目录执行 `(cd dsh-openpocket && node build.mjs)`。发行包已包含 `lib/`，解包后可直接使用 `package/bin/openpocket-mcp.mjs`。配置文件中的路径应替换为本机入口的绝对路径。
 
 ```json
 {
@@ -104,8 +104,8 @@ node dsh-openpocket/bin/openpocket-console.mjs
 ```
 
 - **macOS**：自动使用已编译的 `~/.local/share/openpocket/bin/openpocket-mac`（也可用 `--helper /abs/path` 指定）。
-- **Windows**：若本机已安装 DSH OpenPocket 插件，会自动只读复用 `~/.dsh/profiles/desktop/cordis.patch.yml` 中的 `windowsPaths`，也可通过 `--windows-paths /abs/path.json` 或 `--python/--worker/--ble/--ffmpeg` 显式传入。
-- 启动后可让 AI 调用 `pocket_console` 获取一次性本机浏览器控制台链接（或启动参数加 `--open` 自动打开）完成蓝牙配对、连接与隐私暂停；所有诊断日志仅输出到 `stderr`，不污染 MCP `stdout`。
+- **Windows**　请同时升级本次插件与 Windows 桥。默认从 `~/.dsh/profiles/desktop/cordis.patch.yml` 中读取唯一可识别的 OpenPocket `windowsPaths` 配置。多个实例或自定义 YAML 结构请用 `--windows-paths /abs/path.json` 或分别指定 `--python`、`--worker`、`--ble`、`--ffmpeg`。
+- 调用 `pocket_console` 可按需获取本机控制台链接，macOS 也可用 `--open`。该地址在服务运行期间可重复使用，拥有面板操作权限，请勿分享。关闭 MCP 服务后地址失效。标准输入关闭会取消设备任务，每条 JSON-RPC 消息须以换行结束。
 
 详细连接向导、热点排查与错误码说明见 [Mac 图形控制台快速上手](docs/MAC_GUI_QUICKSTART.md)。其他平台接入见 [桌面与远程桥接](docs/DESKTOP_DSH_BRIDGE.md)、[iOS Fish Pocket 集成](docs/IOS_FISH_POCKET_INTEGRATION.md) 与 [Android DSH Go 桥接](docs/ANDROID_DSH_GO_BRIDGE.md)。
 
@@ -133,7 +133,7 @@ node dsh-openpocket/bin/openpocket-console.mjs
 ## 设计与操作边界
 
 - **机身屏显与 USB 边界**：已在实机（`HG212 / 01.07.05.01`）完成 `2ca3:0020`（USB IF4 + RNDIS）与 `2ca3:0023`（USB Webcam）纯只读核验，确认未越狱零售固件不存在自定义屏幕 OSD/GUI 注入入口或隐藏调试 Shell。所有表情、卡片、字幕与交互界面均收敛于宿主侧（详见 [USB 与机身屏显边界实测](docs/USB_AND_DISPLAY_BOUNDARY.md)）。
-- **推流核验与延迟上界**：相机 IPv4 留空时，工作台自动校验并回填本次推流来源。手填地址时只接受指定来源。未标定延迟上界时允许实时预览，但依赖「转稳后采集新帧」的工具会等待可验证的时间证据并可能超时。
+- **推流核验与延迟上界**：相机 IPv4 留空时，工作台自动校验并回填本次推流来源。手填地址时只接受指定来源。控制台高级选项默认预填 Pocket 3 5 GHz STA 实测保守延迟上界 `600 ms`（720p 解码落稳 ≤ 159 ms、1080p ≤ 244 ms），可按实际网络调大或清空。清空或通过接口省略 `maximumDelayMs` 导致 `pocket_status.canConfirmPostMotionFrame` 为 `false` 时，仍可预览和手动控制，`pocket_move_gimbal` 会在发令前拒绝请求，手动移动后取景与主动观察也需填回实测延迟上界后重连。
 - **隐私与停播顺序**：隐私暂停会立即丢弃排队媒体，停播先关闭宿主媒体分发再等待相机应答；纯回中仅核对姿态，配置独立视觉服务时仅在需要画面时调用。
 - **会话作用域**：默认 `sessionScope: shared` 允许跨会话转交面板控制（原会话仍接收主动观察和模型回复）；需要严格单会话隔离时可配置 `sessionScope: bound`。
 - **源码与安装包边界**：插件 `.tgz` 安装包不含仓库测试与构建脚本，请在完整仓库执行离线验证；现场验收顺序见 [交付与现场验收](docs/OPENPOCKET_DELIVERY.md#验收顺序)。
@@ -181,7 +181,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tools/check_openpocket_docs.py
 ```
 
-已有 TypeScript 编译器时，可额外运行严格类型检查（插件构建与运行本身无需 `tsc`）：
+发布前使用本机已有的 TypeScript 编译器执行严格检查。普通构建和插件运行无需 `tsc`。
 
 ```sh
 (cd dsh-openpocket && tsc --noEmit)

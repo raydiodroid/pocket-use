@@ -389,7 +389,7 @@ test('sessionScope shared allows pet/voice/other sessions to access pocket_* and
   await host.dispose()
 })
 
-test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync readback, guard captureMode, and run gimbal paths', async () => {
+test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync readback, guard captureMode, and run gimbal paths', async t => {
   const selection = { deviceId: 'dev-1', localAddress: '192.168.2.2' }
   const b64 = bytes => Buffer.from(bytes).toString('base64')
 
@@ -500,7 +500,7 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
   // and photo/record actions emit clear confirmation notes.
   const tuned = await session.cameraControl({ zoom: 2.5, ev: -0.7, whiteBalance: 5600, exposureMode: 'auto', action: 'photo' }, forever())
   assert.equal(tuned.status.cameraParams.zoom, 2.5)
-  assert.equal(tuned.status.cameraParams.ev, -0.7)
+  assert.equal(tuned.status.cameraParams.ev, -2/3)
   assert.equal(tuned.status.cameraParams.whiteBalance, 5600)
   assert.equal(tuned.status.cameraParams.exposureMode, 'auto')
   assert.ok(tuned.notes.some(n => /02\/01 shutter ACK 0x00/.test(n)))
@@ -517,6 +517,11 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
   // look() attaches current attitude alongside the frame.
   const frameWithPose = await session.look('stable', forever())
   assert.deepEqual(frameWithPose.attitude, { yawRelativeDeg: 10, pitchDeg: 0, rollDeg: 0, limitAxes: [] })
+  const telemetry = setInterval(() => {
+    nowMs += 100
+    bleHandler(attitudeFrame(++poseSeq, yaw, pitch), 'FFF4', { epoch: 'e2', atMs: nowMs })
+  }, 50)
+  t.after(() => clearInterval(telemetry))
   const patrol = await session.runGimbalPath({ presets: ['A', 'B'], speedDegPerSec: 60, dwellMs: 10, loops: 1 }, forever())
   assert.equal(patrol.visited, 2)
   assert.equal(patrol.loopsCompleted, 1)

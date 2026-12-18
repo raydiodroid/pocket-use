@@ -186,14 +186,15 @@ func allowed(_ f: Frame, receiverAddress: String) -> Bool {
             || (p.count == 4 && p[0] == 0 && p[1] == 5 && p[2] == 1 && [0,1,2].contains(p[3]))
         case (4, 0x040c):
             guard p.count == 8, p[7] == 0 else { return false }
-            let roll = Int(Int16(bitPattern: UInt16(u16(p, at: 0))))
-            let yaw = Int(Int16(bitPattern: UInt16(u16(p, at: 2))))
+            let yaw = Int(Int16(bitPattern: UInt16(u16(p, at: 0))))
+            let roll = Int(Int16(bitPattern: UInt16(u16(p, at: 2))))
             let pitch = Int(Int16(bitPattern: UInt16(u16(p, at: 4))))
             if p[6] == 0 { return roll == 0 && yaw == 0 && pitch == 0 }
             guard p[6] == 0xc1 else { return false }
-            return (roll != 0 || yaw != 0 || pitch != 0)
-                && abs(roll) <= 900 && abs(yaw) <= 900 && abs(pitch) <= 900
-                && (roll * roll + yaw * yaw + pitch * pitch) <= 810_000
+            // Same calibrated vector limit as edge-policy.ts, 21.6 units per degree/s.
+            let limit = 120 * 216 / 10
+            let squaredSpeed = roll * roll + yaw * yaw + pitch * pitch
+            return squaredSpeed > 0 && squaredSpeed <= limit * limit
         case (4, 0x0414):
             guard p.count == 8 else { return false }
             let rollIgnored = p[6] == 4 && p[2] == 0 && p[3] == 0
@@ -203,8 +204,8 @@ func allowed(_ f: Frame, receiverAddress: String) -> Bool {
             let roll = Int(Int16(bitPattern: UInt16(u16(p,at:2))))
             let pitch = Int(Int16(bitPattern: UInt16(u16(p,at:4))))
             let dist = sqrt(Double(yaw * yaw + pitch * pitch + roll * roll))
-            // Hard bounds: 5..90 deg/s angular rate and >=0.2s (2 ticks) minimum motor duration.
-            let minTicks = max(2, Int(ceil(dist / 90)))
+            // Tenths of a degree per 100 ms tick, with a two-tick minimum.
+            let minTicks = max(2, Int(ceil(dist / 120)))
             let maxTicks = min(255, max(5, Int(ceil(dist / 5))))
             return abs(yaw) <= 450 && abs(pitch) <= 300 && abs(roll) <= 300 && (yaw != 0 || pitch != 0 || roll != 0)
                 && (minTicks...maxTicks).contains(Int(p[7]))

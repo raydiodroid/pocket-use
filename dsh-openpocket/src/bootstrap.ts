@@ -47,31 +47,37 @@ function service<K extends 'llm' | 'credentials'>(ctx: ConsoleContext, key: K): 
 }
 
 function sessionOptions(ctx: ConsoleContext, agent: Agent, host: Host, config: PlatformConfig): ConsoleOptions {
-  let images: Route | undefined
-  let probingKey = ''
+  let sessionSignal: AbortSignal | undefined
+  let probe: { key: string; images: boolean; retryAt: number } | undefined
   const probeRoute = async (route: Route, signal: AbortSignal) => {
     const key = `${route.provider}\0${route.model}`
-    probingKey = key
+    const current = { key, images: false, retryAt: Infinity }
+    probe = current
     signal.throwIfAborted()
     try {
       const llm = service(ctx, 'llm')
       if (!llm) {
+        current.retryAt = performance.now() + 5000
         host.diagnostics?.record('info', 'session', 'model.capabilities', { hasRoute: false, hasLlm: false, acceptsImages: false })
         return
       }
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(1200)])
       const info = await untilAbort(llm.resolveModelInfo(route.provider, route.model, bounded), bounded)
-      if (probingKey !== key) return
-      const ok = info.provider === route.provider && info.id === route.model && !!info.inputModalities?.includes('image')
-      images = ok ? { provider: route.provider, model: route.model } : undefined
-      host.diagnostics?.record('info', 'session', 'model.capabilities', {hasRoute:true, hasLlm:true, acceptsImages:ok})
-    } catch { signal.throwIfAborted() }
+      if (probe !== current) return
+      const matches = info.provider === route.provider && info.id === route.model
+      if (!matches) current.retryAt = performance.now() + 5000
+      current.images = matches && !!info.inputModalities?.includes('image')
+      host.diagnostics?.record('info', 'session', 'model.capabilities', {hasRoute:true, hasLlm:true, acceptsImages:current.images})
+    } catch {
+      signal.throwIfAborted()
+      current.retryAt = performance.now() + 5000
+    }
   }
   return {
     ...config, sessionId: agent.id,
     async prepareSession(signal) {
-      images = undefined
-      probingKey = ''
+      sessionSignal = signal
+      probe = undefined
       signal.throwIfAborted()
       const route = agent.model?.current()
       if (!route) {
@@ -84,13 +90,11 @@ function sessionOptions(ctx: ConsoleContext, agent: Agent, host: Host, config: P
     acceptsImages() {
       try {
         const current = agent.model?.current()
-        if (!current) return false
-        if (images && current.provider === images.provider && current.model === images.model) return true
+        if (!sessionSignal || sessionSignal.aborted) return false
+        if (!current) { probe = undefined; return false }
         const key = `${current.provider}\0${current.model}`
-        if (probingKey && probingKey !== key) {
-          images = undefined
-          void probeRoute(current, new AbortController().signal).catch(() => {})
-        }
+        if (probe?.key === key && performance.now() < probe.retryAt) return probe.images
+        void probeRoute(current, sessionSignal).catch(() => {})
         return false
       } catch { return false }
     },

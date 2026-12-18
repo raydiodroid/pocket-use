@@ -1,5 +1,7 @@
 """Rebuild and pack only isolated, allowlisted source copies. Never use the installed plugin."""
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,10 +14,23 @@ import unittest
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
+import check_openpocket_docs
 import package_openpocket as release
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_docs_reject_local_targets_excluded_from_source(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            document = root/'README.md'
+            document.write_text('[verification](outputs/result.md)')
+            (root/'outputs').mkdir()
+            (root/'outputs/result.md').touch()
+            sources = {'README.md'}
+            self.assertFalse(check_openpocket_docs.audit(root, [document], sources))
+            sources.add('outputs/result.md')
+            self.assertTrue(check_openpocket_docs.audit(root, [document], sources))
+
     def test_allowlist_matches_private_manifest(self):
         manifest = json.loads(release.checked(release.PLUGIN, 'package.json'))
         self.assertIs(manifest['private'], True)

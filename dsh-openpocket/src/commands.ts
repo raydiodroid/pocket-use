@@ -411,6 +411,17 @@ export function steerVelocityPlan(
   }
 }
 
+/** Return the integer camera setting so the ACK cache can reflect the encoded value. */
+export function exposureSteps(ev: number): number {
+  if (!Number.isFinite(ev) || ev < -3 || ev > 3) throw new Error('Expected EV in [-3.0, +3.0]')
+  return Math.round(ev * 3) || 0
+}
+
+export function zoomPosition(zoom: number): number {
+  if (!Number.isFinite(zoom) || zoom < 1 || zoom > 4) throw new Error('Expected zoom in [1.0, 4.0]')
+  return Math.round(zoom * 200)
+}
+
 export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array {
   if (!Object.hasOwn(commandRegistry, command.kind)) throw new Error('Unregistered DUML command')
   let payload: Uint8Array
@@ -550,9 +561,8 @@ export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array 
       break
     }
     case 'ev': {
-      if (!Number.isFinite(command.ev) || command.ev < -3 || command.ev > 3) throw new Error('Expected EV in [-3.0, +3.0]')
       // 0x07 = -3.0 EV, 0x10 (16) = 0.0 EV, 0x19 (25) = +3.0 EV (1/3 EV per step).
-      const code = Math.max(0x07, Math.min(0x19, 16 + Math.round(command.ev * 3)))
+      const code = 16 + exposureSteps(command.ev)
       payload = Uint8Array.of(code)
       break
     }
@@ -562,9 +572,8 @@ export function buildCommand(command: ApprovedCommand, seq: number): Uint8Array 
       break
     }
     case 'digitalZoom': {
-      if (!Number.isFinite(command.zoom) || command.zoom < 1 || command.zoom > 4) throw new Error('Expected zoom in [1.0, 4.0]')
       // Pocket 3 02/B8 (0A 4E + u16le) encodes 35mm-eq focal length in 0.1 mm units (20.0 mm = 200 = 1.0x .. 80.0 mm = 800 = 4.0x).
-      const pos = Math.round(command.zoom * 200)
+      const pos = zoomPosition(command.zoom)
       payload = Uint8Array.of(0x0a, 0x4e, pos & 0xff, (pos >> 8) & 0xff)
       break
     }

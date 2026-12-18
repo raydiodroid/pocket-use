@@ -883,7 +883,9 @@ function renderParameters(params = {}) {
   for (const [key, id] of Object.entries(cameraSelects)) {
     const field = byId(id)
     if (!field) continue
-    const value = String(params[key] ?? initialSelectValues.get(id) ?? '')
+    const value = key === 'ev' && Number.isFinite(params.ev)
+      ? String(Math.round(params.ev * 10) / 10)
+      : String(params[key] ?? initialSelectValues.get(id) ?? '')
     if (field.value === value) continue
     if (params[key] != null && field.options && !Array.from(field.options).some(o => o.value === value)) {
       const option = document.createElement('option')

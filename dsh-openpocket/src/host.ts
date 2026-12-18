@@ -127,6 +127,9 @@ class Pictures {
     if (!this.latest?.lumaGrid?.length) return null
     return { grid: this.latest.lumaGrid.slice(), atMs: this.latest.received.atMs }
   }
+  get hasCaptureBound() {
+    return this.latest && Number.isFinite(this.latest.captureEarliestMs)
+  }
   clear() {
     this.latest = undefined
     this.changes.enable(true)
@@ -433,6 +436,12 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           return {signal, check, attach}
         }
         const route = apDirect ? 'sta' : (gui?.controlRoute ?? config.controlRoute ?? 'ble')
+        const canConfirmPostMotionFrame = () => pictures.hasCaptureBound ?? (gui && gui.frameDelayMs !== undefined)
+        function selectPictures(view: 'stable'|'recent', after: number|null, caller: AbortSignal) {
+          if (after !== null && canConfirmPostMotionFrame() === false)
+            throw Error('无法验证运动后的新画面。请标定接收延迟上界后重新连接，勿重复移动。')
+          return pictures.select(view,after,bridge.lifecycle,caller)
+        }
         const prepare = async (frames: readonly VideoFrame[],s:AbortSignal) => {
           const result = await prepareVisionInput(frames,platform.acceptsImages(owner.id), vision?.endpoint ?? null, vision?.caption, s)
           if(result.kind==='unavailable') { report(result.message);throw new Error(result.message) }
@@ -474,7 +483,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           reclaim: count=>conversation.reclaim(count),
           async image(view,after,caller) {
             const {signal, check, attach} = beginImageOperation(caller)
-            const selected=await pictures.select(view,after,bridge.lifecycle,signal)
+            const selected=await selectPictures(view,after,signal)
             const result=await prepare(selected,signal)
             let jpeg=selected[selected.length-1].jpeg
             let sequence: Observation['sequence']
@@ -497,7 +506,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             const {signal, check, attach} = beginImageOperation(caller)
             const crop = platform.cropImage ?? bridge.display.cropImage
             if (!crop) throw new Error('当前平台桥不支持局部放大裁剪。')
-            const selected=await pictures.select('stable',after,bridge.lifecycle,signal)
+            const selected=await selectPictures('stable',after,signal)
             const latest=selected[selected.length-1]
             check()
             const croppedBytes = await untilAbort(crop(latest.jpeg, region, signal), signal)
@@ -529,6 +538,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           isPrivacyPaused: () => privacyPaused,
           setPrivacyPaused: applyPrivacyPause,
           status:()=>({ble,rtmp:'streaming',control:route,activeInputs:[],dsh:'registered',modelLink:platform.modelLink?.(owner.id)??'unknown',
+            canConfirmPostMotionFrame:canConfirmPostMotionFrame(),
             model:platform.acceptsImages(owner.id)?'image':vision?'vl-fallback':'text',
             attitude:null,batteryPercent:null,temperatureC:null,overheat:null}),
           attitudeChanged:gui ? attitude=>{

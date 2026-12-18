@@ -14,13 +14,15 @@
 
 在 OpenPocket 仓库根目录运行 `sh tools/openpocket-mac-gui.sh --build-only` 编译 Apple 原生助手（默认路径 `~/.local/share/openpocket/bin/openpocket-mac`）。在官方 Mac DSH 的插件管理页导入核验过的 `dsh-openpocket-1.0.0.tgz` 并启用。
 
+源码用户先在当前目录执行 `node build.mjs`。MCP 的 `pocket_console` 链接在本次服务期间可重复使用，请勿分享。
+
 在对话中输入 `/pocket`，或在原生右侧栏 Guide 点击 **OpenPocket** 卡片启动面板；关闭标签或 `/pocket close` 自动释放会话。也可直接运行 `node bin/openpocket-console.mjs` 启动独立本机控制台，或运行 `node bin/openpocket-mcp.mjs` 启动零依赖标准 stdio MCP Server（向 Antigravity / Codex / Claude Code / Cursor 暴露全部 12 个 `pocket_*` 工具与 `pocket_console`）。完整仓库中的操作说明见 `docs/MAC_GUI_QUICKSTART.md`。安装包不含 Mac 助手和仓库文档。
 
 ## Windows 桌面 DSH
 
 导入同一 tgz 后，用 `/pocket` 或 Guide 卡片打开侧栏。设备接入还需完整解压 `WindowsOpenPocketBridge-1.0.0-src.zip` 并用 Windows SDK 编译 `OpenPocketBLE.exe`。按源码包中的 `desktop/windows/README.md` 配置 `windowsPaths`，提供 Python、worker.py、WinRT 助手和 FFmpeg 的本机绝对路径。缺少关键桥文件时仍可打开面板，扫描和连接保持关闭。
 
-Windows 使用 STA 模式。本机可选择已保存的 Wi-Fi 名称，也可手填。首次需要手动输入密码，插件不会读取 Windows 保存的 WLAN 密码。勾选「记住此次 Wi-Fi」后，起播成功时保存到 Windows 凭据管理器。点击「清除已保存的 Wi-Fi」即可移除该记录。相机推流 IPv4 留空时工作台自动校验并回填本次推流来源，也可手填固定地址。
+插件与 Windows 桥须配套更新。Windows 使用 STA 模式。本机可选择已保存的 Wi-Fi 名称，也可手填。首次需要手动输入密码，插件不会读取 Windows 保存的 WLAN 密码。勾选「记住此次 Wi-Fi」后，起播成功时保存到 Windows 凭据管理器。点击「清除已保存的 Wi-Fi」即可移除该记录。相机推流 IPv4 留空时工作台自动校验并回填本次推流来源，也可手填固定地址。
 
 ## 离线构建与测试
 
@@ -44,6 +46,8 @@ node --test test/*.test.mjs
 在 STA 模式下，码率菜单的第一项为「自适应」，固定目标精简为 6 档真机实测可稳跑满帧的档位（`1 / 1.5 / 2 / 3 / 4 / 6 Mbps`）。切换分辨率时，480p、720p 和 1080p 的工作台建议值分别为 `1.5`、`3` 和 `4 Mbps`，默认 `720p · 30 fps · 3 Mbps`。底层协议 API 仍支持程序指定 `1000–20000 kbps`，但 5 GHz STA 真机实测吞吐上限约 `10.5 Mbps`、`8 Mbps` 及以上可能掉帧，因此不再在界面菜单暴露。AP 直连时工作台不发送 RTMP 码率、帧率和录卡选项。
 
 ## 注册的 12 个 AI 工具
+
+`pocket_status.canConfirmPostMotionFrame` 为 `false` 时，`pocket_move_gimbal` 会在移动前拒绝请求。手动控制与预览仍可用。需要移动后取景或主动观察时，请标定接收延迟上界并重新连接。
 
 | 工具名 | 能力说明 |
 |---|---|

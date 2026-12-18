@@ -158,7 +158,7 @@ import ImageIO
         let idCrc = checksum(idReply[...],initial:0x3692,polynomial:0x8408)
         idReply += [UInt8(truncatingIfNeeded:idCrc),UInt8(idCrc>>8)]
         precondition(Frame(idReply).map { allowed($0, receiverAddress: address) } == true)
-        // Verify 04/4C FE 09 bidirectional 180° flip and manual steer 04/14 rate ceiling (<= 25 deg/s).
+        // Verify 04/4C FE 09 bidirectional 180° flip and manual steer rate limits.
         func gimbalFrame(_ cmdId:UInt8,_ payload:[UInt8]) -> Frame {
             var d:[UInt8] = [0x55, UInt8(13+payload.count), 4]
             d.append(UInt8(checksum(d[...],initial:0x77,polynomial:0x8c)))
@@ -172,15 +172,19 @@ import ImageIO
         precondition(allowed(gimbalFrame(0x4c,[0xfe,0x05]), receiverAddress: address))
         precondition(allowed(gimbalFrame(0x4c,[0xfe,0x08]), receiverAddress: address))
         precondition(!allowed(gimbalFrame(0x4c,[0xfe,0x0a]), receiverAddress: address))
-        // Verify 04/0C timed velocity sweep (0xc1 active <=90 deg/s combined, 0x00 zero stop) and rejections.
+        // 04/0C active vector <= 2592 units (120 deg/s), or a disabled zero stop.
         precondition(allowed(gimbalFrame(0x0c,[0x32,0,0x2c,0x01,0,0,0xc1,0]), receiverAddress: address))
         precondition(allowed(gimbalFrame(0x0c,[0,0,0,0,0,0,0,0]), receiverAddress: address))
-        precondition(!allowed(gimbalFrame(0x0c,[0,0,0x84,0x03,0x84,0x03,0xc1,0]), receiverAddress: address))
-        // Verify 04/14 expanded single-step bounds (±45° yaw, ±30° pitch/roll), 3-axis flags=0, and 5..90 deg/s.
+        precondition(allowed(gimbalFrame(0x0c,[0x20,0x0a,0,0,0,0,0xc1,0]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x0c,[0x21,0x0a,0,0,0,0,0xc1,0]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x0c,[0x20,0x0a,1,0,0,0,0xc1,0]), receiverAddress: address))
+        // 04/14 single-step bounds (±45° yaw, ±30° pitch/roll), 3-axis flags=0, and 5..120 deg/s.
+        precondition(allowed(gimbalFrame(0x14,[0xc2,0x01,0,0,0,0,4,4]), receiverAddress: address))
+        precondition(!allowed(gimbalFrame(0x14,[0xc2,0x01,0,0,0,0,4,3]), receiverAddress: address))
         precondition(allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,2]), receiverAddress: address))
         precondition(allowed(gimbalFrame(0x14,[0xc2,0x01,0xc8,0,0x2c,0x01,0,10]), receiverAddress: address))
         precondition(allowed(gimbalFrame(0x14,[0x96,0,0,0,0,0,4,30]), receiverAddress: address))
-        // 46° yaw, 45° in 0.1s (450°/s), 45°+30° in 0.2s (>90°/s), 5° in 0.1s (<0.2s floor),
+        // 46° yaw, 45° in 0.1s (450°/s), 45°+30° in 0.2s (>120°/s), 5° in 0.1s (<0.2s floor),
         // non-zero roll with flags=4, and 10° in 2.1s (<5°/s) are all rejected.
         precondition(!allowed(gimbalFrame(0x14,[0xcc,0x01,0,0,0,0,4,10]), receiverAddress: address))
         precondition(!allowed(gimbalFrame(0x14,[0xc2,0x01,0,0,0,0,4,1]), receiverAddress: address))
@@ -438,6 +442,7 @@ import ImageIO
         let fd = FileHandle(fileDescriptor:bound.nodeFD,closeOnDealloc:false)
         let ready = try rpc(fd,["v":1,"kind":"auth","token":bound.token])
         precondition(ready["clockProbe"] as? Bool == true)
+        precondition(ready["motionPolicy"] as? Int == 2)
         let probe=UUID().uuidString
         let pong=try rpc(fd,["v":1,"kind":"ping","probe":probe,"epoch":ready["epoch"]!,
             "expires":Int64(Date().timeIntervalSince1970*1000)+5000])
@@ -468,8 +473,13 @@ import ImageIO
             let devData = Data(String(cString: devPtr).utf8)
             let devObj = try JSONSerialization.jsonObject(with: devData) as! [String: Any]
             let devFD = Int32(devObj["fd"] as! Int)
-            defer { Darwin.close(devFD) }
             precondition(devFD >= 0 && devObj["localAddress"] as? String == "172.20.10.1")
+            precondition(FishPocketSelection.shared.currentStatus.active)
+            Darwin.close(devFD)
+            let deadline = DispatchTime.now() + .seconds(2)
+            while FishPocketSelection.shared.currentStatus.active && DispatchTime.now() < deadline { usleep(1000) }
+            precondition(!FishPocketSelection.shared.currentStatus.active)
+            try FishPocketSelection.shared.select(deviceID:cameraID.uuidString, address:"172.20.10.1")
         } else {
             preconditionFailure("openpocketOpenDevice failed")
         }

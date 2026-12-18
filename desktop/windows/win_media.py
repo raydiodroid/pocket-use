@@ -1,6 +1,7 @@
 """Decode a verified publisher in memory using an operator-selected local FFmpeg executable."""
 import argparse
 import base64
+from collections import OrderedDict
 import ctypes
 import sys
 import io
@@ -11,8 +12,14 @@ import subprocess
 import threading
 import time
 
-from gate0_rtmp_wire import Publisher
+from gate0_rtmp_wire import ChunkReader, Publisher
 from hg212_rtmp_monitor import private_address
+
+
+# FFmpeg may unwrap the last minute of the 32-bit FLV clock into negative
+# timestamps. Matroska cluster time is unsigned and block offsets are signed
+# 16-bit milliseconds. Shift only the muxed timeline so even -60 s fits.
+MUX_SHIFT_SECONDS = 60
 
 
 def clock_ms():
@@ -115,10 +122,14 @@ class MediaDecoder:
             '-c:a','pcm_s16le','-ar','48000','-ac','2','-enc_time_base:v','1:1000',
             '-fps_mode:v','passthrough','-threads','1',
             '-allow_raw_vfw','1','-live','1','-max_interleave_delta','20000','-cluster_time_limit','1',
+            '-avoid_negative_ts','disabled','-output_ts_offset',str(MUX_SHIFT_SECONDS),
             '-flush_packets','1','-f','matroska','pipe:1']
 
-    def __init__(self, executable, emit, maximum_delay=None):
+    def __init__(self, executable, emit, maximum_delay=None, *, input_clock=None):
         self.emit, self.delay = emit, maximum_delay
+        self.input_clock = input_clock or clock_ms
+        self.arrivals = {8: OrderedDict(), 9: OrderedDict()}
+        self.lock = threading.Lock()
         self.failed = threading.Event()
         self.proc = subprocess.Popen(self.command(executable), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL)
@@ -141,15 +152,29 @@ class MediaDecoder:
         except (OSError, ValueError):
             self.failed.set()
 
+    def source_time(self, kind, pts):
+        # -copyts preserves video PTS. AAC decoded at 48 kHz can round either
+        # way by 1 ms when remuxed. Prefer the earliest receipt on ambiguity.
+        stamps = (pts-1, pts, pts+1) if kind == 8 else (pts,)
+        with self.lock:
+            times = self.arrivals[kind]
+            keys = (stamp & 0xffffffff for stamp in stamps)
+            return min((times[key] for key in keys if key in times), default=None)
+
     def read(self):
         frames = {}
         try:
             with self.proc.stdout as stream:
                 for track, stamp, data in decoded_blocks(stream):
+                    stamp -= MUX_SHIFT_SECONDS * 1000
                     if track == 3:
                         if not data or len(data)%4 or len(data)>192000:
                             raise ValueError('Invalid PCM')
-                        self.emit('camera', dict(ptsMs=stamp, pcm=b64(data), sampleRateHz=48000, channels=2))
+                        received = self.source_time(8, stamp)
+                        if received is None:
+                            self.emit('lifecycle', dict(type='mediaGap', stream='camera_mic', dropped=1))
+                            continue
+                        self.emit('camera', dict(ptsMs=stamp, sourceAtMs=received, pcm=b64(data), sampleRateHz=48000, channels=2))
                     else:
                         if ((track == 1 and (len(data)>1048576 or not data.startswith(b'\xff\xd8') or not data.endswith(b'\xff\xd9')))
                                 or (track == 2 and len(data)!=144)):
@@ -160,8 +185,12 @@ class MediaDecoder:
                         pair[track] = data
                         if len(pair)==2:
                             frames.pop(stamp)
-                            lower = clock_ms()-self.delay if self.delay else None
-                            self.emit('frame', dict(ptsMs=stamp, captureEarliestMs=lower, jpeg=b64(pair[1]), lumaGrid=b64(pair[2])))
+                            received = self.source_time(9, stamp)
+                            if received is None:
+                                continue
+                            lower = received-self.delay if self.delay else None
+                            self.emit('frame', dict(ptsMs=stamp, sourceAtMs=received, captureEarliestMs=lower,
+                                                    jpeg=b64(pair[1]), lumaGrid=b64(pair[2])))
         except (OSError, EOFError, ValueError):
             self.failed.set()
 
@@ -172,6 +201,16 @@ class MediaDecoder:
                 raise ValueError('Expected camera AAC-LC at 48 kHz')
         if self.failed.is_set():
             raise ValueError('Decoder failed')
+        if len(body) >= 2 and body[1] == 1:
+            # Index only media, not codec configuration. Keep a bounded
+            # history since FFmpeg may skip frames or reorder AVC pictures.
+            pts = stamp + (int.from_bytes(body[2:5], 'big', signed=True) if kind == 9 else 0)
+            received = self.input_clock()
+            with self.lock:
+                times = self.arrivals[kind]
+                times.setdefault(pts & 0xffffffff, received)
+                if len(times) > 512:
+                    times.popitem(last=False)
         self.inbox.put((kind,stamp,body), timeout=1)
 
     def close(self):
@@ -193,6 +232,7 @@ class BufferedPeer:
     def __init__(self, client):
         self.client = client
         self.pending = io.BytesIO()
+        self.received_ms = None
         self.closed = False
 
     def recv(self, n):
@@ -205,6 +245,7 @@ class BufferedPeer:
         # wait for a full buffer. Publisher still counts only consumed bytes
         # for ACKs and retains its timeouts, size checks and handshake.
         self.pending = io.BytesIO(self.client.recv(65536))
+        self.received_ms = clock_ms()
         return self.pending.read(n)
 
     def sendall(self, data):
@@ -270,8 +311,13 @@ class WindowsMedia:
                     except OSError:
                         pass
                     client.settimeout(1)
-                    self.reader = BufferedPeer(client)
-                    self.publisher = Publisher(self.reader, lambda: MediaDecoder(self.codec,self.emit,self.delay))
+                    # Preserve the first TCP read of each tag across read-ahead,
+                    # chunk interleaving, decoder backpressure and the output pipe.
+                    self.reader = reader = BufferedPeer(client)
+                    chunks = ChunkReader(input_clock=lambda: reader.received_ms)
+                    self.publisher = Publisher(reader, lambda: MediaDecoder(
+                        self.codec, self.emit, self.delay, input_clock=lambda: chunks.received_ms),
+                        session_seconds=None, chunk_reader=chunks)
                     publisher = self.publisher
                     claimed = True
                     s.close()

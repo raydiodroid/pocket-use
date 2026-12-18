@@ -32,9 +32,55 @@ test('Windows cold QPC worker is sampled again over its existing private clock c
       assert.ok(port.now()>=local+1000 && port.now()<=local+1002)
       assert.ok(port.controlNow()<=local+1000)
       port.close()
-    }else await assert.rejects(opening)
+    }else await assert.rejects(opening,{code:'WINDOWS_WORKER_START',message:/升级/})
     assert.deepEqual(ops,['clock','clock']);assert.equal(killed,true)
   }
+})
+
+test('Windows privacy uses first input time and keeps decoded samples from one TCP read distinct',async t=>{
+  let now=500
+  t.mock.method(performance,'now',()=>now)
+  const worker=new EventEmitter(), received=[]
+  worker.stdout=new PassThrough()
+  worker.kill=()=>{}
+  const send=msg=>worker.stdout.write(JSON.stringify(msg)+'\n')
+  worker.stdin=new Writable({write(chunk,_encoding,done){
+    const {id,op}=JSON.parse(chunk)
+    send({id,ok:true,value:op==='clock'?now:true})
+    done()
+  }})
+  const port=await openWindowsPort({...selected,maximumDelayMs:100},{media:()=>worker},signal())
+  t.after(()=>port.close())
+  port.onEvent(e=>received.push([e.name,e.atMs]))
+  const pause=privacyPaused=>port.request('display.update',{view:{privacyPaused}},signal())
+  const frame=sourceAtMs=>send({event:'frame',atMs:now,sourceAtMs})
+  const audio=sourceAtMs=>send({event:'camera',atMs:now,sourceAtMs,
+    pcm:Buffer.alloc(3840).toString('base64'),sampleRateHz:48000,channels:2}) // 20 ms
+  await pause(true)
+  now=800
+  audio(600)
+  frame(600)
+  now=1000
+  await pause(false)
+  now=1300
+  frame(700)
+  audio(700)
+  frame(undefined)
+  audio(undefined)
+  frame(1101) // QPC clock uncertainty adds 1 ms at the resume boundary
+  audio(1121)
+  assert.deepEqual(received,[])
+  frame(1122)
+  audio(1122)
+  now++
+  audio(1122)
+  assert.deepEqual(received,[['frame',1300],['camera',1300],['camera',1301]])
+  await pause(true)
+  await pause(false)
+  now=1500
+  audio(1121)
+  frame(1121)
+  assert.equal(received.length,3)
 })
 test('Windows port uses private workers, validates writes, preserves QPC and cancels only the audio lane',async()=>{
   let notify, stalled, wrote=false

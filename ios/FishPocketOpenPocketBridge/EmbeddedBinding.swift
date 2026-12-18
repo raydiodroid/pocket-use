@@ -158,6 +158,14 @@ final class FishPocketSelection: @unchecked Sendable {
         d?.close(); s?.close()
         DispatchQueue.main.async { NotificationCenter.default.post(name: Self.didChangeNotification, object: nil) }
     }
+    // The Node peer may exit without releasing its binding. Never clear a newer session.
+    private func sessionClosed(_ id:UUID) {
+        lock.lock()
+        guard displayID == id else { lock.unlock(); return }
+        session=nil; displayID=nil; activeDeviceID=nil; activeAddress=nil; latestView=[:]
+        lock.unlock()
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.didChangeNotification, object: nil) }
+    }
     private func recordDisplay(_ view:[String:Any], id:UUID, forward:(([String:Any])->Void)? = nil) {
         lock.lock()
         guard id == displayID, session != nil else { lock.unlock(); return }
@@ -170,6 +178,7 @@ final class FishPocketSelection: @unchecked Sendable {
         let id = UUID()
         guard let choice=pending,let next=try? FishPocketBridge.embedded(deviceID:choice.deviceID,
             address:choice.address,expectedPeer:choice.expectedPeer,maximumDelayMs:choice.delay,
+            onClosed:{ [weak self] in self?.sessionClosed(id) },
             display:{ [weak self] view in self?.recordDisplay(view, id:id, forward: choice.display) }) else {return nil}
         let fields:[String:Any]=["fd":Int(next.nodeFD),"token":next.token,"deviceId":choice.deviceID,"localAddress":choice.address]
         guard let bytes=try? JSONSerialization.data(withJSONObject:fields),
@@ -227,7 +236,8 @@ final class FishPocketSelection: @unchecked Sendable {
         lock.unlock()
         oldDiscovery?.close(); oldSession?.close()
         guard let next = try? FishPocketBridge.embedded(deviceID:deviceID, address:address, expectedPeer:expectedPeer,
-            maximumDelayMs:delay, display:{ [weak self] view in self?.recordDisplay(view, id:id) }) else { return nil }
+            maximumDelayMs:delay, onClosed:{ [weak self] in self?.sessionClosed(id) },
+            display:{ [weak self] view in self?.recordDisplay(view, id:id) }) else { return nil }
         let fields:[String:Any] = ["fd":Int(next.nodeFD), "token":next.token, "deviceId":deviceID, "localAddress":address]
         guard let bytes = try? JSONSerialization.data(withJSONObject:fields),
               let text = String(data:bytes, encoding:.utf8),

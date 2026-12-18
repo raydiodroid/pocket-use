@@ -15,6 +15,7 @@ export type Fields = Record<string, unknown>
 export interface NativeEvent { name: string; data: Fields; epoch: string; atMs: number }
 export interface NativePort {
   readonly epoch: string
+  readonly supportsCrop?: boolean
   /** Local receiver check only. Never forwarded as a wire method. */
   verifyPublisher?(signal: AbortSignal): Promise<void>
   /** Conservative upper bound in the native monotonic domain. */
@@ -32,7 +33,7 @@ export function checkSelection(s: BridgeSelection) {
     throw new Error('Select a device and explicitly enable this bridge.')
   validateStreamConfig({receiver:s.localAddress, resolution:'480p', ssid:'validation',password:''})
 }
-function packBytes(bytes: Uint8Array) {
+export function packBytes(bytes: Uint8Array) {
   let out = ''
   for (let i=0;i<bytes.length;i+=8192) out += String.fromCharCode(...bytes.subarray(i,i+8192))
   return btoa(out)
@@ -295,6 +296,7 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
       async composeMontage(frames:readonly import('./bridge.js').VideoFrame[],s:AbortSignal) {
         return unpackBytes(await call('display.montage',{frames:frames.map(f=>({ptsMs:f.ptsMs,jpeg:packBytes(f.jpeg)}))},s),1048576)
       },
+    } : {}), ...(nativeMontage || port.supportsCrop ? {
       async cropImage(jpeg:Uint8Array, region:import('./bridge.js').CropRegion, s:AbortSignal) {
         return unpackBytes(await call('display.crop',{jpeg:packBytes(jpeg),x:region.x,y:region.y,width:region.width,height:region.height},s),1048576)
       },
@@ -325,8 +327,8 @@ export async function connectEmbeddedBridge(fd:number,token:string,selection:Bri
   checkSelection(selection);signal.throwIfAborted()
   const path='../native/local.mjs'
   const io=await import(path)
-  const {connectBridgeWire}=await import('./remote-bridge.js')
-  return createDesktopBridge(await connectBridgeWire(io.embedded(fd),token,signal),selection,true)
+  const {connectAppleBridgeWire}=await import('./remote-bridge.js')
+  return createDesktopBridge(await connectAppleBridgeWire(io.embedded(fd),token,signal),selection,true)
 }
 
 export async function launchDesktopBridge(executable:string,selection:BridgeSelection & {publisher?:string;confirmPublisher?:(address:string,signal:AbortSignal)=>Promise<boolean>;maximumDelayMs?:number;gateBleExecutable?:string;trace?:(entry:DiagnosticRecord)=>void},signal:AbortSignal) {
@@ -336,17 +338,19 @@ export async function launchDesktopBridge(executable:string,selection:BridgeSele
     throw Error('Invalid calibrated media delay')
   const path='../native/local.mjs'
   const io=await import(path)
-  const {connectBridgeWire}=await import('./remote-bridge.js')
+  const {connectBridgeWire,connectAppleBridgeWire}=await import('./remote-bridge.js')
   if(selection.gateBleExecutable !== undefined) await io.checkExecutable(selection.gateBleExecutable)
   const {wire,token}=await io.desktop(executable,selection)
-  const port=await connectBridgeWire(wire,token,signal)
+  const apple=io.isAppleBridge === true
+  const connect=apple ? connectAppleBridgeWire : connectBridgeWire
+  const port=await connect(wire,token,signal)
   try {
     const mediaPath='../native/desktop-rtmp.mjs'
-    const media:NativePort=io.appleMontage === true ? (await import(mediaPath)).desktopReceiver(port,selection) : port
+    const media:NativePort=apple ? (await import(mediaPath)).desktopReceiver(port,selection) : port
     const gate='../native/gate-ble.mjs'
     const active=selection.gateBleExecutable === undefined ? media :
       await (await import(gate)).gatePort(selection.gateBleExecutable,selection,media,signal)
-    return createDesktopBridge(active,selection,io.appleMontage === true,selection.trace)
+    return createDesktopBridge(active,selection,apple,selection.trace)
   } catch(error) {port.close();throw error}
 }
 

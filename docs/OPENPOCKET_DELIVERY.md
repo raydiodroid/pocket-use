@@ -7,6 +7,7 @@ OpenPocket 提供 Pocket 3 设备插件、原生桥接源码和 macOS 本机控�
 在仓库根目录使用已有的 Node.js 22.13+、npm 和支持 tar 数据提取过滤器的 Python 3（推荐 3.12+）执行以下命令。输出目录可自行选择。脚本会离线重建 ESM，在隔离目录导入两个 USB 工具和传输模块，检查归档白名单、许可、常见敏感信息特征及解包后的文档链接，导入插件入口，并打印各文件的 SHA-256。构建过程保留 `private: true`，不会安装或发布插件。
 
 ```sh
+(cd dsh-openpocket && node build.mjs)
 python3 -B tools/package_openpocket.py ./outputs/release
 ```
 
@@ -38,6 +39,9 @@ cmp outputs/release/SHA256SUMS outputs/rebuild/SHA256SUMS
 [打包脚本](../tools/package_openpocket.py) 会在写入前核对所有同名目标，内容相同可重复执行，发现差异会停止并要求更换目录。仅需插件时，可从 `dsh-openpocket/` 执行 `npm pack --offline`，自行选用空目录接收 tgz。单独调用 npm 不生成两份清单，也不提供打包脚本的冲突保护。
 
 ## 升级和隐私检查
+
+- 插件和原生桥按同次构建交付。macOS 和 iOS 重编 Swift 桥，Windows 同步解压新的工作进程与接收器。旧 Apple 桥会拒绝部分速度，旧 Windows 进程缺少媒体接收时刻。
+- 从干净源码先构建 `lib/`，离线运行 `node dsh-openpocket/bin/openpocket-mcp.mjs --help` 并检查类型与文档。归档解压后在根目录另跑 `python3 -B tools/check_openpocket_docs.py --tree .`。
 
 - Wi-Fi 凭据默认只用于本次连接。若显示旧文件记录，清除后重新输入。用户勾选「记住此次 Wi-Fi」且成功起播后，Apple 端保存到系统钥匙串，Windows 保存到凭据管理器。Windows 的网络列表只取名称和当前连接状态，不读取系统 WLAN 密码。工作台在推流地址留空时自动识别并校验本次来源，也可以手填固定地址。反向桥接的接收方还需提供与当前连接绑定的 `authenticatePeer`。
 - `tools/hg212_livestream.py` 移除了命令行中的 `--rtmp`、`--ssid` 和 `--password`。授权执行时以隐藏输入读取推流地址，需配网时加 `--wifi`。自动化只通过受保护的管道向 `--credentials-stdin` 提供短 JSON 对象，字段为 `rtmp`、`ssid` 和 `password`。不要把秘密拼到命令或写进脚本。离线计划和状态输出均遮盖配置、推流地址与原报文。USB 实机传输另需 PyUSB 和 libusb。
@@ -106,6 +110,6 @@ if ($LASTEXITCODE) { throw 'DSH smoke test failed' }
 
 1. 从候选版本的干净源码运行 [README 离线验证](../README.md#离线验证)，完成 Python、Node、TypeScript 与 macOS Swift 检查。核对两次构建结果，记录版本、构建号、工具版本与三份归档的摘要。
 2. 在已获现场授权的 Mac 上安装同一份插件包，确认相机型号、固件和选用的分辨率。走通配对、独立起播、接收画面与机身麦、云台实际运动、紧急停播、隐私暂停、独立停播和重连。分别记录软件应答、接收端结果和机身表现。
-3. iOS 在签名后的真实 App 内验收手机热点收流、蜂窝并发、延迟和至少 20 分钟的热基线。Windows 在本机验收 WinRT GATT、音频设备和 DSH 集成。各平台分别记录结果。[产品验收条件](GOALS.md#真机验收)
+3. iOS 在签名后的真实 App 内验收手机热点收流、蜂窝并发、延迟和至少 20 分钟的热基线。Windows 在本机验收 WinRT GATT、麦克风中断重开、暂停恢复及跨一小时持续收流。各端核对默认摇杆、停止与重试、转稳取景和切换会话。各平台分别记录结果。[产品验收条件](GOALS.md#真机验收)
 
 离线测试使用协议替身、合成媒体及本机回环连接。真实设备运动、生产 DSH 模型回合和第三方语音服务联动由对应环境单独验收。

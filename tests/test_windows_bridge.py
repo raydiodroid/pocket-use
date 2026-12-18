@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import socket
 import struct
 import sys
 import threading
@@ -13,7 +14,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'desktop/windows'), str(ROOT/'tools')]
-from gate0_rtmp_wire import Publisher
+from gate0_rtmp_wire import ChunkReader, ProtocolError, Publisher, message
 from gate0_swift_fixture import transcript
 from test_gate0_rtmp_wire import FakePeer
 from win_audio import WindowsAudio
@@ -43,6 +44,52 @@ class AudioDriver:
 
 
 class WindowsBridgeTests(unittest.TestCase):
+    def test_continuous_publisher_keeps_idle_timeout_without_gate0_session_limit(self):
+        local, peer = '192.168.4.1', '192.168.4.9'
+        media = WindowsMedia(local, peer, 'unused', None, Mock())
+        server, client = Mock(), Mock()
+        server.accept.return_value = (client, (peer, 1234))
+        client.getsockname.return_value = (local, 1935)
+        client.getpeername.return_value = (peer, 1234)
+        checked = []
+        with patch('gate0_rtmp_wire.time.monotonic', return_value=0) as clock:
+            trial = Publisher(FakePeer(b'a', handshake=False), Mock())
+            trial.published = True
+            def idle(_):
+                clock.return_value += 1
+                raise socket.timeout()
+            client.recv.side_effect = [b'ab']
+            def run(publisher):
+                publisher.published = True
+                clock.return_value = 3599
+                self.assertEqual(publisher.read(1), b'a')
+                clock.return_value = 3600
+                with self.assertRaisesRegex(ProtocolError, 'timed out'):
+                    trial.read(1)
+                self.assertEqual(publisher.read(1), b'b')
+                client.recv.side_effect = idle
+                with self.assertRaisesRegex(ProtocolError, 'timed out'):
+                    publisher.read(1)
+                checked.append(True)
+            with patch.object(Publisher, 'run', run):
+                media.receive(server)
+        self.assertEqual(checked, [True])
+
+    def test_tag_time_is_first_read_even_with_buffered_interleaved_chunks(self):
+        video = message(9, b'abcd', stream=1, channel=6, size=2)
+        audio = message(8, b'xy', stream=1, channel=4)
+        client = Mock()
+        client.recv.side_effect = [video[:14], audio+video[14:]]
+        peer = BufferedPeer(client)
+        chunks = ChunkReader(input_clock=lambda: peer.received_ms)
+        chunks.size = 2
+        with patch('win_media.clock_ms', side_effect=[900, 1600]):
+            self.assertIsNone(chunks.next(peer.recv))
+            self.assertEqual(chunks.next(peer.recv)[3], b'xy')
+            self.assertEqual(chunks.received_ms, 1600)
+            self.assertEqual(chunks.next(peer.recv)[3], b'abcd')
+            self.assertEqual(chunks.received_ms, 900)
+
     def test_rtmp_read_ahead_is_bounded_and_acks_only_consumed_bytes(self):
         client = Mock()
         client.recv.side_effect = io.BytesIO(bytes(range(256))*400).read
@@ -167,6 +214,52 @@ class WindowsBridgeTests(unittest.TestCase):
                 self.assertEqual(frames, [round(i*1000/rate) for i in range(2*rate)])
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'an existing FFmpeg is required for the optional Windows backend')
+    def test_delayed_decoder_keeps_audio_and_video_receipt_before_resume(self):
+        decoder = Mock()
+        Publisher(FakePeer(transcript()), lambda: decoder).run()
+        events, release = [], threading.Event()
+        def delayed(stream):
+            if not release.wait(3):
+                raise ValueError('decoder blocked')
+            yield from decoded_blocks(stream)
+        with patch('win_media.decoded_blocks', delayed), patch('win_media.clock_ms') as clock:
+            worker = MediaDecoder(shutil.which('ffmpeg'), lambda k,d: events.append((k,d)), 100)
+            try:
+                for call in decoder.feed.call_args_list:
+                    clock.return_value = 1000 + call.args[1]
+                    worker.feed(*call.args)
+            finally:
+                clock.return_value = 1700  # resume at 1510, before any output is read
+                release.set()
+                worker.close()
+        self.assertEqual([d['sourceAtMs'] for k,d in events if k=='camera'], [1000,1021,1043,1064,1085,1106])
+        self.assertEqual([(d['sourceAtMs'], d['captureEarliestMs']) for k,d in events if k=='frame'],
+                         [(1000,900),(1500,1400)])
+        self.assertIsNone(worker.source_time(9, 499))
+        self.assertIsNone(worker.source_time(8, 108))
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'an existing FFmpeg is required for the optional Windows backend')
+    def test_decoder_preserves_input_times_across_flv_timestamp_wrap(self):
+        decoder = Mock()
+        Publisher(FakePeer(transcript()), lambda: decoder).run()
+        # Include negative unwrapped timestamps outside a signed 16-bit
+        # block offset, the exact lower bound and an actual clock wrap.
+        for start in (0xffff15a0, 0xffff2000, 0xffff4000, 0xffff6000, 0xffff8000, 0xfffffff0):
+            with self.subTest(start=hex(start)):
+                events = []
+                worker = MediaDecoder(shutil.which('ffmpeg'), lambda k,d: events.append((k,d)), input_clock=lambda: 1000+pts)
+                try:
+                    for call in decoder.feed.call_args_list:
+                        kind, pts, body = call.args
+                        worker.feed(kind, (start + pts) & 0xffffffff, body)
+                finally:
+                    worker.close()
+                frames = [d for k,d in events if k=='frame']
+                self.assertEqual([d['ptsMs'] & 0xffffffff for d in frames], [start, (start+500) & 0xffffffff])
+                self.assertEqual([d['sourceAtMs'] for d in frames], [1000,1500])
+                self.assertEqual([d['sourceAtMs'] for k,d in events if k=='camera'], [1000,1021,1043,1064,1085,1106])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'an existing FFmpeg is required for the optional Windows backend')
     def test_verified_publisher_to_jpeg_luma_pts_and_camera_pcm(self):
         samples = []
         run = Publisher(FakePeer(transcript()), lambda: MediaDecoder(shutil.which('ffmpeg'), lambda k,d:samples.append((k,d))))
@@ -285,6 +378,28 @@ class WindowsBridgeTests(unittest.TestCase):
         audio.close()
         self.assertEqual(driver.ops.count('waveInUnprepareHeader'),6)
         self.assertEqual(driver.ops[-1],'waveInClose')
+        self.assertFalse(any(p.get('type') == 'micInvalidated' for _,p in events))
+
+    def test_mic_submission_failure_invalidates_handle_and_allows_reopening(self):
+        driver, events = AudioDriver(), []
+        audio = WindowsAudio(lambda k,d: events.append((k,d)), driver)
+        with patch('win_audio.threading.Thread'):
+            audio.open_mic()
+        failed = audio.mic
+        header = driver.input[0]
+        header.recorded, header.flags = 2, 1
+        driver.waveInAddBuffer = Mock(return_value=1)
+        audio.capture(failed)
+        self.assertTrue(failed.done and failed.error)
+        self.assertIsNone(audio.mic)
+        self.assertEqual(events, [('lifecycle',dict(type='mediaGap',stream='user_mic',dropped=1)),
+                                  ('lifecycle',dict(type='micInvalidated'))])
+        del driver.waveInAddBuffer
+        audio.open_mic()
+        self.assertIsNot(audio.mic, failed)
+        audio.close()
+        self.assertEqual(driver.ops.count('waveInClose'), 2)
+        self.assertEqual(len(events), 2)
 
     def test_private_worker_clock_and_eof_do_not_open_devices(self):
         media,audio,output=Mock(),Mock(),[]

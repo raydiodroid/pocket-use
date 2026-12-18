@@ -208,7 +208,17 @@ export function serveRemoteBridge(wire:Wire, edge:Edge, options:BridgeSelection 
 }
 
 /** Used by the embedded private socketpair and by connectRemoteBridge after TLS validation. */
-export async function connectBridgeWire(wire:Wire,token:string,signal:AbortSignal,heartbeat=false):Promise<NativePort>{
+export function connectBridgeWire(wire:Wire,token:string,signal:AbortSignal,heartbeat=false) {
+  return openWire(wire,token,signal,heartbeat ? 'remote' : 'local')
+}
+
+/** Apple control requires the calibrated 21.6-unit velocity and 120 deg/s angle policy. */
+export function connectAppleBridgeWire(wire:Wire,token:string,signal:AbortSignal) {
+  return openWire(wire,token,signal,'apple')
+}
+
+async function openWire(wire:Wire,token:string,signal:AbortSignal,mode:'local'|'remote'|'apple'):Promise<NativePort>{
+  const heartbeat = mode === 'remote'
   checkToken(token)
   let epoch='',lastSeq=0,id=0,closed=false
   let sentAt:number|undefined,probe:string|undefined
@@ -235,6 +245,11 @@ export async function connectBridgeWire(wire:Wire,token:string,signal:AbortSigna
       if(!epoch){
         if(sentAt===undefined||p.kind!=='ready'||!uid(p.epoch)||
             (p.clockProbe!==undefined && typeof p.clockProbe!=='boolean'))throw fail()
+        if (mode === 'apple' && p.motionPolicy !== 2) {
+          reject(new StartupError('APPLE_BRIDGE_VERSION'))
+          close()
+          return
+        }
         bounds=bridgeClockWindow(sentAt,performance.now(),p.atMs)
         epoch=p.epoch;clearTimeout(limit)
         if(p.clockProbe===true){

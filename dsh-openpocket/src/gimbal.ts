@@ -32,6 +32,7 @@ const failures = {
   limit: 'Gimbal telemetry reports a limit',
   reset: 'Gimbal telemetry reports resetting',
   busy: 'Gimbal action already in progress',
+  brake: 'Brake unconfirmed. Retry pocket_stop_gimbal before requesting motion.',
   throttle: 'Gimbal throttled',
   link: 'Selected live control link unavailable',
   write: 'Gimbal transport write failed or timed out',
@@ -132,6 +133,7 @@ export function manualFailure(error: unknown, command: Motion, route: 'sta'|'ble
     }
     case 'reset': return '云台正在复位。请等 04/05 复位标志清除后重试。'
     case 'busy': return '上一次云台动作仍在执行，请等待其完成。'
+    case 'brake': return '云台制动未确认，请先重试停止。'
     case 'throttle': return '云台动作间隔过短，请稍后重试。'
     case 'link': return channel+' 控制通道或直播已断开。请重新建立连接。'
     case 'write': return channel+' 未确认发送 '+operation+'。'+retry

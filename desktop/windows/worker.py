@@ -197,7 +197,7 @@ def serve(media, audio, stdin, send, clock):
 
 
 def main():
-    if (sys.platform!='win32' or len(sys.argv)!=6 or sys.argv[1]!='--private-media' or
+    if (sys.platform!='win32' or len(sys.argv)!=6 or sys.argv[1] not in ('--private-media','--private-media-v2') or
             not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0,1))):
         return 2
     here = Path(__file__).resolve().parent
@@ -212,6 +212,8 @@ def main():
         return 2
     output = WorkerOutput(sys.stdout.buffer)
     def emit(event, data):
+        # Several samples can share one TCP read. Keep both the original
+        # sourceAtMs privacy boundary and each decoded event's delivery time.
         output.send(dict(event=event,atMs=clock_ms(),**data))
     serve(WindowsMedia(local,peer,executable,delay,emit,output.stop_media), WindowsAudio(emit),
           sys.stdin.buffer, output.send, clock_ms)

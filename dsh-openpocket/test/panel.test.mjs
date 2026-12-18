@@ -223,8 +223,10 @@ test('preview-stream delivers multipart JPEGs immediately, suppresses redundant 
   // Steady streaming frames must not spam full-state SSE broadcasts.
   assert.equal((await (await get(panel,'/api/state')).json()).revision,beforeRev)
 
-  // Privacy pause immediately closes every active preview-stream and blocks new ones.
+  // A slow reader has not asked for the last frame. Pause must discard it.
+  const slowReader=(await get(panel,'/api/preview-stream')).body.getReader()
   panel.display.update({...panel.snapshot(),privacyPaused:true})
+  assert.equal((await slowReader.read()).done,true)
   const closed=await reader.read()
   assert.equal(closed.done,true)
   assert.equal((await get(panel,'/api/preview-stream')).status,404)

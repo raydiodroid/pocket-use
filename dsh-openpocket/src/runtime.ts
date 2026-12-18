@@ -117,6 +117,12 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     if (reserve) reserveTurn(ticket)
     return ticket !== null && wakeAbort ? AbortSignal.any([s, wakeAbort.signal, abort.signal]) : AbortSignal.any([s, abort.signal])
   }
+  function observedMotionSignal(s: AbortSignal) {
+    s.throwIfAborted()
+    if (services.status().canConfirmPostMotionFrame === false)
+      throw Error('接收延迟上界未标定，无法验证转稳后的新画面。本次未移动云台。请标定后重新连接，或使用工作台手动控制。')
+    return motionSignal(s)
+  }
   const session = {
     epoch, status: (): Status => {
       const state = raw.status()
@@ -128,16 +134,16 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     // Tool API convention: +yaw_delta_deg pans RIGHT (-dYawRel), +pitch_delta_deg tilts UP (+dLevelPitch).
     // tools.ts uses pose-aligned signs (+yaw = +dYawRel left, +pitch = +dLevelPitch up) and applies wire-sign compensation internally.
     move(y: number, p: number, s: AbortSignal, speedDegPerSec?: number, options?: MoveGimbalOptions) {
-      return raw.move(-y, p, motionSignal(s), speedDegPerSec, options)
+      return raw.move(-y, p, observedMotionSignal(s), speedDegPerSec, options)
     },
     moveAbsolute(target: AbsoluteGimbalTarget, s: AbortSignal) {
-      return raw.moveAbsolute!(target, motionSignal(s))
+      return raw.moveAbsolute!(target, observedMotionSignal(s))
     },
     moveVelocity(input: VelocityGimbalInput, s: AbortSignal) {
       return raw.moveVelocity!({
         ...input,
         ...(input.yawDps !== undefined ? { yawDps: -input.yawDps } : {}),
-      }, motionSignal(s))
+      }, observedMotionSignal(s))
     },
     recenter(m: RecenterMode, s: AbortSignal) { return raw.recenter(m, motionSignal(s)) },
     gimbalSettings(input: GimbalSettingsInput, s: AbortSignal) {

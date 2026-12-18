@@ -107,13 +107,14 @@
         <div class="advanced-grid">
           <label>控制通道<select id="control-route"><option value="sta" selected>STA UDP:9004（支持云台控制 · 推荐）</option><option value="ble">BLE（仅姿态遥测）</option></select></label>
           <label id="publisher-field"><span id="publisher-title">相机推流 IPv4（可选）</span><input id="publisher" inputmode="decimal" spellcheck="false" autocomplete="off" placeholder="留空自动识别本次推流地址"></label>
-          <label>实测延迟上界（ms）<input id="maximum-delay" type="number" min="1" max="60000" step="any" placeholder="留空表示未标定"></label>
-          <p class="hint advanced-span">未标定时可预览，无法确认转稳后画面的采集时间。请只填写包含编码、传输和解码的实测延迟上界。</p>
+          <label>实测延迟上界（ms）<input id="maximum-delay" type="number" min="1" max="60000" step="any" value="600" placeholder="留空表示未标定"></label>
+          <p class="hint advanced-span">已预填 Pocket 3（5 GHz STA）实测保守上界 600 ms（720p 解码落稳 ≤ 159 ms，1080p ≤ 244 ms）；弱网可调大，清空则退回未标定模式。</p>
           <label class="toggle" title="RTMP 推流同时把高清录像写入相机 microSD 卡 (copy2SD，会增大发热与 SD 占用)"><input type="checkbox" id="stream-copy2sd">推流同时录卡 (copy2SD)</label>
           <label class="toggle advanced-span"><input type="checkbox" id="require-new-pairing">强制首次配对（重新在机身屏幕确认）</label>
         </div>
       </details>
 
+      <p class="hint">默认已填入实测延迟上界（600 ms）以直接支持 AI 移动取景与移动后看图；如需手动标定或禁用，可在高级选项调整或清空。</p>
       <div class="connect-row">
         <button type="submit" id="pair" class="primary" aria-describedby="iphone-hotspot-hint" disabled>配对并起播</button>
       </div>

@@ -7,7 +7,7 @@ import {StringDecoder} from 'node:string_decoder'
 import {StartupError,startupFailure} from '../lib/startup-diagnostics.js'
 import {untilAbort} from '../lib/transaction.js'
 
-export const appleMontage = process.platform === 'darwin' || process.platform === 'ios'
+export const isAppleBridge = process.platform === 'darwin' || process.platform === 'ios'
 
 export function linkedOpenPocketBinding(loader = process._linkedBinding) {
   if (typeof loader !== 'function') return null
@@ -232,7 +232,7 @@ export async function launchEmbedded(selection, signal, loader = process._linked
   const binding = linkedOpenPocketBinding(loader)
   if (!binding) throw new StartupError('HELPER_START')
   const {checkSelection, createDesktopBridge} = await import('../lib/desktop-bridge.js')
-  const {connectBridgeWire} = await import('../lib/remote-bridge.js')
+  const {connectAppleBridgeWire} = await import('../lib/remote-bridge.js')
   checkSelection(selection)
   if (selection.publisher) checkSelection({...selection, localAddress: selection.publisher})
   if (selection.maximumDelayMs !== undefined && !(Number.isFinite(selection.maximumDelayMs) && selection.maximumDelayMs > 0 && selection.maximumDelayMs <= 60000)) {
@@ -247,7 +247,7 @@ export async function launchEmbedded(selection, signal, loader = process._linked
   const info = typeof raw === 'string' ? JSON.parse(raw) : null
   if (!info || !Number.isSafeInteger(info.fd) || typeof info.token !== 'string') throw new StartupError('HELPER_START')
   const wire = embedded(info.fd)
-  const port = await connectBridgeWire(wire, info.token, signal)
+  const port = await connectAppleBridgeWire(wire, info.token, signal)
   try {
     const media = embeddedNativeReceiver(port, selection)
     return createDesktopBridge(media, selection, true, selection.trace)

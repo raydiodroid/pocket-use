@@ -1,5 +1,4 @@
-import { StringDecoder } from 'node:string_decoder'
-import type { Readable, Writable } from 'node:stream'
+import { packBytes } from './desktop-bridge.js'
 import { buildOpenPocketSystemPrompt, registerTools } from './index.js'
 import type { Observation, PocketSession } from './index.js'
 import { validateWindowsPaths } from './platform-config.js'
@@ -9,6 +8,9 @@ import { version as pluginVersion } from './release.js'
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'] as const
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18'
 const MAX_LINE_BYTES = 4 * 1024 * 1024
+const MAX_CALLS = 8
+const MAX_PENDING = 64
+const MAX_QUEUE_BYTES = 16 * 1024 * 1024
 
 export interface MemoryAttachmentStore {
   saveImage(
@@ -136,39 +138,79 @@ export function createMemoryAttachmentStore(maxEntries = 16): MemoryAttachmentSt
   }
 }
 
-/** Extract only the 4 local executable paths from a DSH cordis.patch.yml windowsPaths block (zero dependencies). */
+// Only understand block mappings and Cordis patch/insert rows. Never search the whole
+// patch for an executable path or merge settings from separate plugin instances.
+function blocks(lines: string[]) {
+  const groups: string[][] = []
+  const indent = lines[0]?.search(/\S/)
+  for (const line of lines) {
+    if (line.search(/\S/) <= indent) groups.push([])
+    groups.at(-1)!.push(line)
+  }
+  return groups
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const value = raw.trim()
+  const doubleQuoted = value.match(/^"((?:[^"\\]|\\.)*)"(?:\s+#.*)?$/)
+  if (doubleQuoted) return doubleQuoted[1].replace(/\\\\/g, '\\').replace(/\\"/g, '"')
+  const singleQuoted = value.match(/^'((?:[^']|'')*)'(?:\s+#.*)?$/)
+  if (singleQuoted) return singleQuoted[1].replace(/''/g, "'")
+  const commentIdx = value.indexOf(' #')
+  return commentIdx >= 0 ? value.slice(0, commentIdx).trim() : value
+}
+
+function isOpenPocketPluginName(name: string): boolean {
+  return /^(?:dsh-)?openpocket$/.test(name)
+}
+
+function collectCordisRowConfigs(row: string[], configs: string[][]) {
+  const header = (line: string) => line.trim().replace(/\s+#.*$/, '')
+  const fieldLines = header(row[0]) === '-' ? row.slice(1) : [row[0].replace(/^(\s*)-/, '$1 '), ...row.slice(1)]
+  if (!fieldLines.length) return
+  const fields = blocks(fieldLines)
+  const names: string[] = []
+  const ids: string[] = []
+  for (const [line, ...nested] of fields) {
+    const match = line.trim().match(/^(name|id)\s*:\s*(.+)$/)
+    if (!match || nested.length) continue
+    const val = unquoteYamlScalar(match[2])
+    if (match[1] === 'name') names.push(val)
+    else ids.push(val)
+  }
+  const matched = names.length > 0
+    ? names.length === 1 && isOpenPocketPluginName(names[0])
+    : ids.length === 1 && isOpenPocketPluginName(ids[0])
+  if (!matched) return
+  for (const [key, ...config] of fields) if (header(key) === 'config:') configs.push(config)
+}
+
 export function extractWindowsPathsFromPatchYml(ymlText: string): WindowsPaths | null {
   if (typeof ymlText !== 'string' || !ymlText.trim()) return null
-  const lines = ymlText.split(/\r?\n/)
-  let blockIndent: number | null = null
-  const found: Record<string, string> = {}
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const indent = rawLine.length - rawLine.trimStart().length
-    if (blockIndent === null) {
-      if (/^windowsPaths\s*:\s*$/.test(trimmed)) blockIndent = indent
-      continue
+  const lines = ymlText.split(/\r?\n/).filter(line => line.trim() && !line.trimStart().startsWith('#'))
+  const configs: string[][] = []
+  const header = (line: string) => line.trim().replace(/\s+#.*$/, '')
+  for (const group of blocks(lines)) {
+    const [root, ...body] = group
+    if (header(root) === 'plugins:') {
+      for (const [key, ...config] of blocks(body)) {
+        const match = header(key).match(/^(.+?):$/)
+        if (match && isOpenPocketPluginName(unquoteYamlScalar(match[1]))) configs.push(config)
+      }
+    } else if (header(root) === '- insert:') {
+      for (const row of blocks(body)) collectCordisRowConfigs(row, configs)
+    } else if (/^\s*-(?:\s|$)/.test(root)) {
+      collectCordisRowConfigs(group, configs)
     }
-    if (indent <= blockIndent) break
-    const match = trimmed.match(/^(python|worker|ble|ffmpeg)\s*:\s*(.+)$/)
-    if (!match) continue
-    const key = match[1]
-    let value = match[2].trim()
-    const doubleQuoted = value.match(/^"((?:[^"\\]|\\.)*)"(?:\s+#.*)?$/)
-    const singleQuoted = doubleQuoted ? null : value.match(/^'((?:[^']|'')*)'(?:\s+#.*)?$/)
-    if (doubleQuoted) {
-      value = doubleQuoted[1].replace(/\\\\/g, '\\').replace(/\\"/g, '"')
-    } else if (singleQuoted) {
-      value = singleQuoted[1].replace(/''/g, "'")
-    } else {
-      const commentIdx = value.indexOf(' #')
-      if (commentIdx >= 0) value = value.slice(0, commentIdx).trim()
-    }
-    found[key] = value
   }
-  if (!['python', 'worker', 'ble', 'ffmpeg'].every(k => typeof found[k] === 'string' && found[k].length > 0)) {
-    return null
+  if (configs.length !== 1) return null
+  const paths = blocks(configs[0]).filter(([key]) => header(key) === 'windowsPaths:')
+  if (paths.length !== 1) return null
+  const found: Record<string, string> = {}
+  for (const [line, ...nested] of blocks(paths[0].slice(1))) {
+    const match = line.trim().match(/^(python|worker|ble|ffmpeg)\s*:\s*(.+)$/)
+    if (!match || nested.length || Object.hasOwn(found, match[1])) return null
+    found[match[1]] = unquoteYamlScalar(match[2])
   }
   try {
     validateWindowsPaths(found)
@@ -186,14 +228,6 @@ function defaultInstructions(): string {
     '- 如果 pocket_status 显示未连接（ble="disconnected" / rtmp="stopped"），先调用 pocket_console 获取本机浏览器控制台链接，请用户在浏览器中扫描并连接 Pocket 3（不要在终端轮询或伪造连接）。',
     '- 隐私暂停开启后画面工具会被宿主拦截，如需操作者恢复请在控制台点击恢复。',
   ].join('\n')
-}
-
-function toBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
-}
-
-function requestKey(id: string | number): string {
-  return `${typeof id}:${String(id)}`
 }
 
 export function createPocketMcpServer(options: PocketMcpOptions) {
@@ -240,7 +274,7 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
     },
   })
 
-  const inFlight = new Map<string, { controller: AbortController; cancelledByClient: boolean }>()
+  const inFlight = new Map<string | number, AbortController>()
 
   function listTools(): McpToolDescriptor[] {
     return [...toolMap.values()].map(t => ({
@@ -251,9 +285,7 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
   }
 
   function cancelAll() {
-    for (const entry of inFlight.values()) {
-      entry.controller.abort(new Error('MCP server shutting down'))
-    }
+    for (const controller of inFlight.values()) controller.abort(new Error('MCP server shutting down'))
     inFlight.clear()
   }
 
@@ -280,21 +312,19 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
       ? msg.params as Record<string, unknown>
       : {}
 
-    if (method === 'notifications/initialized') return null
-    if (method === 'notifications/cancelled') {
+    if (!hasId && method === 'notifications/cancelled') {
       const targetId = params.requestId
       if (typeof targetId === 'string' || typeof targetId === 'number') {
-        const entry = inFlight.get(requestKey(targetId))
-        if (entry) {
-          entry.cancelledByClient = true
-          entry.controller.abort(new Error(typeof params.reason === 'string' ? params.reason : 'Cancelled by client'))
-        }
+        inFlight.get(targetId)?.abort(new Error(typeof params.reason === 'string' ? params.reason : 'Cancelled by client'))
       }
       return null
     }
 
     // Notifications without an id never produce a JSON-RPC response.
     if (!hasId) return null
+    if (id === null || (typeof id === 'number' && !Number.isSafeInteger(id)) || inFlight.has(id)) {
+      return fail(null, -32600, 'Invalid or duplicate request id')
+    }
 
     if (method === 'initialize') {
       const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : ''
@@ -331,13 +361,13 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
         return fail(id, -32602, 'Invalid params: arguments must be an object.')
       }
       const args = (rawArgs as Record<string, unknown> | undefined) ?? {}
+      const urgent = name === 'pocket_stop_gimbal' || (name === 'pocket_privacy_pause' && args.paused === true)
+      if (inFlight.size >= MAX_CALLS + (urgent ? 2 : 0)) return fail(id, -32000, 'Too many pending calls')
       const controller = new AbortController()
-      const trackKey = id !== null ? requestKey(id) : null
-      const entry = { controller, cancelledByClient: false }
-      if (trackKey !== null) inFlight.set(trackKey, entry)
+      inFlight.set(id, controller)
       try {
         const result = await tool.execute(args, { signal: controller.signal, agent: { id: sessionId } })
-        if (entry.cancelledByClient) return null
+        if (controller.signal.aborted) return null
         const rendered = tool.output.render(args, result)
         const content: Array<Record<string, unknown>> = []
         for (const item of rendered) {
@@ -351,21 +381,21 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
             }
             content.push({
               type: 'image',
-              data: toBase64(bytes),
+              data: packBytes(bytes),
               mimeType: ref.mediaType || 'image/jpeg',
             })
           }
         }
         return ok(id, { content, isError: false })
       } catch (error) {
-        if (entry.cancelledByClient) return null
+        if (controller.signal.aborted) return null
         const message = error instanceof Error ? error.message : String(error)
         return ok(id, {
           content: [{ type: 'text', text: message || 'Tool execution failed.' }],
           isError: true,
         })
       } finally {
-        if (trackKey !== null && inFlight.get(trackKey) === entry) inFlight.delete(trackKey)
+        if (inFlight.get(id) === controller) inFlight.delete(id)
       }
     }
 
@@ -388,95 +418,149 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
   return { handleMessage, handleLine, cancelAll, listTools }
 }
 
+// Structural stream contracts keep the public ESM entry usable without Node typings.
+interface McpInput {
+  on(event: 'data', listener: (chunk: Uint8Array | string) => void): unknown
+  off(event: 'data', listener: (chunk: Uint8Array | string) => void): unknown
+  off(event: 'end' | 'close' | 'error', listener: () => void): unknown
+  once(event: 'end' | 'close' | 'error', listener: () => void): unknown
+  pause(): unknown
+}
+
+interface McpOutput {
+  readonly destroyed: boolean
+  readonly writableEnded: boolean
+  write(line: string, callback: (error?: Error | null) => void): boolean
+  once(event: 'drain' | 'close' | 'error' | 'finish', listener: () => void): unknown
+  off(event: 'drain' | 'close' | 'error' | 'finish', listener: () => void): unknown
+}
+
 /** Connect a Pocket MCP server to newline-delimited stdio streams (concurrent requests supported). */
 export function serveMcpStdio(
   server: ReturnType<typeof createPocketMcpServer>,
-  input: Readable,
-  output: Writable,
+  input: McpInput,
+  output: McpOutput,
   onDiagnostic?: (line: string) => void,
 ) {
-  const decoder = new StringDecoder('utf8')
-  let buffer = ''
-  let closed = false
-  const pending = new Set<Promise<void>>()
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  let buffer = '', lineBytes = 0, pending = 0, writing = 0
+  let ended = false, closed = false, blocked = false
+  const queue: { text: string; bytes: number }[] = []
+  let queuedBytes = 0
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  let finish!: () => void
+  const done = new Promise<void>(resolve => { finish = resolve })
 
+  function close() {
+    if (closed) return
+    closed = true
+    clearTimeout(deadline)
+    input.off('data', onData)
+    input.off('end', end)
+    input.off('close', onClose)
+    input.off('error', close)
+    input.pause()
+    output.off('drain', drain)
+    output.off('close', close)
+    output.off('finish', close)
+    // A pipe can fail after EOF or forced shutdown. Keep the one-shot error
+    // handler installed until the last write has actually succeeded.
+    if (!writing) output.off('error', close)
+    buffer = ''
+    queue.length = 0
+    server.cancelAll()
+    finish()
+  }
+
+  function checkDone() {
+    if (ended && !pending && !blocked && !writing) close()
+  }
+
+  function onWritten(error?: Error | null) {
+    if (error) return close() // Node emits the corresponding error event next.
+    writing--
+    if (closed && !writing) output.off('error', close)
+    checkDone()
+  }
+
+  // Keep reading cancellations and stops during stdout backpressure. A client
+  // that exhausts either budget loses the connection and all active calls.
   function writeLine(text: string) {
-    if (closed || output.destroyed || output.writableEnded) return
-    output.write(text + '\n')
+    if (closed || output.destroyed || output.writableEnded) return close()
+    if (blocked) {
+      const bytes = encoder.encode(text).length + 1
+      queuedBytes += bytes
+      if (queue.length >= MAX_PENDING || queuedBytes > MAX_QUEUE_BYTES) return close()
+      queue.push({ text, bytes })
+      return
+    }
+    try {
+      writing++
+      blocked = !output.write(text + '\n', onWritten)
+      if (blocked) output.once('drain', drain)
+    } catch { writing--; close() }
+  }
+
+  function drain() {
+    blocked = false
+    while (!blocked && queue.length) {
+      const next = queue.shift()!
+      queuedBytes -= next.bytes
+      writeLine(next.text)
+    }
+    checkDone()
   }
 
   function dispatchLine(line: string) {
-    if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
-      writeLine(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Message too large' } }))
-      return
-    }
-    const task = server.handleLine(line).then(
+    if (pending >= MAX_PENDING) return close()
+    pending++
+    void server.handleLine(line).then(
       reply => { if (reply !== null) writeLine(reply) },
-      err => { onDiagnostic?.('[openpocket-mcp] dispatch error: ' + (err instanceof Error ? err.message : String(err))) },
-    ).finally(() => { pending.delete(task) })
-    pending.add(task)
+      () => onDiagnostic?.('[openpocket-mcp] dispatch error'),
+    ).finally(() => { pending--; checkDone() })
   }
 
-  let finishResolve!: () => void
-  const done = new Promise<void>(resolve => { finishResolve = resolve })
-
-  const onData = (chunk: Buffer | string) => {
-    if (closed) return
-    buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk)
-    let nl: number
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl)
-      buffer = buffer.slice(nl + 1)
-      dispatchLine(line)
-    }
-    if (Buffer.byteLength(buffer, 'utf8') > MAX_LINE_BYTES) {
+  function onData(chunk: Uint8Array | string) {
+    const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk
+    let start = 0
+    while (!closed && start < bytes.length) {
+      const nl = bytes.indexOf(10, start)
+      const end = nl < 0 ? bytes.length : nl
+      if (lineBytes <= MAX_LINE_BYTES) {
+        lineBytes += end - start
+        if (lineBytes > MAX_LINE_BYTES) {
+          buffer = ''
+          decoder.decode()
+          writeLine(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Message too large' } }))
+        } else {
+          buffer += decoder.decode(bytes.subarray(start, end), { stream: nl < 0 })
+        }
+      }
+      if (nl < 0) break // Discard oversized lines through their actual newline.
+      if (buffer.trim()) dispatchLine(buffer)
+      lineBytes = 0
       buffer = ''
-      writeLine(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Line buffer overflow' } }))
+      start = nl + 1
     }
   }
 
-  let finishing = false
-  let endedNormally = false
-  const finish = (abrupt = false) => {
-    if (closed || finishing) return
-    finishing = true
-    input.off('data', onData)
-    if (abrupt) {
-      closed = true
-      buffer = ''
-      server.cancelAll()
-      finishResolve()
-      return
-    }
-    const tail = buffer + decoder.end()
-    buffer = ''
-    if (tail.trim()) dispatchLine(tail)
-    void Promise.allSettled([...pending]).then(() => {
-      closed = true
-      finishResolve()
-    })
-  }
-
-  input.on('data', onData)
-  input.once('end', () => { endedNormally = true; finish(false) })
-  input.once('close', () => finish(!endedNormally))
-  input.once('error', () => finish(true))
-  output.once('error', () => {
+  function end() {
     if (closed) return
-    closed = true
-    input.off('data', onData)
+    ended = true
+    // EOF ends control authority. Never launch an unterminated trailing request.
     server.cancelAll()
-    finishResolve()
-  })
-
-  return {
-    done,
-    close() {
-      if (closed) return
-      closed = true
-      input.off('data', onData)
-      server.cancelAll()
-      finishResolve()
-    },
+    deadline = setTimeout(close, 250)
+    checkDone()
   }
+  function onClose() { if (!ended) close() }
+  input.once('end', end)
+  input.once('close', onClose)
+  input.once('error', close)
+  output.once('error', close)
+  output.once('close', close)
+  output.once('finish', close)
+  input.on('data', onData)
+
+  return { done, close }
 }

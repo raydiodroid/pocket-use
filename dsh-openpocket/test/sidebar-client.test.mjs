@@ -12,7 +12,7 @@ function source(value){
   const subs=new Set()
   return {getSnapshot:()=>value,subscribe:f=>{subs.add(f);return ()=>subs.delete(f)},set(v){value=v;for(const f of subs)f()}}
 }
-function client({origin='dsh-app://app',local=true,remoteBoot=false}={}){
+function client({origin='dsh-app://app',local=true,remoteBoot=false,document}={}){
   let module,definition,focused,expanded=false,cleanup
   const graph=[],calls=[],slots=new Map(),watches=new Map(),starts=new Map(),opens=[],closes=[]
   const generation=source({id:1}),mounted=source('first'),openTabs=source([{sessionId:'first',tabId:'files',kind:'files'}])
@@ -20,7 +20,7 @@ function client({origin='dsh-app://app',local=true,remoteBoot=false}={}){
   const window={location:new URL(origin),...(remoteBoot?{__DSH_REMOTE_CHANNEL_BOOT__:{}}:{}),__ModuleLoader__:{load(reg){graph.push(reg.id);module=reg.factory(name=>{
     assert.equal(name,'react');return React
   })}}}
-  runInNewContext(code,{window,URL,AbortController,AbortSignal,setTimeout,clearTimeout,Promise})
+  runInNewContext(code,{window,document,URL,AbortController,AbortSignal,setTimeout,clearTimeout,Promise})
   assert.deepEqual(graph,['dsh-openpocket'])
   async function call(channel,endpoint,payload,signal){
     assert.equal(channel,'/api')
@@ -171,6 +171,37 @@ test('paired dsh-remote-web-ui shell maps loopback panel URL to same-origin /rem
   await later()
   assert.equal(c.body('first').type,'iframe')
   assert.equal(c.body('first').props.src,'/remote/sidebar/openpocket/p/'+'a'.repeat(64)+'/')
+  await c.dispose()
+})
+
+test('portrait controls never reuse a different session or a previous connection URL', async () => {
+  function element() {
+    return {style:{}, children:[], append(...items){this.children.push(...items)}, remove(){},
+      setAttribute(){}, getAttribute(name){return this[name]}, removeAttribute(name){delete this[name]},
+      addEventListener(name, fn){this[name]=fn}}
+  }
+  const body=element()
+  body.classList={contains:()=>true}
+  const c=client({origin:'https://pair.example.invalid',remoteBoot:true,document:{body,createElement:element}})
+  const [pill,overlay]=body.children, frame=overlay.children[2]
+  c.watches.get('first')({action:'open',revision:1,url:privateUrl})
+  await later()
+  pill.click()
+  assert.equal(frame.src,c.body('first').props.src)
+  c.mounted.set('second')
+  assert.ok(!frame.src)
+  pill.click()
+  assert.ok(!frame.src && c.starts.has('second'))
+  c.starts.get('second')({action:'open',revision:2,url:privateUrl.replace('aaaa','bbbb')})
+  await later()
+  assert.equal(frame.src,c.body('second').props.src)
+  c.generation.set({id:2})
+  assert.ok(!frame.src)
+  c.watches.get('second')({action:'open',revision:2,url:privateUrl})
+  await later()
+  assert.ok(frame.src)
+  c.generation.set(undefined)
+  assert.ok(!frame.src)
   await c.dispose()
 })
 

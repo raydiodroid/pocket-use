@@ -6,14 +6,15 @@ import {EventEmitter} from 'node:events'
 import {randomUUID} from 'node:crypto'
 import {desktop} from '../dsh-openpocket/native/local.mjs'
 import {desktopReceiver} from '../dsh-openpocket/native/desktop-rtmp.mjs'
-import {connectBridgeWire, createDesktopBridge} from '../dsh-openpocket/lib/index.js'
+import {createDesktopBridge} from '../dsh-openpocket/lib/index.js'
+import {connectAppleBridgeWire} from '../dsh-openpocket/lib/remote-bridge.js'
 
 const source=readFileSync(0)
 assert.ok(source.length>0 && source.length<8192)
 const selected={enable:true,deviceId:randomUUID(),localAddress:'192.168.9.1',publisher:'192.168.9.2'}
 const signal=AbortSignal.timeout(5000)
 const {wire,token}=await desktop(process.argv[2],selected)
-const native=await connectBridgeWire(wire,token,signal)
+const native=await connectAppleBridgeWire(wire,token,signal)
 let accept
 const server=Object.assign(new EventEmitter(),{listen(opts,ready){queueMicrotask(ready)},close(){}})
 const d=createDesktopBridge(desktopReceiver(native,selected,fn=>{accept=fn;return server}),selected)

@@ -6,6 +6,8 @@
 
 DSH 会话、工具、起停播流程与隐私规则由共用插件处理。iOS 侧负责静态绑定、蓝牙与媒体收发、音频路由、原生取景、钥匙串和前后台生命周期。宿主负责展示系统授权、接收用户操作并释放所选设备。
 
+Apple 本机控制通道在 `ready` 消息中声明 `motionPolicy=2`。该版使用每 °/s 对应 21.6 个协议单位的速度换算，速度向量和角度动作的上限均为 120°/s。插件与 Swift 分别校验。缺少该字段或版本不符时，插件关闭该通道并提示更新。单独的扫描通道仍可用。
+
 ## 1. 加入 app target
 
 先在具备上游访问权限的开发机从 imsai-sh/fish-pocket 建立自己的 Fork，记录选用的上游提交，在本地检出该提交的工作分支。按项目 MIT 许可保留 LICENSE、版权与许可声明；嵌入框架遵循各自许可证。个人侧载可使用自己的签名团队。[Fish Pocket 上游](https://github.com/imsai-sh/fish-pocket)
@@ -71,7 +73,7 @@ async function activatePocket({ apple, ctx, platformServices, chosenSession,
 }
 ~~~
 
-宿主在可释放的 Cordis 作用域安装 openpocketPlatform，断开时释放该作用域，再为重连提供新实例。platformServices 提供主会话图像能力、短期凭据解析和可选的语音服务，Apple 桥内置 ImageIO 时间戳拼图。宿主可接入表情图片读取与模型链路状态。consent 来自本次起播确认，包含 execute 与 confirmRisk。Wi-Fi 密码、fd 和短期令牌只在内存传递，不放入 URL、配置、命令行、调试日志或 ViewState。每次领取只成功一次。用户停止后先 await 宿主 close，再调用 FishPocketSelection.shared.release()；关闭未领取选择时也调用 release()。
+宿主在可释放的 Cordis 作用域安装 openpocketPlatform，断开时释放该作用域，再为重连提供新实例。platformServices 提供主会话图像能力、短期凭据解析和可选的语音服务，Apple 桥内置 ImageIO 时间戳拼图。宿主可接入表情图片读取与模型链路状态。consent 来自本次起播确认，包含 execute 与 confirmRisk。Wi-Fi 密码、fd 和短期令牌只在内存传递，不放入 URL、配置、命令行、调试日志或 ViewState。每次领取只成功一次。用户停止后先 await 宿主 close，再调用 FishPocketSelection.shared.release()；关闭未领取选择时也调用 release()。Node 端意外退出时，原生桥按会话标识清理本代选择，旧连接的关闭回调不会撤销重连后的选择。
 
 ### 原生取景与本机凭据
 

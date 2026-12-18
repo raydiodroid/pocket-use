@@ -50,9 +50,9 @@
 - **pocket_look** 选择稳定图或近期变化帧（最多八帧）。selectVisionFrames 按 epoch、PTS、有效年龄和采集下界筛选/去重；Services.image 由宿主组合带时间戳的拼图、登记 DSH JPEG 附件。工具返回可渲染的附件和证据时间。
 - **pocket_move_gimbal** 支持三种互斥模式：① 相对三轴增量（工具包络 yaw ±240°、pitch ±120°、roll ±45°；单帧 `04/14` 硬限 ±45° yaw、±30° pitch/roll 并随 5–120°/s 自动分段，Roll 非零时 `flags=0`、为零时 `flags=4`）；② 相对手柄绝对目标角（yaw `[-235,58]`、pitch `[-70,120]`、roll `[-45,45]`）；③ 定时角速度扫拍（`04/0C`，按实机 21.6 线单位/`°/s` 1:1 标定，合成向量 ≤120°/s、200–5000 ms，结束或中断必发零速制动）。并发单写者、最短 1 秒间隔；实时核查 `04/05` 姿态、`blocked` 与分轴限位（`yawLimit`/`pitchLimit`/`rollLimit`），触限即由机身与本地双层停转并返回结构化限位轴、角度与退出指引；最终返回转稳后的实拍 JPEG。
 - **pocket_recenter** 支持 `center` / `selfie` / `pitch_and_yaw` / `pitch_only` / `roll_only` / `yaw_only`，编码为 `04/4C` 的 `FE 01/09/03/04/05/06`。分别核对对应轴的终点位移、匹配应答与转稳证据后返回确认状态。
-- **pocket_status** 返回 BLE/RTMP、控制路径、声源、DSH 和模型链路、`04/05` 姿态、`limitAxes`、`gimbalLimits` 及已核实的电量/温度/过热信息。姿态过期会清空，设备未知数值使用 null。堵转锁定当前动作会话；触发单轴机械限位时终止本次越界动作并返回明确限位轴诊断，同时保留反方向退出、回中与取景能力。
+- **pocket_status** 返回 BLE/RTMP、控制路径、声源、DSH 和模型链路、`04/05` 姿态、`limitAxes`、`gimbalLimits` 及已核实的电量/温度/过热信息。姿态过期会清空，设备未知数值使用 null。`canConfirmPostMotionFrame` 指示接收器能否验证转稳后的采集时刻。堵转锁定当前动作会话；触发单轴机械限位时终止本次越界动作并返回明确限位轴诊断，同时保留反方向退出、回中与取景能力。
 
-DUML 编解码按 v1 10 位帧长、little-endian 序号、头 CRC8 初值 0x77 和帧 CRC16 初值 0x3692 实现。白名单登记地址、命令、访问等级和类型化载荷编码；当前登记相机与云台 00/01 型号查询、Wi-Fi 07/19 国家码查询、相对角度及回中/自拍。只读查询只解析固定字段，姿态解析限于合法 04/05 推送。模型仅见语义工具。扩展变焦、拍照等命令时，须逐条在命令表定位证据、增加编码与回应匹配，明确状态/授权/限位和回归向量；未知 handler、通用空载荷探测及任意原始写入均无法从工具入口调用。[命令表](DUML_COMMAND_TABLE.md)
+DUML 编解码按 v1 10 位帧长、little-endian 序号、头 CRC8 初值 0x77 和帧 CRC16 初值 0x3692 实现。白名单登记地址、命令、访问等级和类型化载荷编码；Apple 在 Swift 层独立校验，Windows 两次复用 JS 指令规则并由工作进程校验传输条件。只读查询只解析固定字段，姿态解析限于合法 04/05 推送。模型仅见语义工具。扩展变焦、拍照等命令时，须逐条在命令表定位证据、增加编码与回应匹配，明确状态/授权/限位和回归向量；未知 handler、通用空载荷探测及任意原始写入均无法从工具入口调用。[命令表](DUML_COMMAND_TABLE.md)
 
 ## 主动观察与静默回收
 
@@ -71,6 +71,8 @@ DUML 编解码按 v1 10 位帧长、little-endian 序号、头 CRC8 初值 0x77 
 `SpeechConfig` 包含 provider、credentialRef、sttModel、ttsModel、voice；configuredSpeech 将配置交给宿主注册的工厂。[内置 OpenAI 兼容适配](../dsh-openpocket/src/providers/openai-compat.ts) 按声源流式接收 16/48 kHz PCM，VAD 段结束时封装 WAV 并调用 /audio/transcriptions。该 HTTP 接口每段返回最终转写。/audio/speech 响应以 PCM 分块播放，/chat/completions 接收选中 JPEG 的 data URL。每次请求即时解析凭据引用，取消和超时覆盖响应体。服务商需分别提供所选接口和模型。语音只提交最终转写与声源，DSH 决定回复、视觉使用和工具。仅对可见回复分句、清理 Markdown 与跨块代码围栏。字幕先更新，再由单写者播放 TTS 流。Cordis 广播 openpocket/audio-input（带 source/格式/时戳的 PCM）和 openpocket/audio-output（话语 ID、实际播放阶段/路由，或 PCM 块），订阅者按授权在内存消费。
 
 外放的保护窗从实际开始出声起，到最后实际停声加上实测 RTMP 回返延迟及抖动；保护期持续接收画音，抑制 STT。保护期后用最近已播文本的归一化匹配再过滤残余自回声；手动打断停止播音。耳机路由下 user_mic 的新语音可自然打断。宿主在启动和每次路由变化时提供实际输出路由，声卡/热点/档位变化后重测延迟。无实测参数时先完成手册中的短音标定。
+
+以下 A/B 布局是原生宿主可选的呈现方案。默认 Web 工作台提供取景与设备控制，表情、字幕、静音和停看等功能取决于宿主接入。Live2D 由独立插件提供。
 
 形态 A 默认大屏展示 expressionImage/cardImage 与字幕，可折叠的 previewId 小窗，底部常驻急停、静音、停看、回中；右上角手动一键切 B。B 以同一实时取景为主，叠加字幕、BLE/RTMP/DSH/模型状态、声源与方向微调。两个视图共享 ViewState、订阅和会话。静音停止输出，停看撤销主动视觉；手动微调和回中走同一运动限位。急停先在本机撤销会话、采集及播放，并在控制链仍可用时调用经过授权的宿主停播回退。实际停播欠确认需提示操作者检查机身。
 

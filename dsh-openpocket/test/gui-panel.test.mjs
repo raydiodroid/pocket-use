@@ -45,6 +45,7 @@ test('loading wizard and SSE never scans; only a current click-selected candidat
   const html=await (await p.handle(new Request(origin+'/'))).text()
   assert.match(html,/<details[^>]+id="wizard"[^>]+open/);assert.match(html,/type="password"/)
   assert.match(html,/type="checkbox" id="require-new-pairing"/)
+  assert.match(html,/id="maximum-delay"[^>]*value="600"/)
   const sse=await get(p,'events'),reader=sse.body.getReader()
   const initial=await readEvent(reader)
   assert.deepEqual(initial.connection,{available:true,capabilities:fullBridge,stage:'idle',generation:0,scanGeneration:0})

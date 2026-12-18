@@ -181,7 +181,7 @@ interface SidebarSession {
       const online=!!connection.generation.getSnapshot()
       for(const s of sessions.values()){
         s.watch?.abort();s.watch=undefined;s.revision=0;s.error=undefined;s.closedCount++
-        if(!online)s.url=undefined
+        if(!online || pairedRemote)s.url=undefined
       }
       publish();sync()
     }
@@ -302,25 +302,25 @@ interface SidebarSession {
 
           const activeUrl = () => {
             const key = sidebar.mounted.getSnapshot()
-            if (key && sessions.get(key)?.url) return sessions.get(key)!.url!
-            for (const s of sessions.values()) if (s.url) return s.url
-            return undefined
+            return key && connection.generation.getSnapshot() ? sessions.get(key)?.url : undefined
           }
           const renderPortrait = () => {
             const portrait = document.body.classList?.contains('dsh-remote-portrait') === true
             pill.style.display = portrait && !modalOpen ? 'inline-flex' : 'none'
             overlay.style.display = portrait && modalOpen ? 'flex' : 'none'
-            if (portrait && modalOpen) {
-              const raw = activeUrl()
-              if (raw) {
-                const targetSrc = iframeSrcFor(raw)
-                if (frame.src !== targetSrc && !frame.src.endsWith(targetSrc)) frame.src = targetSrc
-                frame.style.display = 'block'
-                waitBox.style.display = 'none'
-              } else {
-                frame.style.display = 'none'
-                waitBox.style.display = 'block'
-              }
+            const raw = portrait && modalOpen ? activeUrl() : undefined
+            if (raw) {
+              const targetSrc = iframeSrcFor(raw)
+              if (frame.getAttribute('src') !== targetSrc) frame.src = targetSrc
+              frame.style.display = 'block'
+              waitBox.style.display = 'none'
+            } else {
+              frame.removeAttribute('src')
+              frame.style.display = 'none'
+              const key = sidebar.mounted.getSnapshot()
+              waitBox.textContent = (key && sessions.get(key)?.error) ||
+                (connection.generation.getSnapshot() ? '正在打开或同步当前会话的 OpenPocket 控制台…' : '连接已断开。')
+              waitBox.style.display = 'block'
             }
           }
           pill.addEventListener('click', () => {
@@ -334,6 +334,7 @@ interface SidebarSession {
           })
           closeBtn.addEventListener('click', () => { modalOpen = false; renderPortrait() })
           const offPortraitSub = subscribe(renderPortrait)
+          observers.push(sidebar.mounted.subscribe(() => { modalOpen = false; renderPortrait() }))
           const obs = typeof MutationObserver !== 'undefined'
             ? new MutationObserver(renderPortrait) : undefined
           obs?.observe(document.body, { attributes: true, attributeFilter: ['class'] })

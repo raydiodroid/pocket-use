@@ -113,6 +113,35 @@ async function start(t, camera, overrides = {}, writeDiagnostic, connectForm = f
   return {client, pending, host, count}
 }
 
+test('stop cancels a connection while its scan is still releasing the adapter', async t => {
+  const finish = Promise.withResolvers()
+  let scanSignal
+  const {io,count} = injectedIO({}, {
+    async discover(_path, op, emit) {
+      scanSignal = op
+      emit(device)
+      await finish.promise
+      return [device]
+    },
+  })
+  const host = createPocketHost({})
+  const gui = await createPocketConsole(host, {sessionId:'fixture'}, io)
+  t.after(async () => { finish.resolve(); await gui.close(); await host.dispose() })
+  const client = panelClient(host.panel)
+  const scan = client.post('scan', {generation:0})
+  await later()
+  const {generation,scanGeneration} = (await client.state()).connection
+  const connect = client.post('connect', {...form,generation,scanGeneration})
+  await later()
+  assert.equal(scanSignal.aborted,true)
+  const stop = client.post('stop', {})
+  await later()
+  finish.resolve()
+  assert.deepEqual((await Promise.all([scan,connect,stop])).map(r=>r.status),[409,409,204])
+  assert.equal((await client.state()).connection.stage,'idle')
+  assert.equal(count.launch,0)
+})
+
 test('the compatibility entry point uses the same console and only desktop Apple can open an external browser', () => {
   assert.equal(createMacConsole,createPocketConsole)
   for(const name of ['darwin','ios','win32','linux','android']) {
@@ -174,9 +203,19 @@ test('scan, screen approval, both RTMP tracks, JPEG, PCM meter and 04/05 drive r
   camera.audio()
   assert.equal((await pending).status, 204)
   assert.equal(host.session('current').status().rtmp, 'streaming')
+  const session=host.session('current')
+  assert.equal(session.status().canConfirmPostMotionFrame,false)
+  const beforeMove=camera.packets.length
+  const s=new AbortController().signal
+  for (const call of [()=>session.move(5,0,s),()=>session.moveAbsolute({pitchDeg:5},s),
+    ()=>session.moveVelocity({yawDps:5,durationMs:200},s)]) {
+    await assert.rejects(async()=>call(),/未标定.*未移动/)
+  }
+  assert.equal(camera.packets.length,beforeMove)
   assert.equal(host.session('other'), undefined)
   assert.equal((await client.state()).view.profile,'720p')
   camera.video(); camera.audio(); camera.pose(12, -3, 0x41)
+  assert.equal(session.status().canConfirmPostMotionFrame,true)
   const live = await client.state()
   assert.deepEqual(live.telemetry.attitude,{yawDeg:12,pitchDeg:-3,rollDeg:-1,blocked:true,limit:true})
   assert.ok(Math.abs(live.telemetry.dbfs - 20*Math.log10(0.5)) < 0.001)

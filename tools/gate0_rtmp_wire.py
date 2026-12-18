@@ -142,10 +142,13 @@ class ChunkStream:
     body: bytearray = field(default_factory=bytearray)
     partial: bool = False
     started: float = 0
+    received_ms: float | None = None
 
 
 class ChunkReader:
-    def __init__(self):
+    def __init__(self, input_clock=None):
+        self.input_clock = input_clock
+        self.received_ms = None
         self.size = 128
         self.channels = {}
         self.buffered = 0
@@ -158,6 +161,7 @@ class ChunkReader:
     def next(self, read):
         """Consume exactly one chunk, allowing interleaved chunk streams."""
         first = read(1)[0]
+        first_ms = self.input_clock() if self.input_clock else None
         fmt, channel = first >> 6, first & 63
         if channel == 0:
             channel = 64 + read(1)[0]
@@ -189,6 +193,7 @@ class ChunkReader:
                 state.timestamp = (state.timestamp + state.delta) & 0xffffffff
         if not state.partial:
             state.started = time.monotonic()
+            state.received_ms = first_ms
         elif time.monotonic() - state.started > IDLE_TIMEOUT:
             raise ProtocolError("partial message timeout")
         n = min(self.size, state.length - len(state.body))
@@ -202,6 +207,7 @@ class ChunkReader:
         body = bytes(state.body)
         state.body = bytearray()
         self.buffered -= len(body)
+        self.received_ms = state.received_ms
         return state.kind, state.stream_id, state.timestamp, body
 
 
@@ -251,17 +257,19 @@ class DecoderPipe:
 
 
 class Publisher:
-    def __init__(self, conn, start_decoder):
+    def __init__(self, conn, start_decoder, *, session_seconds=3600, chunk_reader=None):
         self.conn = conn
         self.start_decoder = start_decoder
         self.decoder = None
-        self.chunk = ChunkReader()
+        self.chunk = chunk_reader if chunk_reader is not None else ChunkReader()
         self.tx_size = 128
         self.window = ACK_WINDOW
         self.received = self.acked = 0
         self.handshaken = self.connected = self.created = self.published = self.done = False
         self.negotiation_deadline = time.monotonic() + NEGOTIATE_TIMEOUT
-        self.session_deadline = time.monotonic() + 3600
+        # Gate 0 trials retain a hard cap. Continuous receivers still enforce
+        # negotiation, idle-read and partial-message deadlines independently.
+        self.session_deadline = math.inf if session_seconds is None else time.monotonic() + session_seconds
 
     def read(self, n):
         data = bytearray()

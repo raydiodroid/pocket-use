@@ -18,7 +18,7 @@ The core plugin [`dsh-openpocket`](dsh-openpocket/README.md) is written in pure 
 flowchart LR
   P3["DJI Osmo Pocket 3 (HG212)<br/>BLE GATT · RTMP 480p-1080p + 48kHz Mic · STA UDP:9004"]
   Bridge["Native Hardware Bridges<br/>macOS / iOS Swift · Windows WinRT/FFmpeg · Android Contract"]
-  Plugin["dsh-openpocket (Pure TS / ESM · 0 Runtime Deps)<br/>Dual DUML Allowlist · State Machine · 16x9 Diff · 12 AI Tools · MCP Server · Web Workbench"]
+  Plugin["dsh-openpocket (Pure TS / ESM · 0 Runtime Deps)<br/>DUML Allowlist · State Machine · 16x9 Diff · 12 AI Tools · MCP Server · Web Workbench"]
   Host["AI Host<br/>DeepSeek Harness Plugin / Standard stdio MCP (openpocket-mcp)"]
   Ext["External Consumers<br/>SpeechProvider / Desktop Pet Plugins / 127.0.0.1 Read-Only Streams"]
 
@@ -40,7 +40,7 @@ All platforms use the same plugin for DSH sessions, connection steps, camera com
 - **Native Onboard ActiveTrack 6.0**: Click or drag a bounding box directly on the live viewfinder — or invoke `pocket_track_subject` (`02/A6` target box, `02/A5` status poll, `02/89` live box telemetry with automatic stale-clear when cancelled on the camera body) — without interrupting the RTMP stream (verified on Pocket 3 firmware `01.07.05.01`).
 - **Live-Verified Camera Controls, Token-Saving Vision & Soft Privacy Pause**: Always-visible `1.0×–4.0×` digital zoom (`02/B8`, encoded in `0.1 mm` units from 20 mm equivalent: `200..800`) plus a collapsible advanced panel that auto-reads real camera state on expand (AF-C/AF-S focus, Product Showcase, AE Lock, AE/M exposure, EV, white balance, ISO, ISO max, manual shutter, anti-flicker). Includes exposure-compensated zero-mean `16×9` luma-grid change detection (`pocket_compare_frames` returns pure JSON hotspots instead of raw JPEGs to save VLM tokens) and one-click Host Privacy Pause without tearing down the link.
 - **Multi-Source Audio, Read-Only Local Streams & Extension Seams**: Defaults to cross-session sharing (`sessionScope: shared`). Intentionally ships without bundled STT/TTS; exposes `ctx.openpocket` hooks (`setSpeechProvider`, `notifyExternalPlayback` for `EchoGuard`, `onVideoFrame`, `setInputMode`, `setWatch`) and `openpocket/audio-input` events for external speech or companion plugins. The workbench uses the Pocket 3 mic. DSH chooses its own audio inputs. The workbench also offers optional `127.0.0.1` read-only `/video/mjpeg`, `/snapshot.jpg`, `/audio/wav`, and `/audio/pcm`.
-- **Dual-Layer Safety & Credential Hygiene**: Every hardware write passes allowlist validation in both TypeScript and the native bridge. If you opt in, OpenPocket saves one network in Apple Keychain or Windows Credential Manager after streaming starts successfully. Saved passwords stay out of browser responses and diagnostic logs. Local debug access is off by default and uses a `0600` loopback lease that auto-revokes after 30 minutes.
+- **Device writes and privacy** — TypeScript validates device commands. Apple checks them independently in Swift. Windows repeats the same policy in its adapter and checks transport constraints in its native workers. If you opt in, OpenPocket saves one network in Apple Keychain or Windows Credential Manager after streaming starts successfully. Saved passwords stay out of browser responses and diagnostic logs. Local debug access is off by default and uses a `0600` loopback lease that auto-revokes after 30 minutes.
 
 ---
 
@@ -90,7 +90,7 @@ node dsh-openpocket/bin/openpocket-console.mjs
 
 ### Option 3: Zero-Dependency MCP Server (Antigravity / Codex / Claude Code / Cursor)
 
-Use Pocket 3 from any standard stdio MCP host without DSH — exposing all 12 `pocket_*` tools (returning standard MCP `image/jpeg` blocks) plus `pocket_console` for the local browser control panel:
+For a source checkout, first run `(cd dsh-openpocket && node build.mjs)` from the repository root. The release archive includes `lib/` and can run `package/bin/openpocket-mcp.mjs` directly after extraction. Use the absolute path to your entry point below.
 
 ```json
 {
@@ -104,8 +104,8 @@ Use Pocket 3 from any standard stdio MCP host without DSH — exposing all 12 `p
 ```
 
 - **macOS**: uses the compiled `~/.local/share/openpocket/bin/openpocket-mac` helper automatically (or pass `--helper /abs/path`).
-- **Windows**: auto-reads `windowsPaths` read-only from `~/.dsh/profiles/desktop/cordis.patch.yml` if DSH is installed, or accepts `--windows-paths /abs/path.json` / `--python --worker --ble --ffmpeg`.
-- Ask your AI to call `pocket_console` (or pass `--open`) to open the loopback browser console for BLE pairing, connection, and Privacy Pause. All diagnostics go to `stderr`; `stdout` is strictly JSON-RPC 2.0.
+- **Windows** — Upgrade the plugin and Windows bridge together. OpenPocket uses `windowsPaths` from `~/.dsh/profiles/desktop/cordis.patch.yml` only if it finds one supported OpenPocket configuration. For multiple instances or other YAML formats pass `--windows-paths /abs/path.json` or all four executable paths explicitly.
+- Call `pocket_console` for the loopback URL or use `--open` on macOS. The URL grants control and remains reusable until the service closes. Keep it private. End each JSON-RPC message with a newline. Closing standard input cancels device tasks.
 
 See [Mac GUI Quickstart (CN)](docs/MAC_GUI_QUICKSTART.md), [Desktop & Remote Bridge (CN)](docs/DESKTOP_DSH_BRIDGE.md), [iOS Fish Pocket Integration (CN)](docs/IOS_FISH_POCKET_INTEGRATION.md), and [Android DSH Go Bridge (CN)](docs/ANDROID_DSH_GO_BRIDGE.md).
 
@@ -133,7 +133,7 @@ See [Mac GUI Quickstart (CN)](docs/MAC_GUI_QUICKSTART.md), [Desktop & Remote Bri
 ## Design & Operational Boundaries
 
 - **Onboard Display & USB Boundary**: Read-only hardware audits of `2ca3:0020` (USB IF4 + RNDIS) and `2ca3:0023` (USB Webcam) on `HG212 / 01.07.05.01` confirmed that un-jailbroken retail firmware provides no custom OSD/GUI injection path and no hidden debug shell. Custom expressions, cards, captions, and interactive UI therefore live cleanly on the host side ([USB & Display Boundary Report (CN)](docs/USB_AND_DISPLAY_BOUNDARY.md)).
-- **Publisher Verification & Delay Bounds**: Leave the camera IPv4 field blank to have the panel check and fill in the current stream’s source address automatically. Enter a fixed address to accept only that source. When the receiver delay upper bound is uncalibrated, live preview still works, while post-settle vision tools wait for verifiable capture-time evidence and may time out.
+- **Publisher Verification & Delay Bounds**: Leave the camera IPv4 field blank to have the panel check and fill in the current stream’s source address automatically. Enter a fixed address to accept only that source. If `pocket_status.canConfirmPostMotionFrame` is false, preview and manual control remain available. `pocket_move_gimbal` declines the request before moving. After manual motion, vision and observation also require a confirmed new frame. Enter a measured upper delay bound in advanced settings and reconnect.
 - **Privacy & Stop Ordering**: Privacy pause immediately drops queued media; stopping a stream disables host media fan-out before awaiting camera stop ACKs. Pure recenter checks attitude without invoking external vision services.
 - **Session Scope**: Default `sessionScope: shared` allows panel handoff across sessions while proactive observation stays bound to the originating session. Configure `sessionScope: bound` for strict single-session isolation.
 
@@ -173,7 +173,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tools/check_openpocket_docs.py
 ```
 
-Optional strict TypeScript check when `tsc` is installed (not required to build or run the plugin):
+Run the strict TypeScript check with a local compiler before release. Normal builds and the plugin runtime do not require `tsc`.
 
 ```sh
 (cd dsh-openpocket && tsc --noEmit)

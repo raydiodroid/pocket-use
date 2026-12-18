@@ -5,6 +5,8 @@ const codes = {
   WIFI_SAVED_UNAVAILABLE:['wifi-saved','未能读取已保存的 Wi-Fi 凭据，请重新输入密码或点击「清除已保存」后重试。'],
   START_FAILED:['startup','设备启动未完成，请重新扫描后重试。'],
   HELPER_START:['helper','无法启动或认证本机助手，请重新编译并检查 helper 路径和执行权限。'],
+  APPLE_BRIDGE_VERSION:['helper','Apple 桥的云台控制版本不匹配。请用配套源码重新编译 macOS 助手或更新 iOS 宿主。'],
+  WINDOWS_WORKER_START:['helper','Windows 媒体助手握手失败。请将 Windows 桥与插件一同升级，并检查 Python、worker.py 和 FFmpeg 路径。'],
   BLE_SCAN_TIMEOUT:['scan','蓝牙扫描未在期限内完成，请检查系统蓝牙权限并重试。'],
   BLE_UNAUTHORIZED:['bluetooth','系统未授权蓝牙，请在系统隐私设置中检查本机助手的权限。'],
   BLE_UNAVAILABLE:['bluetooth','系统蓝牙当前不可用，请检查蓝牙状态。'],

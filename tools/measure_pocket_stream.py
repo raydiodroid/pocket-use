@@ -450,7 +450,7 @@ def load_worker(path):
 
 
 def main(argv):
-    if (len(argv) != 8 or argv[3] != '--private-media' or sys.platform != 'win32'
+    if (len(argv) != 8 or argv[3] not in ('--private-media', '--private-media-v2') or sys.platform != 'win32'
             or not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1))):
         return 2
     path, destination, executable = Path(argv[1]), Path(argv[2]), Path(argv[6])

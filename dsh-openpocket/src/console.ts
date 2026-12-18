@@ -104,7 +104,7 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
     return owner.release
   }
   async function stop() {
-    if(scan) {
+    if(scan && !current) {
       const pending=scan
       pending.abort.abort()
       await pending.done.catch(()=>{})
@@ -353,12 +353,6 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
     async connect(input) {
       if(closed || current || stopping || !candidates.has(input.deviceId))throw Error('Select a scanned camera')
       if(!allowsConnection(capabilities,input)) throw new StartupError('FORM_INVALID')
-      if(scan) {
-        const pendingScan = scan
-        pendingScan.abort.abort()
-        await pendingScan.done.catch(() => {})
-      }
-      if(closed || current || stopping || !candidates.has(input.deviceId))throw Error('Select a scanned camera')
       const receiverToCheck = input.networkMode === 'ap' && input.autoSwitchWifi === true && !input.localAddress ? '192.168.2.2' : input.localAddress
       validateStreamConfig({receiver:receiverToCheck,networkMode:input.networkMode,ssid:input.ssid,password:input.password,resolution:input.resolution})
       if(!['ble','sta'].includes(input.controlRoute))throw Error('Invalid control route')
@@ -366,7 +360,16 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
       panel.setWifiRestoreWarning(false)
       panel.setWifiSaveWarning(false)
       current=owner
-      owner.start=Promise.resolve().then(()=>start(owner,input)).catch(async error=>{
+      // Stop must own the connection even while the scan is releasing the radio.
+      const pendingScan = scan
+      owner.start=Promise.resolve().then(async()=>{
+        if(pendingScan) {
+          pendingScan.abort.abort()
+          await pendingScan.done.catch(()=>{})
+        }
+        owner.work.signal.throwIfAborted()
+        return start(owner,input)
+      }).catch(async error=>{
         await release(owner).catch(()=>{})
         throw error
       })

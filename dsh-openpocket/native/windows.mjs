@@ -148,13 +148,36 @@ export function listCandidates(executable, signal) {
   })
 }
 
+// One bounded, pipe-only crop per lease. The existing FFmpeg binary receives
+// a single JPEG from memory. The normalized region is checked at both edges.
+export function windowsCropImage(ffmpeg, {jpeg,x,y,width,height}, signal) {
+  signal.throwIfAborted()
+  const bytes=Buffer.from(jpeg,'base64')
+  if(bytes.length>1048576 || bytes[0]!==255 || bytes[1]!==216)throw Error('Invalid JPEG')
+  const filter=`crop='max(16,ceil(iw*${width}))':'max(16,ceil(ih*${height}))':floor(iw*${x}):floor(ih*${y}):exact=1`
+  return new Promise((resolve,reject)=>{
+    const child=execFile(ffmpeg,['-nostdin','-loglevel','error','-protocol_whitelist','pipe',
+      '-max_pixels','2359296','-f','mjpeg','-i','pipe:0','-frames:v','1','-vf',filter,
+      '-q:v','3','-f','mjpeg','pipe:1'],
+      {windowsHide:true,encoding:'buffer',maxBuffer:1048576,timeout:4000,signal},(err,out)=>{
+        if(err || signal.aborted || out[0]!==255 || out[1]!==216)return reject(Error('Windows JPEG crop failed'))
+        resolve(out.toString('base64'))
+      })
+    child.stdin.on('error',()=>{})
+    child.stdin.end(bytes)
+  })
+}
+
 export function windowsWorkers(selection, paths) {
   if (process.platform !== 'win32' || ![paths.python,paths.worker,paths.ble,paths.ffmpeg].every(p=>typeof p==='string'&&isAbsolute(p)))
     throw Error('Windows requires fixed absolute paths to the local worker and tools')
   return {
-    media:()=>helper(paths.python,['-I','-B','-u',paths.worker,'--private-media',selection.localAddress,
+    // Legacy workers stamp media after decoding. Reject those at startup,
+    // before opening BLE or starting the camera.
+    media:()=>helper(paths.python,['-I','-B','-u',paths.worker,'--private-media-v2',selection.localAddress,
       selection.publisher ?? '-',paths.ffmpeg,String(selection.maximumDelayMs ?? '-')]),
     ble:()=>helper(paths.ble,['--private-ble',selection.deviceId]),
+    crop:(args,signal)=>windowsCropImage(paths.ffmpeg,args,signal),
   }
 }
 
@@ -165,6 +188,8 @@ export async function openWindowsPort(selection, factories, signal) {
   if(auto && typeof selection.confirmPublisher!=='function')throw new StartupError('FORM_INVALID')
   const epoch = randomUUID(), events = new Set(), closedEvents = new Set(), workers = new Map(), pending = new Map()
   const publisherLifetime=new AbortController()
+  let resumeAfter=-Infinity
+  let cropping=false
   let approval,bounds,lateFrame,lateTimer
   let serial=0, closed=false, bleLost=false
   const failure=()=>Error('Windows bridge operation unavailable')
@@ -175,6 +200,15 @@ export async function openWindowsPort(selection, factories, signal) {
   }
   publisherLifetime.signal.addEventListener('abort',clearLateFrame,{once:true})
   function deliver(event){
+    if((event.name==='frame'||event.name==='camera') && resumeAfter!==-Infinity){
+      // FFmpeg may emit a sample received during pause after resume. Compare
+      // its *first* TCP read against the upper bound of the resume clock.
+      const {sourceAtMs,pcm,channels,sampleRateHz}=event.data
+      const duration=event.name==='camera'
+        ? 1000*Buffer.byteLength(pcm,'base64')/(2*channels*sampleRateHz) : 0
+      const earliest=sourceAtMs-duration-(selection.maximumDelayMs??0)
+      if(!Number.isFinite(sourceAtMs)||sourceAtMs>event.atMs||!Number.isFinite(earliest)||earliest<=resumeAfter)return
+    }
     for(const fn of events)fn(event)
   }
   function preview(event){
@@ -322,8 +356,12 @@ export async function openWindowsPort(selection, factories, signal) {
     }
     // The first private QPC query can include launching Python. Both use the
     // existing worker command and never load or invoke the BLE worker.
-    bounds=await sample(await sample())
-    return {epoch,now:()=>performance.now()+bounds.upper,controlNow:()=>performance.now()+bounds.lower,
+    try { bounds=await sample(await sample()) }
+    catch {
+      signal.throwIfAborted()
+      throw new StartupError('WINDOWS_WORKER_START')
+    }
+    return {epoch,supportsCrop:!!factories.crop,now:()=>performance.now()+bounds.upper,controlNow:()=>performance.now()+bounds.lower,
       ...(auto?{verifyPublisher:s=>authorize(s,false)}:{}),
       close,onClose(fn){if(closed)fn();else closedEvents.add(fn);return ()=>closedEvents.delete(fn)},
       onEvent(fn){events.add(fn);return ()=>events.delete(fn)},
@@ -334,7 +372,19 @@ export async function openWindowsPort(selection, factories, signal) {
         if(method==='rtmp.stop')publisherLifetime.abort()
         if(method==='sta.close')approval?.abort()
         if(method==='sta.open' && auto)return authorize(s,true)
-        if(method==='display.update')return true // the DSH panel already owns and renders ViewState
+        if(method==='display.crop'){
+          if(!factories.crop || cropping)throw failure()
+          cropping=true
+          try { return await factories.crop(args,AbortSignal.any([s,publisherLifetime.signal])) }
+          finally { cropping=false }
+        }
+        if(method==='display.update'){
+          if(args.view.privacyPaused===true){
+            resumeAfter=Infinity
+            clearLateFrame()
+          }else if(resumeAfter===Infinity)resumeAfter=now()
+          return true // the DSH panel already owns and renders ViewState
+        }
         if(method==='ble.scan')return [{id:selection.deviceId,name:null}] // operator-selected OS address
         if(method.startsWith('ble.')){
           return invoke('ble',method,method==='ble.connect'?{deviceId:selection.deviceId}:args,s)

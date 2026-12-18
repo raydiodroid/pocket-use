@@ -187,6 +187,8 @@ export interface ControlCommandResult {
 }
 
 export interface Status {
+  /** Whether this receiver can prove a frame was captured after settling. */
+  canConfirmPostMotionFrame?: boolean
   ble: 'disconnected' | 'connected'
   rtmp: 'stopped' | 'streaming'
   control: 'none' | 'ble' | 'sta'
@@ -354,7 +356,7 @@ export function registerTools(ctx: Context, session?: PocketSession | ((id?:stri
 
   ctx.tools.register({
     name: 'pocket_status',
-    description: 'Read Pocket 3 link state (ble/rtmp/sta), battery, temp, microSD space, gimbal attitude & mode, saved A/B/C presetPoses, ActiveTrack state, privacy pause, and cached/synced cameraParams. Note: use yawRelativeDeg (handle-relative) — NOT attitude.yawDeg (world ref) — for limits/targets; attitude is null if telemetry is stale (>500 ms); cameraParams only contains session writes plus hardware-queried keys listed in hardwareSyncedKeys.',
+    description: 'Read Pocket 3 link state (ble/rtmp/sta), battery, temp, microSD space, gimbal attitude & mode, saved A/B/C presetPoses, ActiveTrack state, privacy pause, and cached/synced cameraParams. If canConfirmPostMotionFrame is false, calibrate the receiver delay before using pocket_move_gimbal or relying on post-motion vision. Use yawRelativeDeg (handle-relative) for limits/targets. Attitude is null for stale telemetry (>500 ms). Hardware reads are listed in hardwareSyncedKeys.',
     parameters: noArgs, output,
     async execute(_args, exec) { return resolve(exec?.agent?.id)?.status() ?? idleStatus() },
   })
@@ -953,6 +955,7 @@ const OPENPOCKET_STATIC_SYSTEM_PROMPT = [
   '物理行程与参考系（非 360° 无限旋转）：',
   '- 绝对目标与限位一律以相对手柄角 yawRelativeDeg 为准（非 attitude.yawDeg 世界角）：yawRelativeDeg [-235°, +58°]（0°=正前，-180°=自拍位，+58°=左限位，-235°=右限位；+yaw_delta_deg 向右转且 yawRelativeDeg 减小）；pitch [-70°, +120°]（-70°=最低下俯，0°=水平，+120°=最高上仰）；roll [-45°, +45°]。',
   '12 工具分工与铁律（各工具详细验证契约见对应 tool description）：',
+  '- 若 pocket_status.canConfirmPostMotionFrame 为 false，先提示标定接收延迟再执行移动取景。制动未获确认时应重试 pocket_stop_gimbal，收到制动应答也需等待姿态稳定。',
   '- 看画面/找人直接调 pocket_look（pocket_compare_frames 仅用于周期盯守静止场景省 Token）；读远处小字用 pocket_zoom（软件裁剪）或先 pocket_camera_control(zoom)。',
   '- 持续居中或跟人时，直接从 pocket_look 画面目测人物归一化左上角框 (x, y, width, height) 调 pocket_track_subject(action="start") 启动机身 ActiveTrack 6.0，不要反复小步手动追或让用户报坐标。',
   '- 云台运动用 pocket_move_gimbal（单轴传单参、多轴同时传会斜线联动，返回实拍图与落稳姿态；回已知方位如自拍位优先用 target_yaw_relative_deg 而非心算增量）、pocket_recenter（6 模式，仅返 status）、pocket_gimbal_path（同步巡航/连续表演，dwell_ms=0 可无停顿连贯摆动，结尾建议 roll_deg=0 回到正位，不返途经图）、pocket_gimbal_settings（4 模式与会话内存 A/B/C 机位，坐标见 status.presetPoses）、pocket_stop_gimbal（不断流刹停）；相机参数与拍录用 pocket_camera_control；软停画面用 pocket_privacy_pause；查状态用 pocket_status。',

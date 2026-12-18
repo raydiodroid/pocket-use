@@ -719,13 +719,17 @@ export function createPocketPanel(options: PanelOptions = {}) {
   function previewStream(signal: AbortSignal) {
     if (previewStreams.size >= 16) return response(429)
     let cleanup = () => {}
-    let flush = () => {}
+    let requestFrame = () => {}
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         let pending: Uint8Array | undefined = preview
         let ended = false
-        flush = () => {
-          if (ended || !pending || (controller.desiredSize ?? 0) <= 0) return
+        // Only hand off a frame to a waiting reader. close() drains an internal
+        // stream queue, so keep the sole pending frame here where pause can drop it.
+        let waiting = false
+        const flush = () => {
+          if (ended || !pending || !waiting) return
+          waiting = false
           const frame = pending
           pending = undefined
           const head = encoder.encode(
@@ -738,6 +742,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
           chunk[head.byteLength + frame.byteLength + 1] = 10
           try { controller.enqueue(chunk) } catch { cleanup() }
         }
+        requestFrame = () => { waiting = true; flush() }
         const consumer = {
           push(jpeg: Uint8Array) {
             if (ended) return
@@ -758,11 +763,11 @@ export function createPocketPanel(options: PanelOptions = {}) {
         }
         previewStreams.add(consumer)
         if (signal.aborted) consumer.end()
-        else { signal.addEventListener('abort', consumer.end, { once: true }); flush() }
+        else signal.addEventListener('abort', consumer.end, { once: true })
       },
-      pull() { flush() },
+      pull() { requestFrame() },
       cancel() { cleanup() },
-    })
+    }, { highWaterMark: 0 })
     const res = response(200, stream, 'multipart/x-mixed-replace; boundary=openpocket-preview')
     res.headers.set('X-OpenPocket-Preview-Epoch', String(epoch))
     res.headers.set('X-OpenPocket-Preview-Generation', String(previewGeneration))

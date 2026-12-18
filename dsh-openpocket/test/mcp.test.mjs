@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { createPocketHost, mockBridge } from '../lib/index.js'
 import {
@@ -250,6 +250,22 @@ test('MCP notifications/cancelled aborts an in-flight tool call without replying
   await stdio.done
 })
 
+test('late stdout failures after EOF or explicit shutdown are handled', async () => {
+  for (const force of [false, true]) {
+    const input = new PassThrough()
+    let fail
+    const output = new Writable({ write(_data, _encoding, callback) { fail = callback } })
+    const stdio = serveMcpStdio(createPocketMcpServer({ session: () => undefined }), input, output)
+    input.end(line({ jsonrpc: '2.0', id: 1, method: 'ping' }))
+    await new Promise(resolve => setImmediate(resolve))
+    if (force) stdio.close()
+    const closed = new Promise(resolve => output.once('close', resolve))
+    fail(new Error('pipe closed'))
+    await Promise.all([closed, stdio.done])
+    assert.equal(output.listenerCount('error'), 0)
+  }
+})
+
 test('openpocket-mcp CLI parses flags cleanly and spawns end-to-end over stdio with clean stdout', async () => {
   assert.deepEqual(parseMcpCliArgs(['--helper', '/Applications/OpenPocket.app/Contents/MacOS/openpocket-mac', '--open']), {
     helperPath: '/Applications/OpenPocket.app/Contents/MacOS/openpocket-mac',
@@ -288,6 +304,19 @@ test('openpocket-mcp CLI parses flags cleanly and spawns end-to-end over stdio w
   assert.equal(lines[0].result.serverInfo.name, 'openpocket-mcp')
   assert.equal(JSON.parse(lines[1].result.content[0].text).dsh, 'registered')
   assert.equal(JSON.parse(lines[2].result.content[0].text).url, null)
+})
+
+test('MCP CLI exits after EOF even if the parent never drains its output pipe', async t => {
+  const bin = fileURLToPath(new URL('../bin/openpocket-mcp.mjs', import.meta.url))
+  const child = spawn(process.execPath, [bin, '--no-console'], { stdio: ['pipe', 'pipe', 'ignore'] })
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 5000)
+  t.after(() => { clearTimeout(timeout); child.stdout.destroy() })
+  const exited = new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('exit', resolve)
+  })
+  child.stdin.end(Array.from({length:32}, (_, id) => line({jsonrpc:'2.0', id, method:'tools/list'})).join(''))
+  assert.equal(await exited, 0)
 })
 
 test('extractWindowsPathsFromPatchYml handles quoted paths with trailing comments and abrupt stdin close cancels in-flight calls', async () => {
@@ -334,4 +363,198 @@ test('extractWindowsPathsFromPatchYml handles quoted paths with trailing comment
   input.destroy()
   await stdio.done
   assert.equal(aborted, true)
+})
+
+const toolCall = (id, name, args = {}) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+const patrol = id => toolCall(id, 'pocket_gimbal_path', { presets: ['A', 'B'] })
+const line = message => JSON.stringify(message) + '\n'
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+test('MCP selects exactly one scoped Windows config and rejects mixed, duplicate or nested values', () => {
+  const paths = ['windowsPaths:', '  python: C:/p.exe', '  worker: C:/worker.py', '  ble: C:/b.exe', '  ffmpeg: C:/f.exe']
+  const plugin = name => ['  ' + name + ':', ...paths.map(s => '    ' + s)].join('\n')
+  const a = plugin('other').replace('C:/worker.py', 'C:/other/worker.py')
+  const b = plugin('dsh-openpocket')
+  const pick = (...rows) => extractWindowsPathsFromPatchYml(['plugins:', ...rows].join('\n'))
+  assert.equal(pick(a, b).worker, 'C:/worker.py')
+  assert.equal(pick(a), null)
+  assert.equal(pick(b, b), null)
+  assert.equal(pick(b, '      python: C:/other.exe'), null)
+  assert.equal(pick(b, ...paths.map(s => '    ' + s)), null)
+  assert.equal(pick(b.replace('  python:', '  extra:\n        python:')), null)
+  const cordis = [
+    '- insert:',
+    '    - id: first',
+    '      name: other',
+    '      config:',
+    ...paths.map(s => '        ' + s.replace('C:/worker.py', 'C:/other/worker.py')),
+    '    - id: second',
+    '      name: dsh-openpocket',
+    '      config:',
+    '        sessionScope: shared',
+    ...paths.map(s => '        ' + s),
+  ].join('\n')
+  assert.equal(extractWindowsPathsFromPatchYml(cordis).worker, 'C:/worker.py')
+  assert.equal(extractWindowsPathsFromPatchYml(cordis + '\n' + cordis), null)
+  const topLevelList = [
+    '- id: other-plugin',
+    '  config:',
+    ...paths.map(s => '    ' + s.replace('C:/worker.py', 'C:/other/worker.py')),
+    '- id: dsh-openpocket',
+    '  config:',
+    ...paths.map(s => '    ' + s),
+  ].join('\n')
+  assert.equal(extractWindowsPathsFromPatchYml(topLevelList).worker, 'C:/worker.py')
+  assert.equal(extractWindowsPathsFromPatchYml(topLevelList + '\n- id: dsh-openpocket\n  config:\n' + paths.map(s => '    ' + s).join('\n')), null)
+  const mismatchedName = [
+    '- id: dsh-openpocket',
+    '  name: other-plugin',
+    '  config:',
+    ...paths.map(s => '    ' + s),
+  ].join('\n')
+  assert.equal(extractWindowsPathsFromPatchYml(mismatchedName), null)
+})
+
+test('MCP exposes the local control URL on request and never logs it, even if browser launch fails', async () => {
+  const messages = []
+  const url = 'http://127.0.0.1:39991/p/' + 'a'.repeat(64) + '/'
+  const runtime = await startOpenPocketMcp({ openBrowser: true }, {
+    log: message => messages.push(message),
+    createConsole: async () => ({ url, async close() {} }),
+    openBrowser: async () => { throw Error(url) },
+  })
+  try {
+    const result = await runtime.server.handleMessage(toolCall(1, 'pocket_console'))
+    assert.equal(JSON.parse(result.result.content[0].text).url, url)
+    assert.ok(messages.some(s => s.includes('pocket_console')))
+    assert.ok(messages.every(s => !s.includes(url)))
+  } finally { await runtime.close() }
+})
+
+test('MCP EOF cancels active motion without dispatching a partial tail, stdout closure also cancels', async () => {
+  for (const end of ['end', 'output']) {
+    const signals = []
+    const server = createPocketMcpServer({ session: {
+      runGimbalPath: (_, signal) => new Promise((_, reject) => {
+        signals.push(signal)
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      }),
+    } })
+    const input = new PassThrough(), output = new PassThrough()
+    const stdio = serveMcpStdio(server, input, output)
+    input.write(line(patrol(1)))
+    await tick()
+    assert.equal(signals[0].aborted, false)
+    if (end === 'end') input.end(JSON.stringify(patrol(2)))
+    else output.destroy()
+    await stdio.done
+    assert.equal(signals.length, 1)
+    assert.equal(signals[0].aborted, true)
+    assert.equal(output.readableLength, 0)
+    input.destroy()
+    output.destroy()
+  }
+})
+
+test('MCP caps outstanding calls, preserves cancellation ownership and reserves capacity for stopping', async () => {
+  const signals = []
+  let stopped = false
+  const server = createPocketMcpServer({ session: {
+    runGimbalPath: (_, signal) => new Promise((_, reject) => {
+      signals.push(signal)
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }),
+    async stopGimbal() { stopped = true; return {} },
+  } })
+  const tasks = Array.from({ length: 8 }, (_, id) => server.handleMessage(patrol(id)))
+  try {
+    for (const id of [0, null, 1.5, false, {}]) {
+      assert.equal((await server.handleMessage(patrol(id))).error.code, -32600)
+    }
+    assert.equal((await server.handleMessage(patrol(9))).error.code, -32000)
+    assert.equal(signals.length, 8)
+    await server.handleMessage(toolCall('stop', 'pocket_stop_gimbal'))
+    assert.equal(stopped, true)
+    await server.handleMessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 0 } })
+    assert.equal(signals[0].aborted, true)
+    assert.equal(signals[1].aborted, false)
+  } finally {
+    server.cancelAll()
+    assert.ok((await Promise.all(tasks)).every(response => response === null))
+  }
+})
+
+test('MCP discards an oversized line through its newline, then reassembles split UTF-8', async () => {
+  const input = new PassThrough(), output = new PassThrough()
+  const replies = []
+  output.on('data', chunk => replies.push(JSON.parse(chunk)))
+  const server = createPocketMcpServer({ session: () => undefined })
+  const stdio = serveMcpStdio(server, input, output)
+  const ping = id => line({ jsonrpc: '2.0', id, method: 'ping' })
+  input.write(Buffer.alloc(4 * 1024 * 1024 + 1, 32))
+  input.write(ping('discarded'))
+  const bytes = Buffer.from(ping('你好'))
+  const split = bytes.indexOf('你') + 1
+  input.write(bytes.subarray(0, split))
+  input.end(bytes.subarray(split))
+  await stdio.done
+  assert.deepEqual(replies.map(r => r.error?.code ?? r.id), [-32600, '你好'])
+})
+
+test('MCP waits for drain in order and cancels work even when stdout is blocked', async () => {
+  const input = new PassThrough(), output = new PassThrough({ highWaterMark: 1 })
+  let signal
+  const server = createPocketMcpServer({ session: {
+    runGimbalPath: (_, s) => new Promise((_, reject) => {
+      signal = s
+      s.addEventListener('abort', () => reject(s.reason), { once: true })
+    }),
+  } })
+  const stdio = serveMcpStdio(server, input, output)
+  input.write(line(patrol('motion')))
+  for (const id of [1, 2, 3]) input.write(line({ jsonrpc: '2.0', method: 'ping', id }))
+  await tick()
+  assert.equal(output.writableNeedDrain, true)
+  input.write(line({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'motion' } }))
+  await tick()
+  assert.equal(signal.aborted, true)
+  for (const id of [1, 2, 3]) {
+    assert.equal(JSON.parse(output.read()).id, id)
+    await tick()
+  }
+  input.end()
+  await stdio.done
+  assert.equal(output.readableLength, 0)
+})
+
+test('MCP closes stalled or saturated transports without waiting on an uncooperative caller', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const mode of ['eof', 'saturated', 'blocked']) {
+    const input = new PassThrough(), output = new PassThrough({ highWaterMark: 1 })
+    let signal
+    const server = createPocketMcpServer({ session: {
+      runGimbalPath: (_, s) => { signal = s; return new Promise(() => {}) },
+    } })
+    const stdio = serveMcpStdio(server, input, output)
+    input.write(line(patrol('motion')))
+    await tick()
+    assert.equal(signal.aborted, false)
+    if (mode === 'eof') {
+      input.end()
+      await tick()
+      assert.equal(signal.aborted, true)
+      t.mock.timers.tick(250)
+    } else {
+      for (let i = 0; i < 70; i++) {
+        input.write(line({ jsonrpc: '2.0', method: 'ping', id: i }))
+        if (mode === 'blocked') await tick()
+      }
+    }
+    await stdio.done
+    assert.equal(signal.aborted, true)
+    assert.equal(input.listenerCount('data'), 0)
+    assert.equal(output.listenerCount('drain'), 0)
+    input.destroy()
+    output.destroy()
+  }
 })
