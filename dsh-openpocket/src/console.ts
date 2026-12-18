@@ -7,7 +7,8 @@ import type {Candidate, ConsolePlatformOptions, InjectedConsoleIO, Lease, WifiRo
 import {StartupError, startupFailure} from './startup-diagnostics.js'
 import type {DiagnosticCode} from './startup-diagnostics.js'
 import {untilAbort} from './transaction.js'
-import type {DebugAccessStatus,listenPocketPanel,PanelConnectInput,PanelProgress,SavedWifiMeta} from './ui-server.js'
+import type {DebugAccessStatus,PanelConnectInput,PanelProgress,SavedWifiMeta} from './panel-types.js'
+import type {listenPocketPanel} from './ui-server.js'
 
 type Host = ReturnType<typeof createPocketHost>
 export interface ConsoleOptions extends ConsolePlatformOptions {

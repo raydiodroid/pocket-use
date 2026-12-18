@@ -131,16 +131,7 @@ function streamStatusText() {
   return ''
 }
 
-function permissions() {
-  for (const button of document.querySelectorAll('[data-action]')) {
-    const localView = button.dataset.action === 'togglePreview'
-    button.disabled = !latest || (button.dataset.action === 'emergencyStop'
-      ? !(latest.interactive || latest.connection?.available && latest.connection.stage !== 'idle')
-      : !connected || !localView && !latest.interactive)
-  }
-  if (steering && (!connected || !latest?.interactive)) endSteering(false)
-  if (joystick && (!connected || !latest?.interactive || joystick.epoch !== latest.epoch)) endJoystick(false)
-  const connection = latest?.connection
+function wizardPermissions(connection) {
   const scanPending = !!scanRequest?.waiting || connection?.stage === 'scanning'
   const canConnectDuringScan = connection?.stage === 'scanning' && !!selected && scannedGeneration === connection?.scanGeneration
   const mayConfigure = connected && access.ready && (inactive(connection.stage) || canConnectDuringScan)
@@ -180,8 +171,6 @@ function permissions() {
     controlRouteField.disabled = true
   }
   const adaptive = !ap && bitrate.value === 'auto'
-  const bitrateHint = byId('bitrate-hint')
-  if (bitrateHint) bitrateHint.hidden = ap
   bitrate.disabled = fieldsLocked || ap
   byId('stream-fps').disabled = fieldsLocked || ap
   byId('adaptive-target-field').hidden = !adaptive
@@ -211,6 +200,9 @@ function permissions() {
     : direct ? '断开直连' : '停止直播'
   stopButton.title = stopButton.textContent === '停止直播' ? '正常停止相机推流并断开连接' : stopButton.textContent
   byId('emergency-label').textContent = direct || cancelling ? '紧急断开' : '紧急停播'
+}
+
+function controlPermissions() {
   if (streamToggle) streamToggle.disabled = !connected || !access.local || !latest?.localStream || localStreamBusy
   if (streamPort) streamPort.disabled = !connected || !access.local || !latest?.localStream || localStreamBusy || latest.localStream.enabled === true
   if (debugAccessToggle) debugAccessToggle.disabled = !connected || !access.debugAccess || !latest?.debugAccess || debugAccessBusy
@@ -249,6 +241,10 @@ function permissions() {
     if (gimbalRateSlider) gimbalRateSlider.disabled = lockRate
     for (const btn of rateBar.querySelectorAll?.('button[data-rate-preset], button[data-steer-curve]') || []) btn.disabled = lockRate
   }
+  return paused
+}
+
+function trackingPermissions(paused) {
   const canTrack = connected && !!latest?.interactive && livePreviewSession() && !paused && !!latest.hasPreview && latest.view.previewVisible !== false && !deviceCtrlBusy
   if (!canTrack && trackArmed) {
     trackArmed = false
@@ -266,6 +262,19 @@ function permissions() {
     trackStop.hidden = !liveTrackActive
     trackStop.disabled = !connected || !latest?.interactive || deviceCtrlBusy
   }
+}
+
+function permissions() {
+  for (const button of document.querySelectorAll('[data-action]')) {
+    const localView = button.dataset.action === 'togglePreview'
+    button.disabled = !latest || (button.dataset.action === 'emergencyStop'
+      ? !(latest.interactive || latest.connection?.available && latest.connection.stage !== 'idle')
+      : !connected || !localView && !latest.interactive)
+  }
+  if (steering && (!connected || !latest?.interactive)) endSteering(false)
+  if (joystick && (!connected || !latest?.interactive || joystick.epoch !== latest.epoch)) endJoystick(false)
+  wizardPermissions(latest?.connection)
+  trackingPermissions(controlPermissions())
 }
 
 // Only one preview request is outstanding. A slow WebView skips superseded frames.
@@ -1541,11 +1550,17 @@ networkMode?.addEventListener('change', () => {
 })
 autoSwitchWifi?.addEventListener('change', permissions)
 
-async function localPost(route, payload) {
-  const reply = await fetch('api/' + route, {
-    method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(240000),
-    headers: { 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' }, body: JSON.stringify(payload),
+function postJson(route, payload, signal) {
+  return fetch('api/' + route, {
+    method: 'POST', cache: 'no-store', credentials: 'same-origin',
+    ...(signal ? { signal } : {}),
+    headers: { 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
+    body: JSON.stringify(payload),
   })
+}
+
+async function localPost(route, payload) {
+  const reply = await postJson(route, payload, AbortSignal.timeout(240000))
   if (!reply.ok) throw reply
   return reply
 }
@@ -1671,11 +1686,9 @@ async function send(action) {
   if (!latest) return
   if (action === 'emergencyStop') { endSteering(false); endJoystick(false) }
   try {
-    const result = await fetch('api/action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
-      body: JSON.stringify({ action, epoch: latest.epoch,
-        ...(action.startsWith('steer') ? {steerOrder:steerOrder()} : {}) }),
+    const result = await postJson('action', {
+      action, epoch: latest.epoch,
+      ...(action.startsWith('steer') ? { steerOrder: steerOrder() } : {}),
     })
     if (!result.ok) throw new Error()
     if (action === 'emergencyStop') notice.textContent = '已请求紧急停止，请确认云台和机身状态。'
@@ -1688,12 +1701,7 @@ async function send(action) {
 let steering = null, suppressClickUntil = 0
 let joystick = null
 function sendJoystickVector(epoch, x, y, signal) {
-  return fetch('api/device-control', {
-    method: 'POST', cache: 'no-store', credentials: 'same-origin',
-    signal,
-    headers: { 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
-    body: JSON.stringify({ epoch, scope: 'gimbal', joystick: { x, y }, steerOrder:steerOrder() }),
-  })
+  return postJson('device-control', { epoch, scope: 'gimbal', joystick: { x, y }, steerOrder: steerOrder() }, signal)
 }
 function cancelJoystickInput(session) {
   clearTimeout(session.pending)
@@ -1958,15 +1966,6 @@ byId('ctrl-iso-max')?.addEventListener('change', event => {
 byId('ctrl-wb')?.addEventListener('change', event => {
   const raw = event.target.value
   void sendDeviceControl({ scope: 'camera', whiteBalance: raw === 'auto' ? 'auto' : Number(raw) }, '白平衡')
-})
-byId('ctrl-anti-flicker')?.addEventListener('change', event => {
-  void sendDeviceControl({ scope: 'camera', antiFlicker: event.target.value }, '抗频闪')
-})
-byId('ctrl-color')?.addEventListener('change', event => {
-  void sendDeviceControl({ scope: 'camera', color: event.target.value }, '色彩配置')
-})
-byId('ctrl-countdown')?.addEventListener('change', event => {
-  void sendDeviceControl({ scope: 'camera', photoCountdown: Number(event.target.value) }, '拍照倒计时')
 })
 byId('resolution').addEventListener('change', event => selectQuality(event.target.value))
 byId('ctrl-follow-speed')?.addEventListener('change', event => {

@@ -8,8 +8,7 @@ import {platformConfig,validatePlatformConfig} from './platform-config.js'
 import type {PlatformConfig} from './platform-config.js'
 import {StartupError} from './startup-diagnostics.js'
 import {listenPocketPanel} from './ui-server.js'
-import type {LocalStreamStatus,PanelWifiNetwork,SavedWifiMeta} from './ui-server.js'
-import type {PanelWifiPicker} from './wifi-networks.js'
+import type {LocalStreamStatus,PanelWifiNetwork,PanelWifiPicker,SavedWifiMeta} from './panel-types.js'
 
 export type ConsolePlatformOptions = PlatformConfig
 export type Candidate = {id:string;name:string;rssi:number|null}

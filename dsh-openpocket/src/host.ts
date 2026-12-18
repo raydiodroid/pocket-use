@@ -20,7 +20,7 @@ import { StartupError, nativeFailure, startupFailure } from './startup-diagnosti
 import type { DiagnosticCode } from './startup-diagnostics.js'
 import { untilAbort } from './transaction.js'
 import { createPocketPanel } from './ui-server.js'
-import type { PanelOptions, PanelProgress } from './ui-server.js'
+import type { PanelOptions, PanelProgress } from './panel-types.js'
 import { prepareVisionInput, selectVisionFrames } from './vision.js'
 import type { VisionEndpoint } from './vision.js'
 

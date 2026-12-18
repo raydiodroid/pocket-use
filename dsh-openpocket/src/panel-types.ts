@@ -1,0 +1,158 @@
+// Contract types shared between the workbench server (ui-server.ts), capability gating
+// (capabilities.ts), operator console (console.ts), and platform adapters (platform.ts).
+import type {
+  GimbalLimitAxis, GimbalMode, GimbalSteerCurve,
+} from './commands.js'
+import type { DiagnosticLog } from './diagnostic-log.js'
+import type {
+  CameraControlInput, CameraParamsSnapshot, ControlCommandResult, GimbalPathInput, GimbalSettingsInput,
+  PresetSlot, TrackingState, TrackSubjectInput,
+} from './types.js'
+import type { PanelWifiNetwork, PanelWifiPicker } from './wifi-networks.js'
+
+export type { PanelWifiNetwork, PanelWifiPicker } from './wifi-networks.js'
+
+/** The local adapter supplies capabilities. Requests never get to grant them. */
+export interface PanelCapabilities {
+  readonly bridgeReady: boolean
+  readonly cameraAp: boolean
+  readonly wifiPicker: boolean
+  readonly wifiAutoSwitch: boolean
+  readonly wifiLookup: boolean
+  readonly wifiStore: boolean
+  readonly debugAccess: boolean
+  /** Fixed instructions for a missing local bridge. Never include local paths or identifiers. */
+  readonly setupHint?: string
+}
+
+export interface PanelImage {
+  bytes: Uint8Array
+  type: 'image/jpeg' | 'image/png' | 'image/webp'
+}
+
+export interface PanelOptions {
+  /** Resolve only a host-managed expression or card that is currently displayed. */
+  readImage?(ref: string, signal: AbortSignal): Promise<PanelImage | null>
+  diagnostics?: DiagnosticLog
+}
+
+export interface PanelConnectInput {
+  deviceId: string
+  localAddress: string
+  networkMode?: 'sta' | 'ap'
+  autoSwitchWifi?: boolean
+  restoreSsid?: string
+  ssid: string
+  password: string
+  useKeychainPassword?: boolean
+  useSavedWifi?: boolean
+  rememberWifi?: boolean
+  resolution: '480p' | '720p' | '1080p'
+  bitrateKbps?: number
+  fps?: 25 | 30
+  bitrateAdaptive?: boolean
+  copy2Sd?: boolean
+  controlRoute: 'ble' | 'sta'
+  publisher?: string
+  requireNewPairing: boolean
+  maximumDelayMs?: number
+}
+
+export interface LocalStreamStatus {
+  enabled: boolean
+  port: number
+  mjpegUrl: string | null
+  snapshotUrl: string | null
+  wavUrl: string | null
+  pcmUrl: string | null
+  videoClients: number
+  audioClients: number
+  hasVideo: boolean
+  paused?: boolean
+  audioRateHz: number | null
+  audioChannels: number | null
+}
+
+export interface SavedWifiMeta {
+  ssid: string
+  hasPassword: boolean
+  savedAt: string
+  legacy?: boolean
+}
+
+export interface DebugAccessStatus {
+  enabled: boolean
+  expiresAt: string | null
+  ttlMinutes: number
+  leaseFile: string | null
+}
+
+export interface PanelConnectionController {
+  readonly capabilities?: PanelCapabilities
+  interfaces(): Promise<readonly { name: string; address: string }[]>
+  wifiNetworks?(): Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
+  scan(): Promise<readonly { id: string; name: string; rssi: number | null }[]>
+  connect(input: PanelConnectInput): Promise<void>
+  stop(): Promise<void>
+  getLocalStream?(): LocalStreamStatus
+  setLocalStream?(options: { enabled: boolean; port?: number }): Promise<LocalStreamStatus>
+  getDebugAccess?(): DebugAccessStatus
+  setDebugAccess?(options: { enabled: boolean; ttlMinutes?: number }): Promise<DebugAccessStatus>
+  getSavedWifi?(): SavedWifiMeta | null
+  clearSavedWifi?(): Promise<void>
+}
+
+export type PanelProgress =
+  | 'idle' | 'scanning' | 'connecting' | 'keychain' | 'ap-prepare' | 'wifi-switch'
+  | 'arming' | 'pair-request' | 'pairing' | 'entering' | 'wifi' | 'rtmp'
+  | 'starting' | 'waiting' | 'connected' | 'stopping' | 'error'
+
+export interface PanelAttitude {
+  yawDeg: number
+  pitchDeg: number
+  rollDeg: number
+  blocked: boolean
+  limit: boolean
+}
+
+export interface PanelDeviceTelemetry {
+  batteryPercent: number | null
+  batteryCharging?: boolean | null
+  temperatureC: number | null
+  overheat: boolean | null
+  voltageMv: number | null
+  currentMa: number | null
+  gimbalMode: GimbalMode | null
+  yawRelativeDeg: number | null
+  limitAxes?: readonly GimbalLimitAxis[]
+  softLimitAxes?: readonly GimbalLimitAxis[]
+  recording: boolean | null
+  playback: boolean | null
+  captureMode: string | null
+  cameraParams?: CameraParamsSnapshot | null
+  sdPresent: boolean | null
+  sdFreeMb?: number | null
+  sdTotalMb?: number | null
+  presets: readonly PresetSlot[]
+  tracking?: TrackingState | null
+  rotationSpeedDegPerSec?: number
+  steerCurve?: GimbalSteerCurve
+  privacyPaused?: boolean
+}
+
+export interface PanelTelemetry {
+  dbfs?: number | null
+  attitude?: PanelAttitude | null
+  device?: PanelDeviceTelemetry | null
+}
+
+export type PanelDeviceControlRequest =
+  | { scope: 'gimbal'; input: GimbalSettingsInput }
+  | { scope: 'gimbal'; action: 'stop_gimbal'; stopTracking?: boolean }
+  | { scope: 'gimbal'; path: GimbalPathInput }
+  | { scope: 'gimbal'; joystick: { x: number; y: number } }
+  | { scope: 'camera'; input: CameraControlInput }
+  | { scope: 'tracking'; input: TrackSubjectInput }
+  | { scope: 'privacy'; paused: boolean }
+
+export type PanelDeviceControlHandler = (req: PanelDeviceControlRequest, signal: AbortSignal) => Promise<ControlCommandResult>

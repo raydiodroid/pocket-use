@@ -450,7 +450,6 @@ main {
 .stage-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .chip-btn { min-height: 26px; padding: 2px 8px; font-size: 11px; border-radius: 6px; background: transparent; color: var(--label-secondary); }
 .chip-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-.chip-btn.danger-chip { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
 
 .frame {
   position: relative;

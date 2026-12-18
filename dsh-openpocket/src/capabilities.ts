@@ -1,17 +1,5 @@
-import type {PanelConnectInput, PanelConnectionController} from './ui-server.js'
-
-/** The local adapter supplies capabilities. Requests never get to grant them. */
-export interface PanelCapabilities {
-  readonly bridgeReady: boolean
-  readonly cameraAp: boolean
-  readonly wifiPicker: boolean
-  readonly wifiAutoSwitch: boolean
-  readonly wifiLookup: boolean
-  readonly wifiStore: boolean
-  readonly debugAccess: boolean
-  /** Fixed instructions for a missing local bridge. Never include local paths or identifiers. */
-  readonly setupHint?: string
-}
+import type { PanelCapabilities, PanelConnectInput, PanelConnectionController } from './panel-types.js'
+export type { PanelCapabilities } from './panel-types.js'
 
 /** Project only recognized fields. Paired panels have no access to host accounts or network settings. */
 export function panelCapabilities(c:PanelCapabilities, local:boolean):PanelCapabilities {

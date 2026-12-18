@@ -1,143 +1,24 @@
 import { allowsConnection, controllerCapabilities, panelCapabilities } from './capabilities.js'
-import type { PanelCapabilities } from './capabilities.js'
 import { version, buildId } from './release.js'
 import type { HardwareBridge, UiAction, ViewState } from './bridge.js'
-import {
-  antiFlickerCodeMap, captureModeCodeMap, focusModeCodeMap, isoMaxCodeMap, motionLimits,
-  photoCountdownValues, shutterSpeedValueMap,
-} from './commands.js'
-import type {
-  CameraAntiFlicker, CameraCaptureMode, CameraColorProfile, CameraExposureMode, CameraFocusMode,
-  CameraIso, CameraIsoMax, CameraPhotoCountdown, CameraShutterSpeed, GimbalLimitAxis, GimbalMode,
-  GimbalSpeed, GimbalSteerCurve, GimbalWorkModeRequest,
-} from './commands.js'
-import type {
-  CameraControlInput, CameraParamsSnapshot, ControlCommandResult, GimbalPathInput, GimbalSettingsInput,
-  PresetSlot, TrackingState, TrackSubjectInput,
-} from './types.js'
 import { createDiagnosticLog } from './diagnostic-log.js'
-import type { DiagnosticLog } from './diagnostic-log.js'
-import { validBitrateKbps, validateStreamConfig } from './stream-config.js'
+import { debugSummary, panelSettings, sanitizeAttitude, sanitizeDeviceTelemetry, savedWifiSummary } from './panel-project.js'
+import type {
+  DebugAccessStatus, LocalStreamStatus, PanelAttitude, PanelCapabilities, PanelConnectionController,
+  PanelDeviceControlHandler, PanelDeviceTelemetry, PanelImage, PanelOptions, PanelProgress,
+  PanelTelemetry, SavedWifiMeta,
+} from './panel-types.js'
+import { parseDeviceControlPayload, privateAddress, validConnection } from './panel-validate.js'
 import { publicDiagnostic, startupFailure } from './startup-diagnostics.js'
 import type { DiagnosticCode, PublicDiagnostic, StartupError } from './startup-diagnostics.js'
-import { pickerNetworks, validWifiSsid } from './wifi-networks.js'
-import type { PanelWifiNetwork, PanelWifiPicker } from './wifi-networks.js'
-export type { PanelWifiNetwork } from './wifi-networks.js'
+import { pickerNetworks } from './wifi-networks.js'
+import type { PanelWifiPicker } from './wifi-networks.js'
 
-export interface PanelImage {
-  bytes: Uint8Array
-  type: 'image/jpeg' | 'image/png' | 'image/webp'
-}
-
-export interface PanelOptions {
-  /** Resolve only a host-managed expression or card that is currently displayed. */
-  readImage?(ref: string, signal: AbortSignal): Promise<PanelImage | null>
-  diagnostics?: DiagnosticLog
-}
-
-export interface PanelConnectInput {
-  deviceId: string
-  localAddress: string
-  networkMode?: 'sta' | 'ap'
-  autoSwitchWifi?: boolean
-  restoreSsid?: string
-  ssid: string
-  password: string
-  useKeychainPassword?: boolean
-  useSavedWifi?: boolean
-  rememberWifi?: boolean
-  resolution: '480p'|'720p'|'1080p'
-  bitrateKbps?: number
-  fps?: 25 | 30
-  bitrateAdaptive?: boolean
-  copy2Sd?: boolean
-  controlRoute: 'ble'|'sta'
-  publisher?: string
-  requireNewPairing: boolean
-  maximumDelayMs?: number
-}
-export interface LocalStreamStatus {
-  enabled: boolean
-  port: number
-  mjpegUrl: string | null
-  snapshotUrl: string | null
-  wavUrl: string | null
-  pcmUrl: string | null
-  videoClients: number
-  audioClients: number
-  hasVideo: boolean
-  paused?: boolean
-  audioRateHz: number | null
-  audioChannels: number | null
-}
-export interface SavedWifiMeta {
-  ssid: string
-  hasPassword: boolean
-  savedAt: string
-  legacy?: boolean
-}
-export interface DebugAccessStatus {
-  enabled: boolean
-  expiresAt: string | null
-  ttlMinutes: number
-  leaseFile: string | null
-}
-export interface PanelConnectionController {
-  readonly capabilities?: PanelCapabilities
-  interfaces(): Promise<readonly {name:string; address:string}[]>
-  wifiNetworks?(): Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
-  scan(): Promise<readonly {id:string; name:string; rssi:number|null}[]>
-  connect(input: PanelConnectInput): Promise<void>
-  stop(): Promise<void>
-  getLocalStream?(): LocalStreamStatus
-  setLocalStream?(options: { enabled: boolean; port?: number }): Promise<LocalStreamStatus>
-  getDebugAccess?(): DebugAccessStatus
-  setDebugAccess?(options: { enabled: boolean; ttlMinutes?: number }): Promise<DebugAccessStatus>
-  getSavedWifi?(): SavedWifiMeta | null
-  clearSavedWifi?(): Promise<void>
-}
-export type PanelProgress = 'idle'|'scanning'|'connecting'|'keychain'|'ap-prepare'|'wifi-switch'|'arming'|'pair-request'|'pairing'|'entering'|'wifi'|'rtmp'|'starting'|'waiting'|'connected'|'stopping'|'error'
-export interface PanelAttitude {
-  yawDeg: number
-  pitchDeg: number
-  rollDeg: number
-  blocked: boolean
-  limit: boolean
-}
-export interface PanelDeviceTelemetry {
-  batteryPercent: number | null
-  batteryCharging?: boolean | null
-  temperatureC: number | null
-  overheat: boolean | null
-  voltageMv: number | null
-  currentMa: number | null
-  gimbalMode: GimbalMode | null
-  yawRelativeDeg: number | null
-  limitAxes?: readonly GimbalLimitAxis[]
-  softLimitAxes?: readonly GimbalLimitAxis[]
-  recording: boolean | null
-  playback: boolean | null
-  captureMode: string | null
-  cameraParams?: CameraParamsSnapshot | null
-  sdPresent: boolean | null
-  sdFreeMb?: number | null
-  sdTotalMb?: number | null
-  presets: readonly PresetSlot[]
-  tracking?: TrackingState | null
-  rotationSpeedDegPerSec?: number
-  steerCurve?: GimbalSteerCurve
-  privacyPaused?: boolean
-}
-export interface PanelTelemetry { dbfs?: number | null; attitude?: PanelAttitude | null; device?: PanelDeviceTelemetry | null }
-export type PanelDeviceControlRequest =
-  | { scope: 'gimbal'; input: GimbalSettingsInput }
-  | { scope: 'gimbal'; action: 'stop_gimbal'; stopTracking?: boolean }
-  | { scope: 'gimbal'; path: GimbalPathInput }
-  | { scope: 'gimbal'; joystick: { x: number; y: number } }
-  | { scope: 'camera'; input: CameraControlInput }
-  | { scope: 'tracking'; input: TrackSubjectInput }
-  | { scope: 'privacy'; paused: boolean }
-export type PanelDeviceControlHandler = (req: PanelDeviceControlRequest, signal: AbortSignal) => Promise<ControlCommandResult>
+export type {
+  DebugAccessStatus, LocalStreamStatus, PanelAttitude, PanelConnectInput, PanelConnectionController,
+  PanelDeviceControlHandler, PanelDeviceControlRequest, PanelDeviceTelemetry, PanelImage, PanelOptions,
+  PanelProgress, PanelTelemetry, PanelWifiNetwork, SavedWifiMeta,
+} from './panel-types.js'
 
 const startingStages: readonly PanelProgress[] = ['connecting','keychain','ap-prepare','wifi-switch','arming','pair-request','pairing','entering','wifi','rtmp','starting','waiting']
 const cameraId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -150,280 +31,6 @@ const debugActions = new Set<UiAction>([
   'nudgeLeft', 'nudgeRight', 'nudgeUp', 'nudgeDown',
   'steerLeft', 'steerRight', 'steerUp', 'steerDown', 'steerStop', 'selfie',
 ])
-
-function debugSummary({enabled, expiresAt, ttlMinutes}: DebugAccessStatus) {
-  return {enabled, expiresAt, ttlMinutes}
-}
-function savedWifiSummary(saved?:SavedWifiMeta|null) {
-  if (!saved) return null
-  if (saved.legacy) return {ssid:'', hasPassword:false, savedAt:'', legacy:true}
-  return {ssid:saved.ssid, hasPassword:saved.hasPassword, savedAt:saved.savedAt}
-}
-
-const allowedIsoValues: readonly CameraIso[] = ['auto', 50, 100, 200, 400, 800, 1600, 3200, 6400]
-// Project only values rendered by the panel. Never forward raw parameter bytes or host extensions.
-function panelCameraParams(raw: CameraParamsSnapshot): CameraParamsSnapshot {
-  const out: CameraParamsSnapshot = {}
-  if (typeof raw.zoom === 'number' && raw.zoom >= 1 && raw.zoom <= 4) out.zoom = raw.zoom
-  if (raw.exposureMode === 'auto' || raw.exposureMode === 'manual') out.exposureMode = raw.exposureMode
-  if (typeof raw.ev === 'number' && raw.ev >= -3 && raw.ev <= 3) out.ev = raw.ev
-  if (raw.whiteBalance === 'auto' || (typeof raw.whiteBalance === 'number' && raw.whiteBalance >= 2000 && raw.whiteBalance <= 10000)) out.whiteBalance = raw.whiteBalance
-  if (raw.focusMode === 'single' || raw.focusMode === 'continuous') out.focusMode = raw.focusMode
-  if (typeof raw.productShowcase === 'boolean') out.productShowcase = raw.productShowcase
-  if (typeof raw.aeLock === 'boolean') out.aeLock = raw.aeLock
-  if (typeof raw.shutterSpeed === 'string' && Object.hasOwn(shutterSpeedValueMap, raw.shutterSpeed)) out.shutterSpeed = raw.shutterSpeed
-  if (raw.iso != null && allowedIsoValues.includes(raw.iso)) out.iso = raw.iso
-  if (typeof raw.isoMax === 'number' && Object.hasOwn(isoMaxCodeMap, raw.isoMax)) out.isoMax = raw.isoMax
-  if (typeof raw.antiFlicker === 'string' && Object.hasOwn(antiFlickerCodeMap, raw.antiFlicker)) out.antiFlicker = raw.antiFlicker
-  if (Array.isArray(raw.hardwareSyncedKeys)) {
-    out.hardwareSyncedKeys = Object.keys(out).filter(key => raw.hardwareSyncedKeys!.includes(key))
-  }
-  return out
-}
-
-function panelSettings(raw: Pick<PanelDeviceTelemetry, 'cameraParams'|'steerCurve'|'rotationSpeedDegPerSec'|'privacyPaused'>) {
-  return {
-    ...(raw.cameraParams ? {cameraParams: panelCameraParams(raw.cameraParams)} : {}),
-    ...(raw.steerCurve === 'linear' || raw.steerCurve === 'progressive' ? {steerCurve: raw.steerCurve} : {}),
-    ...(typeof raw.rotationSpeedDegPerSec === 'number' && Number.isFinite(raw.rotationSpeedDegPerSec)
-      ? { rotationSpeedDegPerSec: Math.min(motionLimits.maxDegreesPerSecond, Math.max(motionLimits.minDegreesPerSecond, raw.rotationSpeedDegPerSec)) }
-      : {}),
-    ...(typeof raw.privacyPaused === 'boolean' ? {privacyPaused: raw.privacyPaused} : {}),
-  }
-}
-function parseDeviceControlPayload(data: Record<string, unknown>): PanelDeviceControlRequest | null {
-  const scope = data.scope
-  if (scope === 'gimbal') {
-    const keys = Object.keys(data)
-    if (data.action === 'stop_gimbal') {
-      if (keys.some(k => !['epoch', 'scope', 'action', 'stopTracking', 'steerOrder'].includes(k))) return null
-      if (data.stopTracking !== undefined && typeof data.stopTracking !== 'boolean') return null
-      return { scope: 'gimbal', action: 'stop_gimbal', ...(data.stopTracking !== undefined ? { stopTracking: data.stopTracking } : {}) }
-    }
-    if (data.path !== undefined) {
-      if (keys.some(k => !['epoch', 'scope', 'path'].includes(k))) return null
-      const p = data.path as Record<string, unknown>
-      if (!p || typeof p !== 'object' || Array.isArray(p)) return null
-      if (Object.keys(p).some(k => !['presets', 'dwellMs', 'loops', 'speedDegPerSec'].includes(k))) return null
-      if (!Array.isArray(p.presets) || p.presets.length < 2 || p.presets.length > 6 ||
-          p.presets.some(s => !['A', 'B', 'C'].includes(String(s)))) return null
-      const out: GimbalPathInput = { presets: p.presets as PresetSlot[] }
-      if (p.dwellMs !== undefined) {
-        if (typeof p.dwellMs !== 'number' || !Number.isFinite(p.dwellMs) || p.dwellMs < 0 || p.dwellMs > 10000) return null
-        out.dwellMs = Math.round(p.dwellMs)
-      }
-      if (p.loops !== undefined) {
-        if (typeof p.loops !== 'number' || !Number.isInteger(p.loops) || p.loops < 1 || p.loops > 5) return null
-        out.loops = p.loops
-      }
-      if (p.speedDegPerSec !== undefined) {
-        if (typeof p.speedDegPerSec !== 'number' || !Number.isFinite(p.speedDegPerSec) ||
-            p.speedDegPerSec < motionLimits.minDegreesPerSecond || p.speedDegPerSec > motionLimits.maxDegreesPerSecond) return null
-        out.speedDegPerSec = Math.round(p.speedDegPerSec * 10) / 10
-      }
-      return { scope: 'gimbal', path: out }
-    }
-    if (data.joystick !== undefined) {
-      if (keys.some(k => !['epoch', 'scope', 'joystick', 'steerOrder'].includes(k))) return null
-      const j = data.joystick as Record<string, unknown>
-      if (!j || typeof j !== 'object' || Array.isArray(j)) return null
-      if (Object.keys(j).some(k => k !== 'x' && k !== 'y')) return null
-      if (typeof j.x !== 'number' || typeof j.y !== 'number' || !Number.isFinite(j.x) || !Number.isFinite(j.y) ||
-          j.x < -1 || j.x > 1 || j.y < -1 || j.y > 1) return null
-      return { scope: 'gimbal', joystick: { x: j.x, y: j.y } }
-    }
-    if (keys.some(k => !['epoch', 'scope', 'mode', 'speed', 'preset', 'rotationSpeedDegPerSec', 'steerCurve'].includes(k))) return null
-    const input: GimbalSettingsInput = {}
-    if (data.mode !== undefined) {
-      if (!['follow', 'tilt_locked', 'fpv', 'lock'].includes(String(data.mode))) return null
-      input.mode = data.mode as GimbalWorkModeRequest
-    }
-    if (data.speed !== undefined) {
-      if (!['slow', 'default', 'fast'].includes(String(data.speed))) return null
-      input.speed = data.speed as GimbalSpeed
-    }
-    if (data.rotationSpeedDegPerSec !== undefined) {
-      if (typeof data.rotationSpeedDegPerSec !== 'number' || !Number.isFinite(data.rotationSpeedDegPerSec) ||
-          data.rotationSpeedDegPerSec < motionLimits.minDegreesPerSecond ||
-          data.rotationSpeedDegPerSec > motionLimits.maxDegreesPerSecond) return null
-      input.rotationSpeedDegPerSec = Math.round(data.rotationSpeedDegPerSec * 10) / 10
-    }
-    if (data.steerCurve !== undefined) {
-      if (data.steerCurve !== 'linear' && data.steerCurve !== 'progressive') return null
-      input.steerCurve = data.steerCurve
-    }
-    if (data.preset !== undefined) {
-      const p = data.preset as Record<string, unknown>
-      if (!p || typeof p !== 'object' || Array.isArray(p)) return null
-      if (Object.keys(p).some(k => k !== 'action' && k !== 'slot')) return null
-      if (!['save', 'goto', 'clear'].includes(String(p.action)) || !['A', 'B', 'C'].includes(String(p.slot))) return null
-      input.preset = { action: p.action as 'save' | 'goto' | 'clear', slot: p.slot as PresetSlot }
-    }
-    return input.mode || input.speed || input.rotationSpeedDegPerSec !== undefined || input.steerCurve || input.preset
-      ? { scope: 'gimbal', input } : null
-  }
-  if (scope === 'privacy') {
-    const keys = Object.keys(data)
-    if (keys.some(k => !['epoch', 'scope', 'paused'].includes(k)) || typeof data.paused !== 'boolean') return null
-    return { scope: 'privacy', paused: data.paused }
-  }
-  if (scope === 'camera') {
-    const keys = Object.keys(data)
-    const allowed = [
-      'epoch', 'scope', 'zoom', 'medTele', 'exposureMode', 'shutterSpeed', 'ev', 'iso', 'isoMax',
-      'focusMode', 'productShowcase', 'aeLock', 'antiFlicker', 'photoCountdown', 'whiteBalance',
-      'color', 'captureMode', 'allowStreamInterrupt', 'syncParams', 'action',
-    ]
-    if (keys.some(k => !allowed.includes(k))) return null
-    const input: CameraControlInput = {}
-    if (data.zoom !== undefined) {
-      if (typeof data.zoom !== 'number' || !Number.isFinite(data.zoom) || data.zoom < 1 || data.zoom > 4) return null
-      input.zoom = data.zoom
-    }
-    if (data.medTele !== undefined) {
-      if (typeof data.medTele !== 'boolean') return null
-      input.medTele = data.medTele
-    }
-    if (data.focusMode !== undefined) {
-      if (!Object.hasOwn(focusModeCodeMap, String(data.focusMode))) return null
-      input.focusMode = data.focusMode as CameraFocusMode
-    }
-    if (data.productShowcase !== undefined) {
-      if (typeof data.productShowcase !== 'boolean') return null
-      input.productShowcase = data.productShowcase
-    }
-    if (data.exposureMode !== undefined) {
-      if (data.exposureMode !== 'auto' && data.exposureMode !== 'manual') return null
-      input.exposureMode = data.exposureMode as CameraExposureMode
-    }
-    if (data.shutterSpeed !== undefined) {
-      if (typeof data.shutterSpeed !== 'string' || !Object.hasOwn(shutterSpeedValueMap, data.shutterSpeed)) return null
-      input.shutterSpeed = data.shutterSpeed as CameraShutterSpeed
-    }
-    if (data.ev !== undefined) {
-      if (typeof data.ev !== 'number' || !Number.isFinite(data.ev) || data.ev < -3 || data.ev > 3) return null
-      input.ev = data.ev
-    }
-    if (data.iso !== undefined) {
-      if (!allowedIsoValues.includes(data.iso as CameraIso)) return null
-      input.iso = data.iso as CameraIso
-    }
-    if (data.isoMax !== undefined) {
-      if (typeof data.isoMax !== 'number' || !Object.hasOwn(isoMaxCodeMap, data.isoMax)) return null
-      input.isoMax = data.isoMax as CameraIsoMax
-    }
-    if (data.aeLock !== undefined) {
-      if (typeof data.aeLock !== 'boolean') return null
-      input.aeLock = data.aeLock
-    }
-    if (data.antiFlicker !== undefined) {
-      if (!Object.hasOwn(antiFlickerCodeMap, String(data.antiFlicker))) return null
-      input.antiFlicker = data.antiFlicker as CameraAntiFlicker
-    }
-    if (data.photoCountdown !== undefined) {
-      if (typeof data.photoCountdown !== 'number' || !photoCountdownValues.includes(data.photoCountdown as CameraPhotoCountdown)) return null
-      input.photoCountdown = data.photoCountdown as CameraPhotoCountdown
-    }
-    if (data.whiteBalance !== undefined) {
-      if (data.whiteBalance === 'auto') input.whiteBalance = 'auto'
-      else if (typeof data.whiteBalance === 'number' && Number.isFinite(data.whiteBalance) &&
-               data.whiteBalance >= 2000 && data.whiteBalance <= 10000) input.whiteBalance = data.whiteBalance
-      else return null
-    }
-    if (data.color !== undefined) {
-      if (!['normal', 'hlg', 'dlog_m'].includes(String(data.color))) return null
-      input.color = data.color as CameraColorProfile
-    }
-    if (data.captureMode !== undefined) {
-      if (typeof data.captureMode !== 'string' || !Object.hasOwn(captureModeCodeMap, data.captureMode)) return null
-      input.captureMode = data.captureMode as CameraCaptureMode
-    }
-    if (data.allowStreamInterrupt !== undefined) {
-      if (typeof data.allowStreamInterrupt !== 'boolean') return null
-      input.allowStreamInterrupt = data.allowStreamInterrupt
-    }
-    if (data.syncParams !== undefined) {
-      if (typeof data.syncParams !== 'boolean') return null
-      input.syncParams = data.syncParams
-    }
-    if (data.action !== undefined) {
-      if (!['photo', 'record_start', 'record_stop'].includes(String(data.action))) return null
-      input.action = data.action as 'photo' | 'record_start' | 'record_stop'
-    }
-    const actionKeys = Object.keys(input).filter(k => k !== 'allowStreamInterrupt')
-    return actionKeys.length ? { scope: 'camera', input } : null
-  }
-  if (scope === 'tracking') {
-    const keys = Object.keys(data)
-    if (keys.some(k => !['epoch', 'scope', 'action', 'centerX', 'centerY', 'width', 'height'].includes(k))) return null
-    if (data.action === 'stop' || data.action === 'status') {
-      return { scope: 'tracking', input: { action: data.action } }
-    }
-    if (data.action === 'start') {
-      const { centerX, centerY, width, height } = data
-      if (typeof centerX !== 'number' || typeof centerY !== 'number' ||
-          typeof width !== 'number' || typeof height !== 'number' ||
-          ![centerX, centerY, width, height].every(Number.isFinite) ||
-          centerX < 0 || centerX > 1 || centerY < 0 || centerY > 1 ||
-          width < 0.02 || width > 1 || height < 0.02 || height > 1) return null
-      return { scope: 'tracking', input: { action: 'start', centerX, centerY, width, height } }
-    }
-    return null
-  }
-  return null
-}
-
-function privateAddress(value:unknown): value is string {
-  if (typeof value !== 'string') return false
-  try {
-    validateStreamConfig({receiver:value, ssid:'_', password:'', resolution:'480p'})
-    return true
-  } catch { return false }
-}
-
-function validConnection(data:Record<string,unknown>, candidates:Set<string>): PanelConnectInput|null {
-  const keys = ['generation','scanGeneration','deviceId','localAddress','networkMode','autoSwitchWifi','restoreSsid','ssid','password','useKeychainPassword','useSavedWifi','rememberWifi','resolution','bitrateKbps','fps','bitrateAdaptive','copy2Sd','controlRoute','publisher','requireNewPairing','maximumDelayMs']
-  const {deviceId,localAddress,networkMode,autoSwitchWifi,restoreSsid,ssid,password,useKeychainPassword,useSavedWifi,rememberWifi,resolution,bitrateKbps,fps,bitrateAdaptive,copy2Sd,controlRoute,publisher,requireNewPairing,maximumDelayMs} = data
-  const mode = networkMode === undefined ? 'sta' : networkMode
-  const autoSwitch = autoSwitchWifi === true
-  if (Object.keys(data).some(k=>!keys.includes(k)) || typeof deviceId!=='string' || !candidates.has(deviceId) ||
-      typeof localAddress!=='string' || (mode !== 'sta' && mode !== 'ap') ||
-      (autoSwitchWifi!==undefined && typeof autoSwitchWifi!=='boolean') ||
-      (restoreSsid!==undefined && (typeof restoreSsid!=='string' || (restoreSsid!=='' && !validWifiSsid(restoreSsid)))) ||
-      (autoSwitch && mode !== 'ap') ||
-      typeof ssid!=='string' || typeof password!=='string' ||
-      (useKeychainPassword!==undefined && typeof useKeychainPassword!=='boolean') ||
-      (useSavedWifi!==undefined && typeof useSavedWifi!=='boolean') ||
-      (rememberWifi!==undefined && typeof rememberWifi!=='boolean') ||
-      (bitrateAdaptive!==undefined && typeof bitrateAdaptive!=='boolean') ||
-      (copy2Sd!==undefined && typeof copy2Sd!=='boolean') ||
-      (mode === 'ap' && (useKeychainPassword===true || useSavedWifi===true || rememberWifi===true || bitrateAdaptive===true || copy2Sd===true || ssid!=='' || password!=='')) ||
-      (mode === 'sta' && useKeychainPassword===true && useSavedWifi===true) ||
-      (mode === 'sta' && useKeychainPassword===true && (password!=='' || !validWifiSsid(ssid))) ||
-      (mode === 'sta' && useSavedWifi===true && (password!=='' || !validWifiSsid(ssid))) ||
-      (resolution!=='480p' && resolution!=='720p' && resolution!=='1080p') ||
-      (bitrateKbps!==undefined && !validBitrateKbps(bitrateKbps)) ||
-      (fps!==undefined && fps!==25 && fps!==30) ||
-      (controlRoute!=='ble' && controlRoute!=='sta') ||
-      (publisher!==undefined && (!privateAddress(publisher) || (localAddress !== '' && publisher === localAddress))) || typeof requireNewPairing!=='boolean' ||
-      (maximumDelayMs!==undefined && (typeof maximumDelayMs!=='number' || !Number.isFinite(maximumDelayMs) || maximumDelayMs<1 || maximumDelayMs>60000))) return null
-  const receiverToCheck = autoSwitch && localAddress === '' ? '192.168.2.2' : localAddress
-  try { validateStreamConfig({receiver:receiverToCheck,networkMode:mode,ssid,password,resolution,
-    ...(bitrateKbps===undefined?{}:{bitrateKbps}), ...(fps===undefined?{}:{fps}),
-    ...(bitrateAdaptive===undefined?{}:{bitrateAdaptive}), ...(copy2Sd===undefined?{}:{copy2Sd})}) } catch { return null }
-  return {deviceId,localAddress,ssid,password,resolution,controlRoute,requireNewPairing,
-    ...(bitrateKbps===undefined?{}:{bitrateKbps}),
-    ...(fps===undefined?{}:{fps}),
-    ...(bitrateAdaptive===undefined?{}:{bitrateAdaptive}),
-    ...(copy2Sd===undefined?{}:{copy2Sd}),
-    ...(networkMode===undefined?{}:{networkMode:mode}),
-    ...(autoSwitchWifi===undefined?{}:{autoSwitchWifi}),
-    ...(restoreSsid===undefined?{}:{restoreSsid}),
-    ...(useKeychainPassword===undefined?{}:{useKeychainPassword}),
-    ...(useSavedWifi===undefined?{}:{useSavedWifi}),
-    ...(rememberWifi===undefined?{}:{rememberWifi}),
-    ...(publisher===undefined?{}:{publisher}), ...(maximumDelayMs===undefined?{}:{maximumDelayMs})}
-}
 
 async function readPost(req:Request, limit:number):Promise<Record<string,unknown>|Response> {
   if (req.method !== 'POST') return response(405)
@@ -803,205 +410,224 @@ export function createPocketPanel(options: PanelOptions = {}) {
     return response(200, stream, 'text/event-stream; charset=utf-8')
   }
 
-  async function routeConnection(path:string, req:Request, audience:Audience) {
-    const features=capabilities
-    if ((path==='/api/debug-access' && !features?.debugAccess) ||
-        (path==='/api/saved-wifi' && !features?.wifiStore) ||
-        (path==='/api/wifi-networks' && !features?.wifiPicker)) return response(404)
-    if (path==='/api/diagnostics') {
-      if (req.method!=='GET') return response(405)
-      return json(diagnostics.snapshot())
+  async function handleDeviceControl(req: Request, audience: Audience) {
+    const data = await readPost(req, 512)
+    if (data instanceof Response) return data
+    const handler = deviceControl
+    if (halted || !handler || !Number.isSafeInteger(data.epoch) || data.epoch !== epoch) {
+      return json({ message: '控制会话未就绪或已切换。' }, 409)
     }
-    if (path==='/api/diagnostics/clear') {
-      const data=await readPost(req,64)
+    const parsed = parseDeviceControlPayload(data)
+    if (!parsed) return json({ message: '设备控制参数无效。' }, 400)
+    if (parsed.scope === 'gimbal' && ('joystick' in parsed || 'action' in parsed)) {
+      const stop = 'action' in parsed || (parsed.joystick.x === 0 && parsed.joystick.y === 0)
+      if (!acceptSteerOrder(data.steerOrder, audience, stop)) return response(409)
+    }
+    if (audience === 'debug' && (
+      parsed.scope === 'privacy' && !parsed.paused ||
+      parsed.scope === 'camera' && (parsed.input.action || parsed.input.allowStreamInterrupt || parsed.input.captureMode)
+    )) return response(403)
+    try {
+      const result = await handler(parsed, req.signal)
+      return json({ ok: true, applied: result.applied, status: panelSettings(result.status) })
+    } catch (error) {
+      return json({ message: audience === 'main' && error instanceof Error ? error.message : '设备控制未获相机确认。' }, 503)
+    }
+  }
+
+  async function handleLocalStream(req: Request, owner: PanelConnectionController, before: number) {
+    if (req.method === 'GET') {
+      const current = localStream ?? owner.getLocalStream?.()
+      return current ? json(current) : response(404)
+    }
+    const data = await readPost(req, 512)
+    if (data instanceof Response) return data
+    if (closed || owner !== connection || before !== generation) return response(409)
+    if (!owner.setLocalStream) return response(404)
+    if (Object.keys(data).some(k => k !== 'enabled' && k !== 'port') || typeof data.enabled !== 'boolean') {
+      return json({ message: '本机流参数无效。' }, 400)
+    }
+    let port: number | undefined
+    if (data.port !== undefined) {
+      if (typeof data.port !== 'number' || !Number.isInteger(data.port) || (data.port !== 0 && (data.port < 1024 || data.port > 65535))) {
+        return json({ message: '端口需为 1024–65535 的整数。' }, 400)
+      }
+      port = data.port
+    }
+    try {
+      const updated = await owner.setLocalStream({ enabled: data.enabled, ...(port !== undefined ? { port } : {}) })
+      if (closed || owner !== connection || before !== generation) return response(409)
+      localStream = owner.getLocalStream?.() ?? updated
+      changed()
+      return json(localStream)
+    } catch (error) {
+      return json({ message: error instanceof Error ? error.message : '本机音视频流切换失败。' }, 400)
+    }
+  }
+
+  async function handleDebugAccess(req: Request, owner: PanelConnectionController) {
+    if (req.method === 'GET') {
+      const current = debugAccess ?? owner.getDebugAccess?.()
+      return current ? json(debugSummary(current)) : response(404)
+    }
+    const data = await readPost(req, 256)
+    if (data instanceof Response) return data
+    if (!owner.setDebugAccess) return response(404)
+    if (Object.keys(data).some(k => k !== 'enabled' && k !== 'ttlMinutes') || typeof data.enabled !== 'boolean') {
+      return json({ message: '本机调试参数无效。' }, 400)
+    }
+    let ttlMinutes: number | undefined
+    if (data.ttlMinutes !== undefined) {
+      if (typeof data.ttlMinutes !== 'number' || !Number.isInteger(data.ttlMinutes) || data.ttlMinutes < 1 || data.ttlMinutes > 120) {
+        return json({ message: '调试有效时长需为 1–120 分钟的整数。' }, 400)
+      }
+      ttlMinutes = data.ttlMinutes
+    }
+    try {
+      const updated = await owner.setDebugAccess({ enabled: data.enabled, ...(ttlMinutes !== undefined ? { ttlMinutes } : {}) })
+      if (closed || owner !== connection) return response(409)
+      debugAccess = owner.getDebugAccess?.() ?? updated
+      changed()
+      return json(debugSummary(debugAccess))
+    } catch {
+      return json({ message: '本机调试开关切换失败，请检查本机存储权限。' }, 400)
+    }
+  }
+
+  async function handleSavedWifi(req: Request, owner: PanelConnectionController) {
+    if (req.method === 'GET') {
+      if (savedWifi === undefined && !owner.getSavedWifi) return response(404)
+      const current = savedWifi !== undefined ? savedWifi : owner.getSavedWifi?.() ?? null
+      return json({ savedWifi: savedWifiSummary(current) })
+    }
+    const data = await readPost(req, 64)
+    if (data instanceof Response) return data
+    if (!owner.clearSavedWifi) return response(404)
+    if (Object.keys(data).length !== 1 || data.action !== 'clear') return json({ message: '已保存 Wi-Fi 操作参数无效。' }, 400)
+    try {
+      await owner.clearSavedWifi()
+      if (closed || owner !== connection) return response(409)
+      savedWifi = null
+      changed()
+      return json({ savedWifi: null })
+    } catch {
+      return json({ message: '清除已保存 Wi-Fi 失败。' }, 500)
+    }
+  }
+
+  async function handleWifiNetworks(req: Request, owner: PanelConnectionController, features: PanelCapabilities | undefined) {
+    if (req.method !== 'GET') return response(405)
+    try {
+      const result = await owner.wifiNetworks?.() ?? []
+      if (closed || owner !== connection) return response(409)
+      const picker: PanelWifiPicker = 'networks' in result ? result : { networks: result, security: 'unknown', currentHidden: false }
+      const rows = pickerNetworks(picker.networks)
+      const res = json(rows)
+      res.headers.set('X-OpenPocket-Wifi-Security', picker.security === 'wpa2' || picker.security === 'wpa3' ? picker.security : 'unknown')
+      res.headers.set('X-OpenPocket-Wifi-Current-Hidden', picker.currentHidden === true ? '1' : '0')
+      res.headers.set('X-OpenPocket-Keychain-Available', features?.wifiLookup && picker.keychainAvailable !== false ? '1' : '0')
+      res.headers.set('X-OpenPocket-Auto-Wifi-Available', features?.wifiAutoSwitch && picker.autoWifiAvailable !== false ? '1' : '0')
+      return res
+    } catch { return response(503) }
+  }
+
+  async function handleInterfaces(req: Request, owner: PanelConnectionController, audience: Audience) {
+    if (req.method !== 'GET') return response(405)
+    try {
+      const rows = await owner.interfaces()
+      return json(rows.filter(row => privateAddress(row.address)).slice(0, 128)
+        .map(row => ({ name: audience === 'paired' ? '本机' : String(row.name).slice(0, 100), address: row.address })))
+    } catch { return response(503) }
+  }
+
+  async function handleScan(owner: PanelConnectionController, data: Record<string, unknown>) {
+    if (Object.keys(data).length !== 1) return response(400)
+    invalidate()
+    clearScan()
+    const current = generation
+    progress('scanning')
+    try {
+      const rows = await owner.scan()
+      if (generation !== current || closed) return response(409)
+      const found = rows.filter(r => cameraId.test(r.id) && typeof r.name === 'string').slice(0, 128)
+        .map(({ id, name, rssi }) => ({ id, name: name.slice(0, 128), rssi: typeof rssi === 'number' && Number.isFinite(rssi) ? rssi : null }))
+      for (const row of found) candidates.add(row.id)
+      progress('idle')
+      return json({ generation, scanGeneration, candidates: found })
+    } catch (error) {
+      if (generation !== current || closed) return response(409)
+      return connectFailure(error, 'BLE_UNAVAILABLE', 503)
+    }
+  }
+
+  async function handleConnect(owner: PanelConnectionController, features: PanelCapabilities, data: Record<string, unknown>, audience: Audience) {
+    if (data.scanGeneration !== undefined && data.scanGeneration !== scanGeneration) return response(409)
+    if (audience === 'paired' && (data.autoSwitchWifi || data.restoreSsid || data.useSavedWifi ||
+        data.useKeychainPassword || data.rememberWifi)) return response(403)
+    const input = validConnection(data, candidates)
+    // Only the controller input needs these fields while activation is pending.
+    data.ssid = ''; data.password = ''
+    if (!input || !allowsConnection(features, input)) return connectFailure(null, 'FORM_INVALID', 400)
+    invalidate()
+    const current = generation
+    streamOutcome = undefined
+    directPreview = input.networkMode === 'ap'
+    publisherSelection = input.networkMode !== 'ap' && !input.publisher ? { receiver: input.localAddress } : undefined
+    connecting = true
+    progress('connecting')
+    try {
+      await owner.connect(input)
+      if (current !== generation || closed) return response(409)
+      progress('connected')
+      return response(204)
+    } catch (error) {
+      if (current !== generation || closed) return response(409)
+      return connectFailure(error, 'START_FAILED', 503)
+    } finally {
+      input.ssid = ''; input.password = ''
+      if (current === generation) connecting = false
+    }
+  }
+
+  async function routeConnection(path: string, req: Request, audience: Audience) {
+    const features = capabilities
+    if ((path === '/api/debug-access' && !features?.debugAccess) ||
+        (path === '/api/saved-wifi' && !features?.wifiStore) ||
+        (path === '/api/wifi-networks' && !features?.wifiPicker)) return response(404)
+    if (path === '/api/diagnostics') {
+      return req.method === 'GET' ? json(diagnostics.snapshot()) : response(405)
+    }
+    if (path === '/api/diagnostics/clear') {
+      const data = await readPost(req, 64)
       if (data instanceof Response) return data
       if (Object.keys(data).length) return response(400)
       try { await diagnostics.clear() } catch { return response(500) }
       return response(204)
     }
-    if (path==='/api/device-control') {
-      const data=await readPost(req,512)
-      if (data instanceof Response) return data
-      const handler = deviceControl
-      if (halted || !handler || !Number.isSafeInteger(data.epoch) || data.epoch !== epoch) {
-        return json({ message: '控制会话未就绪或已切换。' }, 409)
-      }
-      const parsed = parseDeviceControlPayload(data)
-      if (!parsed) return json({ message: '设备控制参数无效。' }, 400)
-      if (parsed.scope === 'gimbal' && ('joystick' in parsed || 'action' in parsed)) {
-        const stop = 'action' in parsed || (parsed.joystick.x === 0 && parsed.joystick.y === 0)
-        if (!acceptSteerOrder(data.steerOrder,audience,stop)) return response(409)
-      }
-      if (audience === 'debug' && (
-        parsed.scope === 'privacy' && !parsed.paused ||
-        parsed.scope === 'camera' && (parsed.input.action || parsed.input.allowStreamInterrupt || parsed.input.captureMode)
-      )) return response(403)
-      try {
-        const result = await handler(parsed, req.signal)
-        return json({ ok: true, applied: result.applied, status: panelSettings(result.status) })
-      } catch (error) {
-        return json({ message: audience === 'main' && error instanceof Error ? error.message : '设备控制未获相机确认。' }, 503)
-      }
-    }
-    const owner=connection, before=generation
+    if (path === '/api/device-control') return handleDeviceControl(req, audience)
+    const owner = connection, before = generation
     if (!owner) return response(503)
-    if (path==='/api/local-stream') {
-      if (req.method==='GET') {
-        const current = localStream ?? owner.getLocalStream?.()
-        return current ? json(current) : response(404)
-      }
-      const data=await readPost(req,512)
-      if (data instanceof Response) return data
-      if (closed || owner !== connection || before !== generation) return response(409)
-      if (!owner.setLocalStream) return response(404)
-      if (Object.keys(data).some(k => k !== 'enabled' && k !== 'port') || typeof data.enabled !== 'boolean') {
-        return json({ message: '本机流参数无效。' }, 400)
-      }
-      let port: number | undefined
-      if (data.port !== undefined) {
-        if (typeof data.port !== 'number' || !Number.isInteger(data.port) || (data.port !== 0 && (data.port < 1024 || data.port > 65535))) {
-          return json({ message: '端口需为 1024–65535 的整数。' }, 400)
-        }
-        port = data.port
-      }
-      try {
-        const updated = await owner.setLocalStream({ enabled: data.enabled, ...(port !== undefined ? { port } : {}) })
-        if (closed || owner !== connection || before !== generation) return response(409)
-        localStream = owner.getLocalStream?.() ?? updated
-        changed()
-        return json(localStream)
-      } catch (error) {
-        return json({ message: error instanceof Error ? error.message : '本机音视频流切换失败。' }, 400)
-      }
+    const ownerRoutes: Record<string, () => Promise<Response>> = {
+      '/api/local-stream': () => handleLocalStream(req, owner, before),
+      '/api/debug-access': () => handleDebugAccess(req, owner),
+      '/api/saved-wifi': () => handleSavedWifi(req, owner),
+      '/api/wifi-networks': () => handleWifiNetworks(req, owner, features),
+      '/api/interfaces': () => handleInterfaces(req, owner, audience),
     }
-    if (path==='/api/debug-access') {
-      if (req.method==='GET') {
-        const current = debugAccess ?? owner.getDebugAccess?.()
-        return current ? json(debugSummary(current)) : response(404)
-      }
-      const data=await readPost(req,256)
-      if (data instanceof Response) return data
-      if (!owner.setDebugAccess) return response(404)
-      if (Object.keys(data).some(k => k !== 'enabled' && k !== 'ttlMinutes') || typeof data.enabled !== 'boolean') {
-        return json({ message: '本机调试参数无效。' }, 400)
-      }
-      let ttlMinutes: number | undefined
-      if (data.ttlMinutes !== undefined) {
-        if (typeof data.ttlMinutes !== 'number' || !Number.isInteger(data.ttlMinutes) || data.ttlMinutes < 1 || data.ttlMinutes > 120) {
-          return json({ message: '调试有效时长需为 1–120 分钟的整数。' }, 400)
-        }
-        ttlMinutes = data.ttlMinutes
-      }
-      try {
-        const updated = await owner.setDebugAccess({ enabled: data.enabled, ...(ttlMinutes !== undefined ? { ttlMinutes } : {}) })
-        if (closed || owner !== connection) return response(409)
-        debugAccess = owner.getDebugAccess?.() ?? updated
-        changed()
-        return json(debugSummary(debugAccess))
-      } catch {
-        return json({ message: '本机调试开关切换失败，请检查本机存储权限。' }, 400)
-      }
-    }
-    if (path==='/api/saved-wifi') {
-      if (req.method==='GET') {
-        if (savedWifi === undefined && !owner.getSavedWifi) return response(404)
-        const current = savedWifi !== undefined ? savedWifi : owner.getSavedWifi?.() ?? null
-        return json({ savedWifi: savedWifiSummary(current) })
-      }
-      const data=await readPost(req,64)
-      if (data instanceof Response) return data
-      if (!owner.clearSavedWifi) return response(404)
-      if (Object.keys(data).length !== 1 || data.action !== 'clear') return json({ message: '已保存 Wi-Fi 操作参数无效。' }, 400)
-      try {
-        await owner.clearSavedWifi()
-        if (closed || owner!==connection) return response(409)
-        savedWifi = null
-        changed()
-        return json({ savedWifi: null })
-      } catch {
-        return json({ message: '清除已保存 Wi-Fi 失败。' }, 500)
-      }
-    }
-    if (path==='/api/wifi-networks') {
-      if (req.method!=='GET') return response(405)
-      try {
-        const result=await owner.wifiNetworks?.() ?? []
-        if (closed || owner!==connection) return response(409)
-        const picker: PanelWifiPicker = 'networks' in result ? result : {networks:result,security:'unknown',currentHidden:false}
-        const rows=pickerNetworks(picker.networks)
-        const res=json(rows)
-        res.headers.set('X-OpenPocket-Wifi-Security',picker.security==='wpa2' || picker.security==='wpa3' ? picker.security : 'unknown')
-        res.headers.set('X-OpenPocket-Wifi-Current-Hidden',picker.currentHidden===true ? '1' : '0')
-        res.headers.set('X-OpenPocket-Keychain-Available',features?.wifiLookup && picker.keychainAvailable!==false ? '1' : '0')
-        res.headers.set('X-OpenPocket-Auto-Wifi-Available',features?.wifiAutoSwitch && picker.autoWifiAvailable!==false ? '1' : '0')
-        return res
-      } catch { return response(503) }
-    }
-    if (path==='/api/interfaces') {
-      if (req.method!=='GET') return response(405)
-      try {
-        const rows=await owner.interfaces()
-        return json(rows.filter(row=>privateAddress(row.address)).slice(0,128)
-          .map(row=>({name:audience==='paired'?'本机':String(row.name).slice(0,100),address:row.address})))
-      } catch { return response(503) }
-    }
-    const data=await readPost(req,path==='/api/connect' ? 2048 : 256)
+    if (Object.hasOwn(ownerRoutes, path)) return ownerRoutes[path]()
+    const data = await readPost(req, path === '/api/connect' ? 2048 : 256)
     if (data instanceof Response) return data
-    if (closed || owner!==connection) return response(409)
-    if (path==='/api/stop') {
+    if (closed || owner !== connection) return response(409)
+    if (path === '/api/stop') {
       if (Object.keys(data).length) return response(400)
       try { await stopController(); return response(204) }
-      catch (error) { return json(publicDiagnostic(error,'STREAM_STOP'),503) }
+      catch (error) { return json(publicDiagnostic(error, 'STREAM_STOP'), 503) }
     }
-    if (!features?.bridgeReady) return json(publicDiagnostic(null,'HELPER_START'),503)
+    if (!features?.bridgeReady) return json(publicDiagnostic(null, 'HELPER_START'), 503)
     const canConnectWhileScanning = path === '/api/connect' && stage === 'scanning' && candidates.size > 0
-    if (stopping || connecting || before!==generation || data.generation!==generation ||
-        (!['idle','error'].includes(stage) && !canConnectWhileScanning)) return response(409)
-    if (path==='/api/scan') {
-      if (Object.keys(data).length!==1) return response(400)
-      invalidate()
-      clearScan()
-      const current=generation
-      progress('scanning')
-      try {
-        const rows=await owner.scan()
-        if (generation!==current || closed) return response(409)
-        const found=rows.filter(r=>cameraId.test(r.id) && typeof r.name==='string').slice(0,128)
-          .map(({id,name,rssi})=>({id,name:name.slice(0,128),rssi:typeof rssi==='number' && Number.isFinite(rssi) ? rssi : null}))
-        for (const row of found) candidates.add(row.id)
-        progress('idle')
-        return json({generation,scanGeneration,candidates:found})
-      } catch (error) {
-        if (generation!==current || closed) return response(409)
-        return connectFailure(error,'BLE_UNAVAILABLE',503)
-      }
-    }
-    if(data.scanGeneration!==undefined && data.scanGeneration!==scanGeneration) return response(409)
-    if (audience === 'paired' && (data.autoSwitchWifi || data.restoreSsid || data.useSavedWifi ||
-        data.useKeychainPassword || data.rememberWifi)) return response(403)
-    const input=validConnection(data,candidates)
-    // Only the controller input needs these fields while activation is pending.
-    data.ssid='';data.password=''
-    if (!input || !allowsConnection(features,input)) return connectFailure(null,'FORM_INVALID',400)
-    invalidate()
-    const current=generation
-    streamOutcome=undefined
-    directPreview=input.networkMode==='ap'
-    publisherSelection=input.networkMode!=='ap' && !input.publisher ? {receiver:input.localAddress} : undefined
-    connecting=true
-    progress('connecting')
-    try {
-      await owner.connect(input)
-      if (current!==generation || closed) return response(409)
-      progress('connected')
-      return response(204)
-    } catch (error) {
-      if (current!==generation || closed) return response(409)
-      return connectFailure(error,'START_FAILED',503)
-    } finally {
-      input.ssid='';input.password=''
-      if (current===generation) connecting=false
-    }
+    if (stopping || connecting || before !== generation || data.generation !== generation ||
+        (!['idle', 'error'].includes(stage) && !canConnectWhileScanning)) return response(409)
+    return path === '/api/scan' ? handleScan(owner, data) : handleConnect(owner, features, data, audience)
   }
 
   function showConnectionFailure(failure:StartupError) {
@@ -1207,49 +833,8 @@ export function createPocketPanel(options: PanelOptions = {}) {
       if (closed || stage==='stopping' || stage==='error') return
       if (update.dbfs!==undefined) dbfs=typeof update.dbfs==='number' && Number.isFinite(update.dbfs)
         ? Math.min(0,Math.max(-96,update.dbfs)) : null
-      if (update.attitude!==undefined) {
-        const pose=update.attitude
-        attitude=pose && [pose.yawDeg,pose.pitchDeg,pose.rollDeg].every(Number.isFinite) &&
-          typeof pose.blocked==='boolean' && typeof pose.limit==='boolean' ?
-          {yawDeg:pose.yawDeg,pitchDeg:pose.pitchDeg,rollDeg:pose.rollDeg,blocked:pose.blocked,limit:pose.limit} : null
-      }
-      if (update.device!==undefined) {
-        const d = update.device
-        device = d ? {
-          batteryPercent: typeof d.batteryPercent === 'number' && Number.isFinite(d.batteryPercent) ? d.batteryPercent : null,
-          batteryCharging: typeof d.batteryCharging === 'boolean' ? d.batteryCharging : null,
-          temperatureC: typeof d.temperatureC === 'number' && Number.isFinite(d.temperatureC) ? d.temperatureC : null,
-          overheat: typeof d.overheat === 'boolean' ? d.overheat : null,
-          voltageMv: typeof d.voltageMv === 'number' && Number.isFinite(d.voltageMv) ? d.voltageMv : null,
-          currentMa: typeof d.currentMa === 'number' && Number.isFinite(d.currentMa) ? d.currentMa : null,
-          gimbalMode: d.gimbalMode === 'lock' || d.gimbalMode === 'fpv' || d.gimbalMode === 'follow' ? d.gimbalMode : null,
-          yawRelativeDeg: typeof d.yawRelativeDeg === 'number' && Number.isFinite(d.yawRelativeDeg) ? d.yawRelativeDeg : null,
-          ...(Array.isArray(d.limitAxes)
-            ? { limitAxes: d.limitAxes.filter((a): a is GimbalLimitAxis => a === 'yaw' || a === 'pitch' || a === 'roll') }
-            : {}),
-          ...(Array.isArray(d.softLimitAxes)
-            ? { softLimitAxes: d.softLimitAxes.filter((a): a is GimbalLimitAxis => a === 'yaw' || a === 'pitch' || a === 'roll') }
-            : {}),
-          recording: typeof d.recording === 'boolean' ? d.recording : null,
-          playback: typeof d.playback === 'boolean' ? d.playback : null,
-          captureMode: typeof d.captureMode === 'string' ? d.captureMode.slice(0, 32) : null,
-          sdPresent: typeof d.sdPresent === 'boolean' ? d.sdPresent : null,
-          ...(typeof d.sdFreeMb === 'number' && Number.isFinite(d.sdFreeMb) ? { sdFreeMb: d.sdFreeMb } : {}),
-          ...(typeof d.sdTotalMb === 'number' && Number.isFinite(d.sdTotalMb) ? { sdTotalMb: d.sdTotalMb } : {}),
-          presets: Array.isArray(d.presets) ? d.presets.filter((s): s is PresetSlot => s === 'A' || s === 'B' || s === 'C') : [],
-          ...(d.tracking && typeof d.tracking.active === 'boolean' &&
-              [d.tracking.centerX, d.tracking.centerY, d.tracking.width, d.tracking.height].every(v => typeof v === 'number' && Number.isFinite(v))
-            ? { tracking: {
-                active: d.tracking.active,
-                centerX: Math.min(1, Math.max(0, d.tracking.centerX)),
-                centerY: Math.min(1, Math.max(0, d.tracking.centerY)),
-                width: Math.min(1, Math.max(0, d.tracking.width)),
-                height: Math.min(1, Math.max(0, d.tracking.height)),
-              } }
-            : {}),
-          ...panelSettings(d),
-        } : null
-      }
+      if (update.attitude!==undefined) attitude = sanitizeAttitude(update.attitude)
+      if (update.device!==undefined) device = sanitizeDeviceTelemetry(update.device)
       if (!telemetryTimer) telemetryTimer=setTimeout(()=>{telemetryTimer=undefined;changed()},100)
     },
     setPreview(id: string, jpeg: Uint8Array) {
