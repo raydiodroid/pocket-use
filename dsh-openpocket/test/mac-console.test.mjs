@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPocketHost, mockBridge } from '../lib/index.js'
-import { createMacConsole } from '../lib/mac-console.js'
 import { createPocketConsole } from '../lib/console.js'
 import { consoleSupport, resolveConsoleIO } from '../lib/platform.js'
 import { decodeDuml, encodeDuml } from '../lib/duml.js'
-import { privateInterfaces, wifiPassword } from '../native/mac-console.mjs'
+import { privateInterfaces, wifiPassword } from '../native/apple-console.mjs'
 import { runConsole } from '../bin/openpocket-console.mjs'
 
 const target = '00000000-0000-4000-8000-000000000012'
@@ -142,8 +141,7 @@ test('stop cancels a connection while its scan is still releasing the adapter', 
   assert.equal(count.launch,0)
 })
 
-test('the compatibility entry point uses the same console and only desktop Apple can open an external browser', () => {
-  assert.equal(createMacConsole,createPocketConsole)
+test('only desktop Apple can open an external browser while darwin, ios and win32 are supported', () => {
   for(const name of ['darwin','ios','win32','linux','android']) {
     assert.deepEqual(consoleSupport(name),{
       supported:['darwin','ios','win32'].includes(name),externalBrowser:name==='darwin',
@@ -347,7 +345,7 @@ test('standalone entry supplies the identical panel and closes it; interface ran
   const gui = await runConsole({}, (host, options) => {
     assert.equal(options.sessionId,'local-console')
     assert.equal(options.localConsole,true)
-    return createMacConsole(host,options,io)
+    return createPocketConsole(host,options,io)
   })
   assert.equal(gui.url, origin+'/fixture')
   await gui.close()
@@ -383,7 +381,7 @@ test('stopping discovery waits for its private helper to close before permitting
     op=signal
     return new Promise(resolve=>{finish=()=>resolve([device])})
   }})
-  const gui=await createMacConsole(host,{sessionId:'discovery',localConsole:true},io)
+  const gui=await createPocketConsole(host,{sessionId:'discovery',localConsole:true},io)
   t.after(async()=>{await gui.close();await host.dispose()})
   const client=panelClient(host.panel)
   const pending=client.post('scan',{generation:0})
@@ -488,7 +486,7 @@ test('wizard automatically checks the active STA RTMP publisher before PP-101 an
   let client
   const consolePanel=await runConsole({},(host,opts)=>{
     client=panelClient(host.panel)
-    return createMacConsole(host,opts,io)
+    return createPocketConsole(host,opts,io)
   },line=>lines.push(line))
   t.after(()=>consolePanel.close())
   const scanned=await (await client.post('scan',{generation:0})).json()

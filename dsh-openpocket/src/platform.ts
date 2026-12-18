@@ -67,8 +67,8 @@ export function consoleSupport(platform=hostPlatform()) {
   return {supported:['darwin','ios','win32'].includes(platform),externalBrowser:platform==='darwin'}
 }
 
-const appleConsole = '../native/mac-console.mjs'
-const appleBridge = '../native/local.mjs'
+const appleConsole = '../native/apple-console.mjs'
+const appleBridge = '../native/apple-bridge.mjs'
 
 export async function openSystemBrowser(address:string,signal:AbortSignal):Promise<void> {
   signal.throwIfAborted()

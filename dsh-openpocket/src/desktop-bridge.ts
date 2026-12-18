@@ -1,52 +1,19 @@
+// Adapts one native bridge port (stdio, socketpair, WSS or an official Windows host) to the
+// HardwareBridge contract, and launches the platform bridge processes on explicit operator request.
 import type {HardwareBridge, LifecycleEvent, Source, UiAction, ViewState} from './bridge.js'
 import type {DiagnosticRecord} from './diagnostic-log.js'
 import {nativeFailure} from './startup-diagnostics.js'
-import {validateStreamConfig} from './livestream.js'
 import {checkEdgeCall} from './edge-policy.js'
 import {untilAbort} from './transaction.js'
+import {checkSelection, packBytes, unpackBytes} from './native-port.js'
+import type {BridgeSelection, Fields, NativeEvent, NativeMethod, NativePort} from './native-port.js'
+import {connectAppleBridgeWire, connectBridgeWire} from './native-wire.js'
+import type {WindowsPaths} from './platform-config.js'
 
-export const nativeMethods = [
-  'ble.scan','ble.connect','ble.arm','ble.write','ble.disconnect',
-  'rtmp.listen','rtmp.stop','sta.open','sta.send','sta.close','ap.open','ap.close',
-  'audio.begin','audio.chunk','audio.end','audio.stop','mic.open','mic.close','display.update','display.montage','display.crop','stop',
-] as const
-export type NativeMethod = typeof nativeMethods[number]
-export type Fields = Record<string, unknown>
-export interface NativeEvent { name: string; data: Fields; epoch: string; atMs: number }
-export interface NativePort {
-  readonly epoch: string
-  readonly supportsCrop?: boolean
-  /** Local receiver check only. Never forwarded as a wire method. */
-  verifyPublisher?(signal: AbortSignal): Promise<void>
-  /** Conservative upper bound in the native monotonic domain. */
-  now(): number
-  /** Lower clock bound for correlated BLE replies during startup. Motion always uses now(). */
-  controlNow?(): number
-  request(method: NativeMethod, args: Fields, signal: AbortSignal): Promise<unknown>
-  onEvent(callback: (event: NativeEvent) => void): () => void
-  onClose(callback: () => void): () => void
-  close(): void
-}
-export interface BridgeSelection {enable: true; deviceId: string; localAddress: string}
-export function checkSelection(s: BridgeSelection) {
-  if (s?.enable !== true || typeof s.deviceId !== 'string' || !s.deviceId.trim() || s.deviceId.length > 160)
-    throw new Error('Select a device and explicitly enable this bridge.')
-  validateStreamConfig({receiver:s.localAddress, resolution:'480p', ssid:'validation',password:''})
-}
-export function packBytes(bytes: Uint8Array) {
-  let out = ''
-  for (let i=0;i<bytes.length;i+=8192) out += String.fromCharCode(...bytes.subarray(i,i+8192))
-  return btoa(out)
-}
-export function unpackBytes(value: unknown, limit: number) {
-  if (typeof value !== 'string' || value.length > Math.ceil(limit/3)*4 || !value.length) throw Error('Invalid binary field')
-  const decoded = atob(value)
-  if (decoded.length > limit) throw Error('Oversize binary field')
-  // A per-byte mapping callback is expensive for every full-resolution JPEG.
-  const result = new Uint8Array(decoded.length)
-  for (let i = 0; i < decoded.length; i++) result[i] = decoded.charCodeAt(i)
-  return result
-}
+// The port contract is re-exported for lib/desktop-bridge.js consumers (native adapters, './desktop-bridge').
+export {nativeMethods, checkSelection, packBytes, unpackBytes} from './native-port.js'
+export type {NativeMethod, Fields, NativeEvent, NativePort, BridgeSelection} from './native-port.js'
+
 const actions = new Set<UiAction>(['center','selfie','emergencyStop','interrupt','mute','stopWatch','startWatch','toggleLayout',
   'togglePreview','togglePrivacy','profile480','profile720','nudgeLeft','nudgeRight','nudgeUp','nudgeDown',
   'steerLeft','steerRight','steerUp','steerDown','steerStop'])
@@ -325,9 +292,8 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
 /** Fish Pocket transfers ownership of its socketpair descriptor to embedded Node exactly once. */
 export async function connectEmbeddedBridge(fd:number,token:string,selection:BridgeSelection,signal:AbortSignal) {
   checkSelection(selection);signal.throwIfAborted()
-  const path='../native/local.mjs'
+  const path='../native/apple-bridge.mjs'
   const io=await import(path)
-  const {connectAppleBridgeWire}=await import('./remote-bridge.js')
   return createDesktopBridge(await connectAppleBridgeWire(io.embedded(fd),token,signal),selection,true)
 }
 
@@ -336,18 +302,17 @@ export async function launchDesktopBridge(executable:string,selection:BridgeSele
   if(selection.publisher)checkSelection({...selection,localAddress:selection.publisher})
   if(selection.maximumDelayMs!==undefined && !(Number.isFinite(selection.maximumDelayMs)&&selection.maximumDelayMs>0&&selection.maximumDelayMs<=60000))
     throw Error('Invalid calibrated media delay')
-  const path='../native/local.mjs'
+  const path='../native/apple-bridge.mjs'
   const io=await import(path)
-  const {connectBridgeWire,connectAppleBridgeWire}=await import('./remote-bridge.js')
   if(selection.gateBleExecutable !== undefined) await io.checkExecutable(selection.gateBleExecutable)
   const {wire,token}=await io.desktop(executable,selection)
   const apple=io.isAppleBridge === true
   const connect=apple ? connectAppleBridgeWire : connectBridgeWire
   const port=await connect(wire,token,signal)
   try {
-    const mediaPath='../native/desktop-rtmp.mjs'
+    const mediaPath='../native/apple-rtmp.mjs'
     const media:NativePort=apple ? (await import(mediaPath)).desktopReceiver(port,selection) : port
-    const gate='../native/gate-ble.mjs'
+    const gate='../native/apple-ble.mjs'
     const active=selection.gateBleExecutable === undefined ? media :
       await (await import(gate)).gatePort(selection.gateBleExecutable,selection,media,signal)
     return createDesktopBridge(active,selection,apple,selection.trace)
@@ -357,7 +322,7 @@ export async function launchDesktopBridge(executable:string,selection:BridgeSele
 /** Windows private WinRT and media workers, loaded only after explicit operator selection. */
 export async function launchWindowsBridge(selection: BridgeSelection & {
     publisher?:string;confirmPublisher?:(address:string,signal:AbortSignal)=>Promise<boolean>;maximumDelayMs?:number},
-    paths: {python:string;worker:string;ble:string;ffmpeg:string}, signal: AbortSignal) {
+    paths: WindowsPaths, signal: AbortSignal) {
   checkSelection(selection)
   if (selection.publisher !== undefined) checkSelection({...selection,localAddress:selection.publisher})
   if (selection.publisher === selection.localAddress ||

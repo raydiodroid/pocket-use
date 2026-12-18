@@ -1,5 +1,7 @@
-import { activeLimitAxes, boundedAngle, motionLimits } from './commands.js'
-import type { ApprovedCommand, Attitude, CameraControlCommand, GimbalLimitAxis, ReadCommand } from './commands.js'
+import { boundedAngle, motionLimits } from './commands.js'
+import type { ApprovedCommand, CameraControlCommand, GimbalLimitAxis, ReadCommand } from './commands.js'
+import { activeLimitAxes } from './telemetry.js'
+import type { Attitude } from './telemetry.js'
 
 export interface Pose extends Attitude { atMs: number }
 export type Motion = Exclude<ApprovedCommand, ReadCommand | CameraControlCommand>

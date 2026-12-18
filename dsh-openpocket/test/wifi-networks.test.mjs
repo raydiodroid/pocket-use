@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {wifiNetworks,wifiPicker} from '../native/mac-console.mjs'
+import {wifiNetworks,wifiPicker} from '../native/apple-console.mjs'
 
 const device = 'en12'
 const ports = ['Hardware Port: Ethernet','Device: en0','','Hardware Port: Wi-Fi','Device: '+device,'Ethernet Address: (unused)'].join('\n')

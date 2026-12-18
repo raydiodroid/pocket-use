@@ -109,11 +109,10 @@ test('the in-memory panel rejects forged grants even if the original adapter cha
 test('the packaged workbench and shared logic use capabilities instead of OS detection or OS-specific imports',async()=>{
   const read=path=>readFile(new URL('../'+path,import.meta.url),'utf8')
   const {files}=JSON.parse(await read('package.json'))
-  // OS selection, path validation and compatibility adapters live at the boundary.
-  const adapters=new Set(['lib/platform.js','lib/platform-config.js','lib/desktop-bridge.js',
-    'lib/mac-bootstrap.js','lib/mac-console.js'])
+  // OS selection and path validation live at the boundary.
+  const adapters=new Set(['lib/platform.js','lib/platform-config.js','lib/desktop-bridge.js'])
   const common=files.filter(path=>/^(?:web|lib)\//.test(path) && !adapters.has(path))
-  for(const file of ['web/index.html','web/panel.mjs','lib/console.js','lib/bootstrap.js','lib/ui-server.js','lib/host.js']){
+  for(const file of ['web/index.html','web/panel.mjs','lib/console.js','lib/pocket-command.js','lib/ui-server.js','lib/host.js']){
     assert.ok(common.includes(file),file)
   }
   const osProbe=/\b(?:process|navigator|os)\s*(?:\??\.\s*|\[\s*['"])(?:platform|userAgent|userAgentData)\b|X-OpenPocket-Platform|['"`](?:darwin|win32|ios|macos|android|windows|linux)['"`]/i

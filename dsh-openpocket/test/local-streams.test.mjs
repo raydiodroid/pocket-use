@@ -5,7 +5,7 @@ import { Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
 import { createLocalAvBridge, streamingWaveHeader, validLoopbackPort } from '../native/local-streams.mjs'
 import { apply, createPocketHost, createPocketPanel, mockBridge } from '../lib/index.js'
-import { createMacConsole } from '../lib/mac-console.js'
+import { createPocketConsole } from '../lib/console.js'
 import { decodeDuml, encodeDuml } from '../lib/duml.js'
 import { loopbackHandler } from '../web/loopback.mjs'
 
@@ -280,7 +280,7 @@ test('mac-console leaves uncalibrated maximumDelayMs unknown, pipes live frames/
 
   let capturedLaunchChoice
   const host = createPocketHost({})
-  const gui = await createMacConsole(host, { sessionId: 'av-test', localConsole: true }, {
+  const gui = await createPocketConsole(host, { sessionId: 'av-test', localConsole: true }, {
     defaultHelper: () => '/synthetic/helper',
     createLocalAvBridge: opts => createLocalAvBridge({ ...opts, serverFactory: mem.factory }),
     interfaces: () => [{ name: 'en0', address: '172.20.10.2' }],

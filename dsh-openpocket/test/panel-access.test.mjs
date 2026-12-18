@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {EventEmitter} from 'node:events'
 import {createPocketPanel} from '../lib/ui-server.js'
-import {bindMacCommands} from '../lib/mac-bootstrap.js'
+import {bindPocketCommands} from '../lib/pocket-command.js'
+import {consoleSupport} from '../lib/platform.js'
 
 const origin='http://127.0.0.1:31120', prefix='/p/'+'a'.repeat(64)+'/'
 const target='00000000-0000-4000-8000-000000000001'
@@ -41,9 +42,9 @@ for (const platform of ['darwin','win32']) test(`paired sidebar verifies pairing
   }
   const owners=[]
   const connection=platform==='win32'?{fetch:{register(){return async()=>{}}}}:undefined
-  const mac=bindMacCommands({commands:{register(c){command=c}},connection,get:key=>services[key]},
-    {panel,getSessionScope:()=> 'shared',activeSessionId:()=>active},'/synthetic/helper',{
-      platform,async listen(_,options){owners.push(options.sessionId);return {url:origin+prefix,async close(){}}},async open(){assert.equal(platform,'darwin')},
+  const mac=bindPocketCommands({commands:{register(c){command=c}},connection,get:key=>services[key]},
+    {panel,getSessionScope:()=> 'shared',activeSessionId:()=>active},{helperPath:'/synthetic/helper'},{
+      support:consoleSupport(platform),async listen(_,options){owners.push(options.sessionId);return {url:origin+prefix,async close(){}}},async open(){assert.equal(platform,'darwin')},
     })
   t.after(()=>mac.dispose())
   panel.setSessionScope('shared')

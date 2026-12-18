@@ -14,10 +14,10 @@ import type {
 import type {
   CameraControlInput, CameraParamsSnapshot, ControlCommandResult, GimbalPathInput, GimbalSettingsInput,
   PresetSlot, TrackingState, TrackSubjectInput,
-} from './index.js'
+} from './types.js'
 import { createDiagnosticLog } from './diagnostic-log.js'
 import type { DiagnosticLog } from './diagnostic-log.js'
-import { validBitrateKbps, validateStreamConfig } from './livestream.js'
+import { validBitrateKbps, validateStreamConfig } from './stream-config.js'
 import { publicDiagnostic, startupFailure } from './startup-diagnostics.js'
 import type { DiagnosticCode, PublicDiagnostic, StartupError } from './startup-diagnostics.js'
 import { pickerNetworks, validWifiSsid } from './wifi-networks.js'

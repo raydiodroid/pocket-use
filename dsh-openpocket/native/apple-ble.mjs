@@ -1,7 +1,7 @@
 // The persistent Gate 0 helper communicates exclusively through inherited anonymous pipes.
 import {spawn} from 'node:child_process'
 import {StringDecoder} from 'node:string_decoder'
-import {checkExecutable} from './local.mjs'
+import {checkExecutable} from './apple-bridge.mjs'
 import {checkEdgeCall} from '../lib/edge-policy.js'
 
 const failure = () => Error('Gate 0 BLE pipe unavailable')

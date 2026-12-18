@@ -56,12 +56,28 @@ export function commandPacket(session: number, seq: number, peerAck: number, cou
   return envelope(5, session, seq, body)
 }
 
+/** 00/88 app-presence payload ("APP" record); also the only 00/88 payload the edge policy admits. */
+export const appPresencePayload = Uint8Array.of(0x17, 0x00, 0x46, 0x23, 0x7c, 0x41, 0x50, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02)
+
 /** 02->28 00/88 App presence frame that triggers Pocket 3 30 fps H.264 UDP:9004 liveview. */
 export function appPresenceFrame(seq: number) {
   return encodeDuml({
     sender: 2, receiver: 0x28, seq: seq & 0xffff, flags: 0x40, cmdSet: 0x00, cmdId: 0x88,
-    payload: Uint8Array.of(0x17, 0x00, 0x46, 0x23, 0x7c, 0x41, 0x50, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02),
+    payload: appPresencePayload,
   })
+}
+
+/** Re-send the app-presence frame every `intervalMs` (next sequence each time) while `keep()` holds.
+ *  Write failures are ignored; the caller decides when the link is lost. Returns the stop function. */
+export function repeatAppPresence(firstSeq: number, keep: () => boolean,
+                                  write: (frame: Uint8Array, seq: number) => Promise<void>, intervalMs = 1500): () => void {
+  let seq = firstSeq
+  const timer = setInterval(() => {
+    if (!keep()) return
+    seq = (seq + 1) & 0xffff
+    void write(appPresenceFrame(seq), seq).catch(() => {})
+  }, intervalMs)
+  return () => clearInterval(timer)
 }
 
 /** 02->48 00/81 (flags=0xC0) APP_IDENTITY_RECORD reply to Pocket 3's 1 Hz UDP:9004 identity poll. */

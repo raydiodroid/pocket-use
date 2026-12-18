@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindMacCommands } from '../lib/mac-bootstrap.js'
+import { bindPocketCommands } from '../lib/pocket-command.js'
+import { consoleSupport } from '../lib/platform.js'
 import { apply, validatePluginConfig } from '../lib/index.js'
 
 const url = 'http://127.0.0.1:52389/p/' + 'a'.repeat(64) + '/'
@@ -17,14 +18,16 @@ function agent(id) {
 function setup(overrides = {}, deps = {}) {
   let command, options, opened = 0, listened = 0, closed = 0
   const ctx = {commands: {register(c) { command = c }}, ...overrides}
-  const mac = bindMacCommands(ctx, {}, '/example/openpocket-mac', {
-    mac: true, platform: 'darwin',
+  const { mac: isMac, platform, windowsPaths, ...rest } = deps
+  const support = platform !== undefined ? consoleSupport(platform) : { supported: isMac ?? true, externalBrowser: isMac ?? true }
+  const mac = bindPocketCommands(ctx, {}, { helperPath: '/example/openpocket-mac', ...(windowsPaths ? { windowsPaths } : {}) }, {
+    support,
     async listen(_host, opts) {
       options = opts; listened++
       return {url, async close() { closed++ }}
     },
     async open(address) { assert.equal(address, url); opened++ },
-    ...deps,
+    ...rest,
   })
   return {mac, command, counts: () => [listened, opened, closed], options: () => options,
     run: (who, rawInput = '', op = signal()) => command.handler({agent: who, rawInput, signal: op})}
@@ -226,8 +229,8 @@ test('plugin-scope listener survives agent scope disposal and unload of commands
     effect(setup){ releaseScope = setup() },
   }
   let closed = 0
-  const boot = bindMacCommands({inject(_deps, register) { register(scope) }}, {}, undefined, {
-    mac:true, platform:'darwin', async listen() { return {url, async close() {closed++}} }, async open() {},
+  const boot = bindPocketCommands({inject(_deps, register) { register(scope) }}, {}, {}, {
+    support: consoleSupport('darwin'), async listen() { return {url, async close() {closed++}} }, async open() {},
   })
   const owner = {id:'modelled-agent', ctx:{on() { throw Error('Agent scope will be disposed before dispatch') }}}
   const run = (rawInput='') => cmd.handler({agent:owner, rawInput, signal:signal()})
@@ -300,14 +303,14 @@ test('owner Connection routes open, refocus and release only the matching sideba
 test('shared sessionScope releases idle previous panel and transfers live camera panel without closing', async t=>{
   const routes=new Map(), a=agent('workspace-a'), b=agent('workspace-b')
   let activeId, listened=0, closed=0
-  const mac=bindMacCommands({
+  const mac=bindPocketCommands({
     connection:{fetch:{register(route){routes.set(route.path,route);return async()=>{routes.delete(route.path)}}}},
     get:key=>key==='sessionController'?{async resolveAgent(id){return {agent:id===a.id?a:id===b.id?b:undefined}}}:undefined,
   },{
     getSessionScope:()=>'shared',
     activeSessionId:()=>activeId,
-  },'/example/openpocket-mac',{
-    mac:true,
+  },{helperPath:'/example/openpocket-mac'},{
+    support:consoleSupport('darwin'),
     async listen(){listened++;return {url,async close(){closed++}}},
     async open(){},
   })

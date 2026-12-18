@@ -141,7 +141,7 @@ test('stopping a stalled PCM iterator releases playback without waiting for the 
 
 import {PassThrough} from 'node:stream'
 import {EventEmitter} from 'node:events'
-import {attachGatePipe} from '../native/gate-ble.mjs'
+import {attachGatePipe} from '../native/apple-ble.mjs'
 import {launchDesktopBridge} from 'dsh-openpocket'
 import {fileURLToPath} from 'node:url'
 
@@ -237,7 +237,7 @@ test('desktop entry rejects missing consent, relative paths, directories and non
 })
 
 import {Duplex} from 'node:stream'
-import {desktopReceiver} from '../native/desktop-rtmp.mjs'
+import {desktopReceiver} from '../native/apple-rtmp.mjs'
 
 test('desktop RTMP binds selected address, rejects other publishers and permits STA only after publish',async()=>{
   const backend=nativeMemory(),calls=[],replies=[]

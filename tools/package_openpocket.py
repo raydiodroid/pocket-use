@@ -13,9 +13,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT/'dsh-openpocket'
-MODULES = """bootstrap bridge capabilities client commands console cordis-session datalink desktop-bridge diagnostic-log duml edge-policy gimbal host index
-livestream mac-bootstrap mac-console mcp mock observation platform platform-config providers/openai-compat remote-bridge runtime sidebar-rpc speech startup-diagnostics tools transaction ui-server vision wifi-networks""".split()
-ASSETS = """LICENSE package.json cordis.patch.yml README.md bin/openpocket-console.mjs bin/openpocket-mcp.mjs native/mac-console.mjs native/local.mjs native/local-streams.mjs native/desktop-rtmp.mjs native/gate-ble.mjs native/interfaces.mjs native/saved-wifi-store.mjs native/tls-websocket.mjs native/windows.mjs
+MODULES = """agent-tools bridge capabilities client commands console cordis-session datalink desktop-bridge diagnostic-log duml edge-policy gimbal host index livestream mcp
+mock native-port native-wire observation platform platform-config pocket-command pocket-session providers/openai-compat remote-bridge runtime sidebar-rpc speech startup-diagnostics stream-config telemetry transaction types ui-server vision wifi-networks""".split()
+ASSETS = """LICENSE package.json cordis.patch.yml README.md bin/openpocket-console.mjs bin/openpocket-mcp.mjs native/apple-ble.mjs native/apple-bridge.mjs native/apple-console.mjs native/apple-rtmp.mjs native/interfaces.mjs native/local-streams.mjs native/saved-wifi-store.mjs native/tls-websocket.mjs native/windows.mjs
 web/index.html web/panel.css web/panel.mjs web/loopback.mjs""".split()
 SOURCES = ['src/'+m+'.ts' for m in MODULES] + ['src/release.d.ts']
 LIB = ['lib/'+m+'.js' for m in MODULES] + ['lib/release.js']

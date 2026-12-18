@@ -407,7 +407,7 @@ test('platform write policy permits both complete Python start/stop transcripts 
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(zoomOver)},selection),false)
   const zoomUnder = encodeDuml({sender:2,receiver:1,seq:15,flags:0x40,cmdSet:2,cmdId:0xb8,payload:Uint8Array.of(0x0a,0x4e,0x64,0x00)})
   assert.equal(checkEdgeCall('sta.send',{bytes:staWrap(zoomUnder)},selection),false)
-  const { validateStreamConfig } = await import('../lib/livestream.js')
+  const { validateStreamConfig } = await import('../lib/stream-config.js')
   validateStreamConfig({ ...config, resolution: '1080p', fps: 30, bitrateKbps: 6000 })
   validateStreamConfig({ ...config, resolution: '1080p', fps: 30, bitrateKbps: 20000, bitrateAdaptive: true, copy2Sd: true })
   const url = new TextEncoder().encode(`rtmp://${config.receiver}:1935/live/pocket`)

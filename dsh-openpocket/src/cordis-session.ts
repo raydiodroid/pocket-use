@@ -1,5 +1,5 @@
 // Structural subset of DSH 0.2.3-alpha.2. No runtime imports from its package tree.
-import type { Observation } from './index.js'
+import type { Observation } from './types.js'
 
 export type MainPart = { type: 'text'; text: string } | { type: 'image'; attachment: Observation['attachment'] }
 interface Message { id: string; role: 'user'; source: { kind: string }; content: readonly MainPart[] }

@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { apply, compareLumaGrids, createPocketHost, mockBridge } from '../lib/index.js'
 import { buildCommand, steerMotionPlan } from '../lib/commands.js'
 import { checkEdgeCall } from '../lib/edge-policy.js'
-import { createPocketToolsSession } from '../lib/tools.js'
+import { createPocketSession } from '../lib/pocket-session.js'
 import { decodeDuml, encodeDuml } from '../lib/duml.js'
 import { createPocketPanel } from '../lib/ui-server.js'
 import { createLocalAvBridge } from '../native/local-streams.mjs'
@@ -200,7 +200,7 @@ test('pocket_stop_gimbal halts active steering and optionally clears ActiveTrack
   let bleHandler
   let interrupts = 0
   const writes = []
-  const session = createPocketToolsSession({
+  const session = createPocketSession({
     epoch: 'e1',
     now: () => ({ epoch: 'e1', atMs: nowMs }),
     status: () => ({
@@ -438,7 +438,7 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
   let poseSeq = 1
   let yaw = 0, pitch = 0
   let bleHandler
-  const session = createPocketToolsSession({
+  const session = createPocketSession({
     epoch: 'e2',
     now: () => ({ epoch: 'e2', atMs: nowMs }),
     status: () => ({
@@ -544,7 +544,7 @@ test('T1/T2 DUML commands encode exact Pocket 3 payloads, pass edge-policy, sync
   let rejectFocusSingle = false
   const origStatus = session.status()
   assert.equal(origStatus.cameraParams.zoom, 2.5)
-  const partialRejectSession = createPocketToolsSession({
+  const partialRejectSession = createPocketSession({
     epoch: 'e3',
     now: () => ({ epoch: 'e3', atMs: 1000 }),
     status: () => ({

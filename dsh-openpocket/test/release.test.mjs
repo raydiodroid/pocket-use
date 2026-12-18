@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { buildId, version } from 'dsh-openpocket/release'
 import { createDiagnosticLog } from '../lib/diagnostic-log.js'
-import { runtimeInfo } from '../native/mac-console.mjs'
+import { runtimeInfo } from '../native/apple-console.mjs'
 
 const root = new URL('../', import.meta.url)
 const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))

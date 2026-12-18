@@ -12,7 +12,7 @@ import {createSavedWifiStore} from './saved-wifi-store.mjs'
 export {createSavedWifiStore, defaultSavedWifiDir} from './saved-wifi-store.mjs'
 import {StartupError} from '../lib/startup-diagnostics.js'
 import {untilAbort} from '../lib/transaction.js'
-import {hasEmbeddedIosBridge, linkedOpenPocketBinding} from './local.mjs'
+import {hasEmbeddedIosBridge, linkedOpenPocketBinding} from './apple-bridge.mjs'
 
 const startedAt = new Date().toISOString()
 

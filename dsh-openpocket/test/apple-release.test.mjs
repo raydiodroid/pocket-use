@@ -5,8 +5,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createDesktopBridge, nativeMethods} from '../lib/desktop-bridge.js'
 import {checkEdgeCall} from '../lib/edge-policy.js'
-import {embeddedNativeReceiver} from '../native/local.mjs'
-import {createDebugLeaseStore, createDiagnosticFileSink, createSavedWifiStore, joinCameraWifi} from '../native/mac-console.mjs'
+import {embeddedNativeReceiver} from '../native/apple-bridge.mjs'
+import {createDebugLeaseStore, createDiagnosticFileSink, createSavedWifiStore, joinCameraWifi} from '../native/apple-console.mjs'
 import {fakeSavedWifiStore} from './fixtures/saved-wifi.mjs'
 
 const selected = {enable:true, deviceId:'synthetic-apple', localAddress:'192.168.2.44'}

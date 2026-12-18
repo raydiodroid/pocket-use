@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {wifiPassword} from '../native/mac-console.mjs'
+import {wifiPassword} from '../native/apple-console.mjs'
 import {StartupError} from '../lib/startup-diagnostics.js'
 
 const ssid = '  fixture "$(name)"  '

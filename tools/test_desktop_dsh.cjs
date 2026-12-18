@@ -94,7 +94,7 @@ function installFixtures(plugin) {
   require('node:dgram').createSocket = os.networkInterfaces = globalThis.fetch = forbidden
   syncBuiltinESMExports()
   globalThis.__openPocketFixture = {listen,forbidden,async loadMeta(){metadataReads++;return null}}
-  const native = pathToFileURL(path.join(plugin,'native/mac-console.mjs')).href
+  const native = pathToFileURL(path.join(plugin,'native/apple-console.mjs')).href
   const loopback = pathToFileURL(path.join(plugin,'web/loopback.mjs')).href
   // Use the shipped runtimeInfo (stat + executable access on the supplied binary).
   // Replace all storage, Wi-Fi and browser side effects before importing the plugin.

@@ -1,11 +1,10 @@
 import {decodeDuml} from './duml.js'
-import {appIdentityReplyPayload,handshakePacket,parseDatagram} from './datalink.js'
-import {unpackBytes} from './desktop-bridge.js'
-import type {BridgeSelection, Fields, NativeMethod} from './desktop-bridge.js'
+import {appIdentityReplyPayload,appPresencePayload,handshakePacket,parseDatagram} from './datalink.js'
+import {unpackBytes} from './native-port.js'
+import type {BridgeSelection, Fields, NativeMethod} from './native-port.js'
 
 const same=(a:Uint8Array,b:ArrayLike<number>)=>a.length===b.length&&a.every((v,i)=>v===b[i])
 const text=new TextEncoder()
-const appPresence=[0x17,0x00,0x46,0x23,0x7c,0x41,0x50,0x50,0x00,0x00,0x00,0x00,0x00,0x02]
 function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
   const f=decodeDuml(raw),p=f.payload
   if(f.version!==1||f.sender!==2)return false
@@ -95,7 +94,7 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
   if(f.flags===0x40 && f.receiver===8 && f.cmdSet===8 && f.cmdId===0x79)return same(p,[0])
   if(f.cmdSet===0 && f.cmdId===1 && [1,4].includes(f.receiver))return f.flags===0x40 && !p.length
   if(f.cmdSet===0 && f.cmdId===0x81 && f.receiver===0x48 && f.flags===0xc0)return same(p,appIdentityReplyPayload)
-  if(f.cmdSet===0 && f.cmdId===0x88 && f.receiver===0x28)return f.flags===0x40 && same(p,appPresence)
+  if(f.cmdSet===0 && f.cmdId===0x88 && f.receiver===0x28)return f.flags===0x40 && same(p,appPresencePayload)
   if(sta)return false
   if(f.receiver===7 && f.cmdSet===7 && f.cmdId===0x46)return f.flags===0xc0&&same(p,[0])
   if(f.flags!==0x40)return false

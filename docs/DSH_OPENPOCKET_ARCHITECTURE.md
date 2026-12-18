@@ -14,13 +14,13 @@
 
 | 层次 | 负责的行为 |
 |---|---|
-| [bootstrap.ts](../dsh-openpocket/src/bootstrap.ts) | 注册 DSH 命令与侧栏路由，解析主会话能力，管理面板打开、转交和释放。 |
+| [pocket-command.ts](../dsh-openpocket/src/pocket-command.ts) | 注册 DSH 命令与侧栏路由，解析主会话能力，管理面板打开、转交和释放。 |
 | [console.ts](../dsh-openpocket/src/console.ts) | 统一处理发现、选机、连接代、取消、起播成功后保存凭据、本机流暂停及断开清理。独立控制台与 DSH 侧栏使用同一流程。 |
-| [host.ts](../dsh-openpocket/src/host.ts)、[runtime.ts](../dsh-openpocket/src/runtime.ts) | 绑定设备和 DSH 会话，执行隐私暂停与恢复、媒体分发、动作和观察规则。控制命令和参数校验在共用插件内实现。 |
+| [host.ts](../dsh-openpocket/src/host.ts)、[runtime.ts](../dsh-openpocket/src/runtime.ts)、[pocket-session.ts](../dsh-openpocket/src/pocket-session.ts) | 绑定设备和 DSH 会话，执行隐私暂停与恢复、媒体分发、动作和观察规则。控制命令和参数校验在共用插件内实现。 |
 | [platform-config.ts](../dsh-openpocket/src/platform-config.ts)、[platform.ts](../dsh-openpocket/src/platform.ts) | 校验已有的 `helperPath` 与 `windowsPaths` 配置，选择 Apple 或 Windows 接口，提供发现与启动、网络列表、凭据存储、调试租约等能力。 |
 | [capabilities.ts](../dsh-openpocket/src/capabilities.ts)、[ui-server.ts](../dsh-openpocket/src/ui-server.ts) | 根据本机适配器声明、实际接口和访问身份决定可见功能，并在服务端检查请求。配对面板无权读取或保存宿主凭据、切换本机网络或开启本机调试。 |
 
-旧的 `mac-console.ts` 与 `mac-bootstrap.ts` 只为原有调用保留兼容入口。新平台实现通过适配器接入共用流程。缺少桥接组件时仍可打开桌面面板并查看配置提示，扫描与连接保持关闭。在 Windows 上必须指定 Python、工作脚本、WinRT 助手和 FFmpeg 的本机绝对路径。
+新平台实现通过适配器接入共用流程。缺少桥接组件时仍可打开桌面面板并查看配置提示，扫描与连接保持关闭。在 Windows 上必须指定 Python、工作脚本、WinRT 助手和 FFmpeg 的本机绝对路径。
 
 ## 五个硬件原语
 

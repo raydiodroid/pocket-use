@@ -1,14 +1,18 @@
 import {
-  activeLimitAxes, boundedAngle, buildCommand, commandRegistry, defaultSteerCurve, gimbalControlLimits,
-  gimbalRotationPresets, motionLimits, parseAeLockReply, parseIsoMaxReply, parseIsoReply,
-  parseProductShowcaseReply, parseShutterReply, parseTrackingPollReply, readAttitude, readBatteryTelemetry,
-  readCameraStatus, readStorageTelemetry, readTrackingTelemetry, steerVelocityPlan, validateRotationSpeed,
+  boundedAngle, buildCommand, commandRegistry, defaultSteerCurve, gimbalControlLimits,
+  motionLimits, rotationSpeedBounds, steerVelocityPlan, validateRotationSpeed,
   validateVelocityCommand, exposureSteps, zoomPosition,
 } from './commands.js'
 import type {
-  BatteryTelemetry, CameraControlCommand, CameraStatusTelemetry, GimbalLimitAxis, GimbalMode,
-  GimbalSteerCurve, RecenterMode, StorageTelemetry,
+  CameraControlCommand, GimbalLimitAxis, GimbalMode, GimbalSteerCurve, RecenterMode,
 } from './commands.js'
+import {
+  activeLimitAxes, parseAeLockReply, parseIsoMaxReply, parseIsoReply,
+  parseProductShowcaseReply, parseShutterReply, parseTrackingPollReply,
+  readAttitude, readBatteryTelemetry, readCameraStatus, readStorageTelemetry, readTrackingTelemetry,
+} from './telemetry.js'
+import type { BatteryTelemetry, CameraStatusTelemetry, StorageTelemetry } from './telemetry.js'
+import { untilAbort } from './transaction.js'
 import type { DiagnosticRecord } from './diagnostic-log.js'
 import { DumlStream } from './duml.js'
 import { angleDifference, GimbalFault, levelPitchDeg, makeLimitFault, motionPoseFault, MotionWitness, normalizeYawTravel, posesNear, yawDeltaWithinTravel } from './gimbal.js'
@@ -18,7 +22,7 @@ import type {
   FrameCompareResult, GimbalPathInput, GimbalPathResult, GimbalSettingsInput, MoveGimbalOptions, Observation,
   ObservationAttitude, PocketSession, PresetPose, PresetSlot, PrivacyPauseResult, Status, StopGimbalInput,
   StopGimbalResult, TrackingState, TrackSubjectInput, VelocityGimbalInput,
-} from './index.js'
+} from './types.js'
 import { compareLumaGrids } from './observation.js'
 import type { CropRegion, Stamp, Unsubscribe } from './bridge.js'
 
@@ -86,15 +90,8 @@ export type ToolPort = SessionPort & ({
 export interface ArmMotion { execute: boolean; riskConfirmed: boolean }
 type BrakeResult = 'acked' | 'sent' | 'rejected' | 'unconfirmed'
 
-function cancellable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const cancel = () => reject(signal.reason)
-    if (signal.aborted) cancel()
-    else signal.addEventListener('abort', cancel, { once: true })
-    promise.then(value => { signal.removeEventListener('abort', cancel); resolve(value) },
-      error => { signal.removeEventListener('abort', cancel); reject(error) })
-  })
-}
+const cancellable = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
+  untilAbort(promise, signal, () => signal.reason)
 
 export interface SteerSummary {
   steps: number
@@ -122,7 +119,7 @@ export interface SoftLimitInfo {
 
 /** The host cancels operations synchronously via brakeBeforeClose and keeps the control
  * transport alive for a bounded brake acknowledgement before disposing the session. */
-export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): PocketSession & {
+export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSession & {
   runGimbalPath(input: GimbalPathInput, signal: AbortSignal, reserveTurn?: () => void): Promise<GimbalPathResult>
   manualMotion(command: Motion, signal: AbortSignal): Promise<Stamp>
   manualSteer(
@@ -205,11 +202,6 @@ export function createPocketToolsSession(port: ToolPort, arm?: ArmMotion): Pocke
   let rotationSpeedDegPerSec: number = motionLimits.defaultRotationSpeedDegPerSec
   let steerCurve: GimbalSteerCurve = defaultSteerCurve
   let compareBaseline: { grid: Uint8Array; atMs: number } | null = null
-  const rotationSpeedBounds = Object.freeze({
-    minDegPerSec: motionLimits.minDegreesPerSecond,
-    maxDegPerSec: motionLimits.maxDegreesPerSecond,
-    presets: gimbalRotationPresets,
-  })
   let lastPoseSeq: number | undefined
   let moveSeq = 0x7100
   let lastWriteMs = -Infinity

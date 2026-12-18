@@ -6,8 +6,8 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {discoverDesktop} from '../native/local.mjs'
-import {desktopReceiver} from '../native/desktop-rtmp.mjs'
+import {discoverDesktop} from '../native/apple-bridge.mjs'
+import {desktopReceiver} from '../native/apple-rtmp.mjs'
 
 test('discovery authenticates a scan-only private helper and returns bounded picker fields',
   {skip:process.platform!=='darwin'},async t=>{

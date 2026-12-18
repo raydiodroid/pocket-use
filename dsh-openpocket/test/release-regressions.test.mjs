@@ -9,7 +9,8 @@ import { encodeDuml, decodeDuml } from '../lib/duml.js'
 import { parseDatagram } from '../lib/datalink.js'
 import { socketPeer } from './fixtures/sta-peer.mjs'
 import { createLocalAvBridge } from '../native/local-streams.mjs'
-import { bindMacCommands } from '../lib/mac-bootstrap.js'
+import { bindPocketCommands } from '../lib/pocket-command.js'
+import { consoleSupport } from '../lib/platform.js'
 
 const consent = {execute: true, confirmRisk: true}
 const signal = () => new AbortController().signal
@@ -179,12 +180,12 @@ for (const platform of ['darwin','win32']) test(`已配对侧栏可以读取网�
   panel.setPreview('synthetic',Uint8Array.of(255,216,255,217))
   let handler,command
   const prefix='/p/'+'b'.repeat(64)+'/'
-  const mac=bindMacCommands({
+  const mac=bindPocketCommands({
     connection:platform==='win32'?{fetch:{register(){return async()=>{}}}}:undefined,
     get:key=>key==='webServer'?{register:r=>{handler=r.handler;return ()=>{}}}:
       key==='remoteWebUiPairing'?{isPairedDevice:()=>true}:undefined,
     commands:{register:c=>command=c}
-  }, {panel},'/synthetic/pocket',{platform,
+  }, {panel},{helperPath:'/synthetic/pocket'},{support:consoleSupport(platform),
     listen:async()=>({url:'http://127.0.0.1:31000'+prefix,close:async()=>{}}),open:async()=>{assert.equal(platform,'darwin')}})
   t.after(async()=>{await mac.dispose();panel.close()})
   const result=await command.handler({agent:{id:'fixture'},signal:signal(),rawInput:''})

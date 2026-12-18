@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { privateInterfaces } from '../native/mac-console.mjs'
-import { embeddedNativeReceiver, hasEmbeddedIosBridge, linkedOpenPocketBinding } from '../native/local.mjs'
-import { bindMacCommands } from '../lib/mac-bootstrap.js'
+import { privateInterfaces } from '../native/apple-console.mjs'
+import { embeddedNativeReceiver, hasEmbeddedIosBridge, linkedOpenPocketBinding } from '../native/apple-bridge.mjs'
+import { bindPocketCommands } from '../lib/pocket-command.js'
+import { consoleSupport } from '../lib/platform.js'
 import { createPocketPanel } from '../lib/ui-server.js'
 
 test('privateInterfaces prepends iOS lazy Personal Hotspot 172.20.10.1 when embedded iOS bridge is active', () => {
@@ -75,7 +76,7 @@ test('linkedOpenPocketBinding detects valid linked N-API module and ignores miss
   assert.equal(hasEmbeddedIosBridge(name => name === 'openpocket_native' ? fake : null), true)
 })
 
-test('bindMacCommands registers sidebar RPC routes and /pocket command on platform ios without invoking osascript', async () => {
+test('bindPocketCommands registers sidebar RPC routes and /pocket command on platform ios without invoking osascript', async () => {
   const fetchRoutes = new Map()
   const commands = new Map()
   const panelUrl = 'http://127.0.0.1:43123/p/' + 'a'.repeat(64) + '/'
@@ -105,8 +106,8 @@ test('bindMacCommands registers sidebar RPC routes and /pocket command on platfo
     activeSessionId: () => undefined,
     panel: { handleLoopback: async () => new Response('ok') },
   }
-  const binding = bindMacCommands(ctx, fakeHost, '/embedded/openpocket-ios', {
-    platform: 'ios',
+  const binding = bindPocketCommands(ctx, fakeHost, { helperPath: '/embedded/openpocket-ios' }, {
+    support: consoleSupport('ios'),
     listen: async () => ({ url: panelUrl, close: async () => {} }),
     open: async () => { browserOpened = true },
   })

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {EventEmitter} from 'node:events'
 import {Duplex} from 'node:stream'
-import {desktopReceiver} from '../native/desktop-rtmp.mjs'
+import {desktopReceiver} from '../native/apple-rtmp.mjs'
 import {StartupError} from '../lib/startup-diagnostics.js'
 
 const bind={localAddress:'172.20.10.5',port:1935,app:'live',streamKey:'pocket'}

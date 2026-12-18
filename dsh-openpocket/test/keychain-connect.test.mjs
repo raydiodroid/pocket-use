@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runConsole } from '../bin/openpocket-console.mjs'
-import { createMacConsole } from '../lib/mac-console.js'
+import { createPocketConsole } from '../lib/console.js'
 
 const origin='http://127.0.0.1:39124'
 const deviceId='00000000-0000-4000-8000-000000000031'
@@ -20,7 +20,7 @@ async function fixture(t,{lookup,start=async()=>{},release=async()=>{}}) {
   const consolePanel=await runConsole({},async(host,options)=>{
     panel=host.panel
     host.startOnBridge=(device,platform,hooks)=>{calls.push('start');return start(device,platform,hooks)}
-    return createMacConsole(host,options,{
+    return createPocketConsole(host,options,{
       defaultHelper:()=>'/synthetic/helper',
       interfaces:()=>[],wifiNetworks:async()=>[],
       discover:async()=>{calls.push('scan');return [{id:deviceId,name:'Synthetic Pocket',rssi:-56}]},

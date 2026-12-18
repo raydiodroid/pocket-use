@@ -9,9 +9,9 @@ import { createLivestream } from '../lib/livestream.js'
 import { createPocketHost } from '../lib/host.js'
 import { mockBridge } from '../lib/mock.js'
 import { socketPeer } from './fixtures/sta-peer.mjs'
-import { createMacConsole } from '../lib/mac-console.js'
+import { createPocketConsole } from '../lib/console.js'
 import { listenPocketPanel } from '../lib/ui-server.js'
-import { createDebugLeaseStore, createDiagnosticFileSink, defaultSavedWifiDir, wifiPassword } from '../native/mac-console.mjs'
+import { createDebugLeaseStore, createDiagnosticFileSink, defaultSavedWifiDir, wifiPassword } from '../native/apple-console.mjs'
 import { fakeSavedWifiStore } from './fixtures/saved-wifi.mjs'
 
 const origin = 'http://127.0.0.1:41234'
@@ -95,7 +95,7 @@ test('panel /api/diagnostics enforces loopback origin guards, exposes runtime me
   const host = createPocketHost({})
   const panel = host.panel
   let recordedOutcome
-  const consolePanel = await createMacConsole(host, { sessionId: 'diag-test', localConsole: true }, {
+  const consolePanel = await createPocketConsole(host, { sessionId: 'diag-test', localConsole: true }, {
     defaultHelper: () => '/synthetic/helper',
     runtimeInfo: async () => ({ version: '0.0.1', buildTag: '2026-12-03T18:15:00Z', pid: 9999, startedAt: '2026-12-03T18:15:00.000Z', helperReady: true }),
     interfaces: () => [{ name: 'en0', address: '172.20.10.5' }],
@@ -208,7 +208,7 @@ test('AP networkMode skips 07/47 completely, rejects credentials, and logs wifi.
 
   const host = createPocketHost({})
   const panel = host.panel
-  const consolePanel = await createMacConsole(host, { sessionId: 'ap-mode-test', localConsole: true }, {
+  const consolePanel = await createPocketConsole(host, { sessionId: 'ap-mode-test', localConsole: true }, {
     defaultHelper: () => '/synthetic/helper',
     interfaces: () => [{ name: 'en0', address: '192.168.2.50' }],
     wifiNetworks: async () => [],
@@ -250,7 +250,7 @@ test('AP autoSwitchWifi reads 07/07 & 07/0E over BLE, joins Mac Wi-Fi, updates r
     startReceiver = device.receiver
     throw new Error('simulated downstream failure')
   }
-  const consolePanel = await createMacConsole(host, { sessionId: 'ap-autoswitch-test', localConsole: true }, {
+  const consolePanel = await createPocketConsole(host, { sessionId: 'ap-autoswitch-test', localConsole: true }, {
     defaultHelper: () => '/synthetic/helper',
     interfaces: () => [{ name: 'en0', address: '10.10.1.5' }],
     wifiNetworks: async () => [],
@@ -426,7 +426,7 @@ test('real loopback debug leases rotate, close existing SSE on revoke or expiry,
   let ttlMs = 60000
   let holdWrite
   let cleared = Promise.resolve()
-  const consolePanel = await createMacConsole(host, { sessionId: 'debug-lease-test', localConsole: true }, {
+  const consolePanel = await createPocketConsole(host, { sessionId: 'debug-lease-test', localConsole: true }, {
     defaultHelper: () => '/synthetic/helper',
     createDebugLeaseStore: () => ({
       ...store,
@@ -588,7 +588,7 @@ test('opt-in Wi-Fi uses only a system vault, round-trips UTF-8/quotes, reconnect
   host.startOnBridge = async device => {
     receivedPasswords.push({ ssid: device.ssid, password: device.password })
   }
-  const consolePanel = await createMacConsole(host, { sessionId: 'saved-wifi-test', localConsole: true }, {
+  const consolePanel = await createPocketConsole(host, { sessionId: 'saved-wifi-test', localConsole: true }, {
     defaultHelper: () => '/synthetic/helper',
     createSavedWifiStore: () => store,
     interfaces: () => [{ name: 'en0', address: '192.168.2.50' }],

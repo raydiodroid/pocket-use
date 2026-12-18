@@ -1,6 +1,7 @@
 import {allowsConnection} from './capabilities.js'
 import type {createPocketHost, HostPlatform} from './host.js'
-import {readCameraApCredentials, validateStreamConfig} from './livestream.js'
+import {readCameraApCredentials} from './livestream.js'
+import {validateStreamConfig} from './stream-config.js'
 import {resolveConsoleIO} from './platform.js'
 import type {Candidate, ConsolePlatformOptions, InjectedConsoleIO, Lease, WifiRollback} from './platform.js'
 import {StartupError, startupFailure} from './startup-diagnostics.js'

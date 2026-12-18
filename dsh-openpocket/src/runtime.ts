@@ -1,16 +1,16 @@
 import type { BleLink, CropRegion, HardwareBridge, InputMode, MediaListener, PcmChunk, Source, Stamp, VideoFrame, ViewState } from './bridge.js'
 import type { DiagnosticRecord } from './diagnostic-log.js'
-import type { AbsoluteGimbalTarget, CameraControlInput, FrameCompareInput, GimbalPathInput, GimbalSettingsInput, MoveGimbalOptions, Observation, Status, StopGimbalInput, TrackSubjectInput, VelocityGimbalInput } from './index.js'
+import type { AbsoluteGimbalTarget, CameraControlInput, FrameCompareInput, GimbalPathInput, GimbalSettingsInput, MoveGimbalOptions, Observation, Status, StopGimbalInput, TrackSubjectInput, VelocityGimbalInput } from './types.js'
 import type { RecenterMode } from './commands.js'
 import type { WatchOptions } from './observation.js'
 import { ObservationGate } from './observation.js'
 import { EchoGuard, VoicePipeline } from './speech.js'
 import type { SpeechHooks, SpeechProvider } from './speech.js'
-import { createPocketToolsSession } from './tools.js'
-import type { DeviceTelemetrySnapshot } from './tools.js'
+import { createPocketSession } from './pocket-session.js'
+import type { DeviceTelemetrySnapshot } from './pocket-session.js'
 import { GimbalFault, manualFailure } from './gimbal.js'
 import type { Motion } from './gimbal.js'
-import { appPresenceFrame, openDatalink } from './datalink.js'
+import { openDatalink, repeatAppPresence } from './datalink.js'
 
 export interface Services extends SpeechHooks {
   // The DSH adapter resumes a bound main session and returns its decision.
@@ -80,7 +80,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     reply: (source, text, signal) => services.reply(source, text, signal),
     caption(text) { if (active) { view.subtitle = text; render(); services.caption?.(text) } },
   }, inputMode, new EchoGuard(options.delayMs, options.jitterMs))
-  const raw = createPocketToolsSession({
+  const raw = createPocketSession({
     epoch, now: () => bridge.lifecycle.now(), status: () => services.status(),
     ...(route === 'sta' ? {
       route: 'sta' as const,
@@ -399,13 +399,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         sta.setReceiver((bytes, received) => { if (active || awaitingBrake) for (const tap of taps) tap(bytes, undefined, received) })
         services.trace?.({level:'info', category:'sta', event:'sta.attached'})
         if (options.apDirect) {
-          let presenceSeq = 0x7a10
-          const refresh = setInterval(() => {
-            if (!active || !sta || abort.signal.aborted) return
-            presenceSeq = (presenceSeq + 1) & 0xffff
-            void sta.write(appPresenceFrame(presenceSeq), abort.signal).catch(() => {})
-          }, 1500)
-          unsubscribe.push(() => clearInterval(refresh))
+          unsubscribe.push(repeatAppPresence(0x7a10, () => active && !!sta && !abort.signal.aborted,
+            frame => sta!.write(frame, abort.signal)))
         }
       } else {
         if (!media.openStaControl) throw new Error('STA transport unavailable')

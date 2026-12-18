@@ -7,7 +7,7 @@ import {checkEdgeCall} from '../lib/edge-policy.js'
 import {createPocketHost} from '../lib/host.js'
 import {mockBridge} from '../lib/mock.js'
 import {mountPocket} from '../lib/runtime.js'
-import {createPocketToolsSession} from '../lib/tools.js'
+import {createPocketSession} from '../lib/pocket-session.js'
 import {socketPeer} from './fixtures/sta-peer.mjs'
 
 function pose(seq,{yaw=0,pitch=0,flags=0,mode=0x42}={}) {
@@ -23,7 +23,7 @@ function pose(seq,{yaw=0,pitch=0,flags=0,mode=0x42}={}) {
 test('steady 04/05 samples update the witness without building duplicate device snapshots',t=>{
   const attitudes=[],devices=[]
   let receive, buildCount=0,paused=false
-  const raw=createPocketToolsSession({
+  const raw=createPocketSession({
     epoch:'fixture',now:()=>({epoch:'fixture',atMs:1000}),
     onBle(fn){receive=fn;return ()=>{}},
     attitudeChanged(value){attitudes.push(value)},

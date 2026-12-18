@@ -1,13 +1,15 @@
 import type { BleLink, CropRegion, HardwareBridge, InputMode, MediaListener, PcmChunk, UiAction, VideoFrame } from './bridge.js'
-import { appPresenceFrame, openDatalink } from './datalink.js'
+import { appPresenceFrame, openDatalink, repeatAppPresence } from './datalink.js'
 import { createDiagnosticLog } from './diagnostic-log.js'
 import { ObservationGate } from './observation.js'
 import type { WatchOptions } from './observation.js'
 import { createCordisConversation } from './cordis-session.js'
 import type { CordisSessionContext, MainPart } from './cordis-session.js'
-import type { Observation, Status } from './index.js'
-import { createLivestream, validateStreamConfig } from './livestream.js'
-import type { DeviceConsent, StreamConfig } from './livestream.js'
+import type { Observation, Status } from './types.js'
+import { createLivestream } from './livestream.js'
+import { validateStreamConfig } from './stream-config.js'
+import type { DeviceConsent } from './livestream.js'
+import type { StreamConfig } from './stream-config.js'
 import { createOpenAICompatibleSpeech, createOpenAICompatibleCaption } from './providers/openai-compat.js'
 import type { OpenAICompatibleSpeechConfig, ProviderTransport } from './providers/openai-compat.js'
 import { mountPocket } from './runtime.js'
@@ -24,8 +26,6 @@ import type { VisionEndpoint } from './vision.js'
 
 import { platformFields, validatePlatformConfig } from './platform-config.js'
 import type { PlatformConfig } from './platform-config.js'
-export { validateWindowsPaths } from './platform-config.js'
-export type { WindowsPaths } from './platform-config.js'
 
 export interface PluginConfig extends PlatformConfig {
   speech?: OpenAICompatibleSpeechConfig
@@ -278,17 +278,13 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
               }
             }))
             failureCode = 'AP_LIVEVIEW_TIMEOUT'
-            let presenceSeq = 0x7a01
+            const presenceSeq = 0x7a01
             diagnostics.record('info', 'duml', 'ap.liveview_tx', { cmd: '00/88', seq: '0x7a01' })
             await existingSta.write(appPresenceFrame(presenceSeq), signal)
-            const retryTrigger = setInterval(() => {
-              if (!gotVideo && !signal.aborted && existingSta) {
-                presenceSeq = (presenceSeq + 1) & 0xffff
-                diagnostics.record('info', 'duml', 'ap.liveview_tx', { cmd: '00/88', seq: '0x' + presenceSeq.toString(16), retry: true })
-                void existingSta.write(appPresenceFrame(presenceSeq), signal).catch(() => {})
-              }
-            }, 1500)
-            off.push(() => clearInterval(retryTrigger))
+            off.push(repeatAppPresence(presenceSeq, () => !gotVideo && !signal.aborted && !!existingSta, (frame, seq) => {
+              diagnostics.record('info', 'duml', 'ap.liveview_tx', { cmd: '00/88', seq: '0x' + seq.toString(16), retry: true })
+              return existingSta!.write(frame, signal)
+            }))
             gui?.progress('waiting')
             const timeout = AbortSignal.timeout(15000)
             try { await untilAbort(videoReceived, AbortSignal.any([signal, timeout])) }

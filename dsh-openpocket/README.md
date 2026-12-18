@@ -88,8 +88,8 @@ async function openWebPanel(ctx) {
 
 ## 平台交付
 
-- [bootstrap.ts](src/bootstrap.ts) 管理 DSH 命令和侧栏会话，[console.ts](src/console.ts) 统一执行连接、隐私控制与清理流程。[platform.ts](src/platform.ts) 选择本机桥接、网络与凭据接口，[capabilities.ts](src/capabilities.ts) 按实际可用功能和访问身份控制面板与请求权限。
-- 核心入口：[src/index.ts](src/index.ts)、[src/mcp.ts](src/mcp.ts)、[src/tools.ts](src/tools.ts)、[src/desktop-bridge.ts](src/desktop-bridge.ts)、[src/edge-policy.ts](src/edge-policy.ts)。
+- [pocket-command.ts](src/pocket-command.ts) 管理 DSH 命令和侧栏会话，[console.ts](src/console.ts) 统一执行连接、隐私控制与清理流程。[platform.ts](src/platform.ts) 选择本机桥接、网络与凭据接口，[capabilities.ts](src/capabilities.ts) 按实际可用功能和访问身份控制面板与请求权限。
+- 核心入口：[src/index.ts](src/index.ts)、[src/agent-tools.ts](src/agent-tools.ts)、[src/mcp.ts](src/mcp.ts)、[src/pocket-session.ts](src/pocket-session.ts)、[src/desktop-bridge.ts](src/desktop-bridge.ts)、[src/edge-policy.ts](src/edge-policy.ts)。
 - 桌面端：`macOS` 通过 `launchDesktopBridge` 连接 Apple Swift 助手；`Windows` 通过 `listWindowsPocketCameras` / `launchWindowsBridge` 对接 WinRT、FFmpeg 与 WinMM。
 - 移动端：iOS Fish Pocket 共享 `ios/FishPocketOpenPocketBridge/` 核心；Android 适配契约见仓库 `docs/ANDROID_DSH_GO_BRIDGE.md`。
 - 完整仓库索引见 `docs/OPENPOCKET_DELIVERY.md`。
