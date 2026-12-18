@@ -13,10 +13,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT/'desktop/windows'), str(ROOT/'tools')]
-from gate0_rtmp_wire import ChunkReader, ProtocolError, Publisher, message
-from gate0_swift_fixture import transcript
-from test_gate0_rtmp_wire import FakePeer
+sys.path[:0] = [str(ROOT/'bridges/windows'), str(ROOT/'tests/swift')]
+from rtmp_receiver import ChunkReader, ProtocolError, Publisher, message
+from swift_rtmp_fixture import transcript
+from test_rtmp_receiver import FakePeer
 from win_audio import WindowsAudio
 from win_media import BufferedPeer, WindowsMedia, MediaDecoder, decoded_blocks
 from worker import WorkerOutput, serve
@@ -52,7 +52,7 @@ class WindowsBridgeTests(unittest.TestCase):
         client.getsockname.return_value = (local, 1935)
         client.getpeername.return_value = (peer, 1234)
         checked = []
-        with patch('gate0_rtmp_wire.time.monotonic', return_value=0) as clock:
+        with patch('rtmp_receiver.time.monotonic', return_value=0) as clock:
             trial = Publisher(FakePeer(b'a', handshake=False), Mock())
             trial.published = True
             def idle(_):

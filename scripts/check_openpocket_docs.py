@@ -43,7 +43,7 @@ def audit(root, paths, source_paths=None):
         # repository paths there, including shell snippets, against publishable files only.
         if source_paths is not None:
             for no,line in enumerate(text.splitlines(),1):
-                for name in re.findall(r'(?<![\w/.-])(?:tools|docs)/[\w./-]+\.(?:py|mjs|swift|md)\b',line,re.ASCII):
+                for name in re.findall(r'(?<![\w/.-])(?:tools|docs|scripts|bridges|tests)/[\w./-]+\.(?:py|mjs|cjs|sh|swift|md)\b',line,re.ASCII):
                     literals+=1
                     if name not in source_paths:
                         errors.append((path.relative_to(root),no,'missing source path '+name))

@@ -1,7 +1,7 @@
 // macOS offline smoke test. Use the official Electron in Node mode, never the GUI.
 // H=$(mktemp -d /private/tmp/openpocket-dsh.XXXXXXXX)
 // env -i HOME="$H" TMPDIR="$H" PATH=/usr/bin:/bin ELECTRON_RUN_AS_NODE=1 \
-//   "$ELECTRON" --expose-internals "$PWD/tools/test_desktop_dsh.cjs" \
+//   "$ELECTRON" --expose-internals "$PWD/tests/harness/test_desktop_dsh.cjs" \
 //   "$RESOURCES/app.asar/dsh" "$UNPACKED_PACKAGE" "$TEMP_APPLE_HELPER"
 // Pass a fresh, empty 0700 HOME. The caller owns its cleanup. No helper is executed.
 

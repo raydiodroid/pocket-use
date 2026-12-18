@@ -201,7 +201,7 @@ def main():
             not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0,1))):
         return 2
     here = Path(__file__).resolve().parent
-    sys.path.extend([str(here),str(here.parent.parent/'tools')])
+    sys.path.insert(0, str(here))
     from win_audio import WindowsAudio
     from win_media import WindowsMedia, clock_ms
     local, peer, executable, bound = sys.argv[2:]

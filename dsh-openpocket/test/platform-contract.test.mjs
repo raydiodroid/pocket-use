@@ -38,7 +38,7 @@ test('the Swift and TypeScript bridges admit the same joystick, brake and angle 
 }, t => {
   const dir = mkdtempSync(join(tmpdir(), 'openpocket-contract-'))
   t.after(() => rmSync(dir, {recursive:true,force:true}))
-  const source = fileURLToPath(new URL('../../ios/FishPocketOpenPocketBridge/OpenPocketBridgeProtocol.swift',import.meta.url))
+  const source = fileURLToPath(new URL('../../bridges/apple/OpenPocketBridgeProtocol.swift',import.meta.url))
   writeFileSync(join(dir,'main.swift'), `
     import Foundation
     while let line = readLine() {

@@ -1,4 +1,4 @@
-// node tools/benchmark_windows_port.mjs [project-root-or-unpacked-package]
+// node tests/bench/benchmark_windows_port.mjs [project-root-or-unpacked-package]
 // This exercises openWindowsPort and createDesktopBridge over anonymous pipes.
 // A synthetic child replaces the OS helpers. No devices, sockets or files are opened
 // for media. Times start at child send or parent RPC dispatch, excluding decoding.

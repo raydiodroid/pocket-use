@@ -126,22 +126,22 @@ test('Windows package entry refuses an incomplete device selection before spawni
 })
 
 const paths={ble:'C:/Fixture/OpenPocketBLE.exe',python:'C:/Fixture/python.exe',
-  worker:'C:/Fixture/desktop/windows/worker.py',ffmpeg:'C:/Fixture/ffmpeg.exe'}
-test('Windows checks helper files and relative Python imports without running the helpers',async()=>{
+  worker:'C:/Fixture/bridges/windows/worker.py',ffmpeg:'C:/Fixture/ffmpeg.exe'}
+test('Windows checks helper files and sibling Python modules without running the helpers',async()=>{
   const checked=[]
   const inspect=async name=>{checked.push(name);return {isFile:()=>true}}
   assert.equal(await windowsFilesReady(undefined,inspect),false)
   assert.deepEqual(checked,[])
   assert.equal(await windowsFilesReady(paths,inspect),true)
-  assert.ok(checked.includes('C:\\Fixture\\tools\\gate0_rtmp_wire.py'))
-  assert.ok(checked.includes('C:\\Fixture\\desktop\\windows\\win_audio.py'))
+  assert.ok(checked.includes('C:\\Fixture\\bridges\\windows\\rtmp_receiver.py'))
+  assert.ok(checked.includes('C:\\Fixture\\bridges\\windows\\win_audio.py'))
   assert.equal(await windowsFilesReady(paths,async name=>({isFile:()=>name!==paths.ffmpeg})),false)
   assert.equal(await windowsFilesReady(paths,async()=>{throw Error('access denied')}),false)
 })
 test('Windows WLAN picker invokes only the SSID reader, filters and falls back to manual entry',async()=>{
   const output=await windowsWifiPicker(paths,(exe,args,options,done)=>{
     assert.equal(exe,paths.python)
-    assert.deepEqual(args,['-I','-B','C:\\Fixture\\desktop\\windows\\win_wifi.py'])
+    assert.deepEqual(args,['-I','-B','C:\\Fixture\\bridges\\windows\\win_wifi.py'])
     assert(options.windowsHide&&options.timeout>0)
     const networks=['other','测试热点','bad\nname','other'].map(ssid=>({ssid,current:ssid==='测试热点',saved:true,password:'omit'}))
     done(null,JSON.stringify({networks,keychainAvailable:true,autoWifiAvailable:true}))
@@ -243,7 +243,7 @@ test('Windows private store passes credentials only via stdin and sanitizes work
   assert.equal(await windowsSavedWifiStore(paths,async()=>{throw Error()}),undefined)
   const store=await windowsSavedWifiStore(paths,inspect,(exe,args,options,done)=>{
     assert.equal(exe,paths.python)
-    assert.deepEqual(args,['-I','-B','C:\\Fixture\\desktop\\windows\\win_saved_wifi.py','--private-saved-wifi'])
+    assert.deepEqual(args,['-I','-B','C:\\Fixture\\bridges\\windows\\win_saved_wifi.py','--private-saved-wifi'])
     assert.ok(options.windowsHide && options.timeout && options.maxBuffer<=4096)
     const stdin=new PassThrough()
     stdin.once('data',raw=>{
@@ -271,7 +271,7 @@ test('Windows private store passes credentials only via stdin and sanitizes work
 test('optional Windows features require their own helpers and never select the other platform helper',async()=>{
   assert.equal(await windowsWifiPickerReady(undefined,()=>assert.fail('unexpected lookup')),false)
   assert.equal(await windowsWifiPickerReady(paths,async file=>{
-    assert.equal(file,'C:\\Fixture\\desktop\\windows\\win_wifi.py')
+    assert.equal(file,'C:\\Fixture\\bridges\\windows\\win_wifi.py')
     return {isFile:()=>true}
   }),true)
   assert.equal(await windowsWifiPickerReady(paths,async()=>{throw Error('missing')}),false)

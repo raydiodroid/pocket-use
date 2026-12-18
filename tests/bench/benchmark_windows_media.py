@@ -1,7 +1,7 @@
 """Pace synthetic FLV tags into the Windows decoder in memory, with no device or network.
 
-python -B tools/benchmark_windows_media.py --baseline [--ffmpeg /path/to/ffmpeg]
-python -B tools/benchmark_windows_media.py --stress --fps 30 --resolution 1080p [--stall-ms 120]
+python -B tests/bench/benchmark_windows_media.py --baseline [--ffmpeg /path/to/ffmpeg]
+python -B tests/bench/benchmark_windows_media.py --stress --fps 30 --resolution 1080p [--stall-ms 120]
 
 Requires an existing FFmpeg build with lavfi, libx264 and AAC. Delays run from
 the scheduled media PTS to Python emit. They do not include the camera, network,
@@ -29,9 +29,9 @@ import threading
 import time
 
 sys.dont_write_bytecode = True
-ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT/'desktop/windows'), str(ROOT/'tools')]
-from gate0_rtmp_wire import Publisher, amf_encode, message, u24
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT/'bridges/windows')]
+from rtmp_receiver import Publisher, amf_encode, message, u24
 from win_media import BufferedPeer, MediaDecoder
 from worker import WorkerOutput
 

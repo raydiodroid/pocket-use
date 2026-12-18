@@ -20,11 +20,11 @@ web/index.html web/panel.css web/panel.mjs web/loopback.mjs""".split()
 SOURCES = ['src/'+m+'.ts' for m in MODULES] + ['src/release.d.ts']
 LIB = ['lib/'+m+'.js' for m in MODULES] + ['lib/release.js']
 MEMBERS = sorted(ASSETS + SOURCES + LIB)
-APPLE = ['ios/FishPocketOpenPocketBridge/'+p for p in """OpenPocketBridgeProtocol.swift EmbeddedBinding.swift OpenPocketBridgeRouter.swift
+APPLE = ['bridges/apple/'+p for p in """OpenPocketBridgeProtocol.swift EmbeddedBinding.swift OpenPocketBridgeRouter.swift
 MediaDecoder.swift OpenPocketAudioCore.swift OpenPocketBleCore.swift PocketMedia.swift OpenPocketRtmpCore.swift OpenPocketBinding.c
-OpenPocketIOSLifecycle.swift OpenPocketBridgeSelfTest.swift OpenPocketBinding.h InfoPlist_OpenPocket_Additions.xml""".split()] + ['docs/IOS_FISH_POCKET_INTEGRATION.md', 'LICENSE']
-WINDOWS = ['desktop/windows/'+p for p in ['ble.cpp','win_media.py','win_audio.py','win_wifi.py','win_saved_wifi.py','worker.py','README.md']] + [
-    'tools/gate0_rtmp_wire.py','tools/hg212_rtmp_monitor.py', 'LICENSE']
+OpenPocketIOSLifecycle.swift OpenPocketBridgeSelfTest.swift OpenPocketBinding.h InfoPlist_OpenPocket_Additions.xml
+macos/main.swift macos/Info.plist macos/build-mac-helper.sh""".split()] + ['docs/IOS_FISH_POCKET_INTEGRATION.md', 'LICENSE']
+WINDOWS = ['bridges/windows/'+p for p in ['ble.cpp','win_media.py','win_audio.py','win_wifi.py','win_saved_wifi.py','worker.py','rtmp_receiver.py','README.md']] + ['LICENSE']
 SECRET = re.compile(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{24,}|gh[pousr]_[A-Za-z0-9]{32,}|AKIA[A-Z0-9]{16})'
                     rb'|/(?:Users|home)/[a-z0-9_.-]+/|[a-z]:\\+Users\\+[a-z0-9_.-]+\\+'
                     rb'|https?://[^\s/@\'"<>]+:[^\s/@\'"<>]+@[a-zA-Z0-9]'
@@ -43,19 +43,7 @@ def checked(root, name):
 
 
 def check_docs(tree):
-    subprocess.run([sys.executable, '-B', '-X', 'utf8', ROOT/'tools/check_openpocket_docs.py', '--tree', tree], check=True)
-
-
-def check_tool_imports(staging):
-    # Exercise both USB entry points in isolation. Only source files provided by this
-    # repository are present, and importing them must not open a device or require PyUSB.
-    tools = staging/'tools'
-    tools.mkdir()
-    for name in ('duml', 'udp_datalink', 'rndis_datalink', 'hg212_livestream', 'openpocket_ctrl'):
-        (tools/(name+'.py')).write_bytes(checked(ROOT, 'tools/'+name+'.py'))
-    subprocess.run([sys.executable, '-I', '-S', '-B', '-c',
-                    'import sys; sys.path.insert(0, sys.argv[1]); import rndis_datalink, hg212_livestream, openpocket_ctrl',
-                    tools], cwd=staging, check=True)
+    subprocess.run([sys.executable, '-B', '-X', 'utf8', ROOT/'scripts/check_openpocket_docs.py', '--tree', tree], check=True)
 
 
 def source_zip(out, names, version):
@@ -65,7 +53,7 @@ def source_zip(out, names, version):
         for name in sorted(contents):
             entry=zipfile.ZipInfo(name)
             entry.create_system=3
-            entry.external_attr=0o100644 << 16
+            entry.external_attr=(0o100755 if name.endswith('.sh') else 0o100644) << 16
             archive.writestr(entry, contents[name], compress_type=zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(out) as archive:
         if archive.namelist()!=sorted(contents) or any(archive.read(n)!=data for n,data in contents.items()):
@@ -133,7 +121,6 @@ def package(out):
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         staging=Path(tmp)
-        check_tool_imports(staging)
         pkg=staging/'package'
         for name in ASSETS+SOURCES+['build.mjs']:
             target=pkg/name
@@ -187,11 +174,11 @@ def package(out):
         for entry in ['lib/index.js','lib/release.js','native/local-streams.mjs','native/saved-wifi-store.mjs']:
             subprocess.run(['node','--input-type=module','-e','await import(process.argv[1])',
                             (unpacked/'package'/entry).as_uri()],check=True)
-        ios=staging/f'FishPocketOpenPocketBridge-{version}-src.zip'
+        apple=staging/f'AppleOpenPocketBridge-{version}-src.zip'
         windows=staging/f'WindowsOpenPocketBridge-{version}-src.zip'
-        source_zip(ios,APPLE,version)
+        source_zip(apple,APPLE,version)
         source_zip(windows,WINDOWS,version)
-        store_verified(out, release_files(staging, [tgz,ios,windows], version, build_id))
+        store_verified(out, release_files(staging, [tgz,apple,windows], version, build_id))
 
 
 if __name__=='__main__':

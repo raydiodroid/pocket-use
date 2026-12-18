@@ -1,6 +1,6 @@
 // Offline browser benchmark: loopback, a new temporary browser profile, a synthetic
 // 640x360 JPEG sequence and an in-memory controller. No device or DSH profile.
-// node tools/benchmark_panel.mjs <unpacked-package> <chromium-executable> [ffmpeg]
+// node tests/bench/benchmark_panel.mjs <unpacked-package> <chromium-executable> [ffmpeg]
 import {mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {resolve,join} from 'node:path'

@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop/windows'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bridges/windows'))
 import win_wifi as wifi
 
 

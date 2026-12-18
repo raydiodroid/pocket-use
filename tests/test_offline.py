@@ -2,6 +2,8 @@
 import ast
 import importlib.util
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("duml",ROOT/"tools/duml.py")
@@ -9,10 +11,15 @@ duml=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(duml)
 class OfflineTests(unittest.TestCase):
     def test_python_syntax(self):
-        for directory in ("tools","desktop","tests"):
+        for directory in ("tools","bridges","scripts","tests"):
             for p in (ROOT/directory).rglob("*.py"):
                 with self.subTest(path=str(p.relative_to(ROOT))):
                     ast.parse(p.read_text(),filename=str(p))
+
+    def test_reference_tools_import_without_hardware_or_third_party_deps(self):
+        subprocess.run([sys.executable, '-I', '-S', '-B', '-c',
+                        'import sys; sys.path.insert(0, sys.argv[1]); import duml, udp_datalink, rndis_datalink, hg212_livestream, openpocket_ctrl',
+                        str(ROOT/'tools')], cwd=ROOT, check=True)
     def test_published_frame_vector(self):
         # Non-credential vector from Osmosis MEDIA_PROTOCOL.md, commit
         # 207c5ca61a7d9f00fa2b625cceec38c77f769d61 (Holding playback mode).

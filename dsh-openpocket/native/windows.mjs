@@ -18,7 +18,7 @@ export async function windowsFilesReady(paths, inspect=stat) {
   const folder=win32.dirname(paths.worker)
   const files=[paths.ble,paths.python,paths.ffmpeg,paths.worker,
     win32.join(folder,'win_media.py'),win32.join(folder,'win_audio.py'),
-    win32.join(folder,'../../tools/gate0_rtmp_wire.py'),win32.join(folder,'../../tools/hg212_rtmp_monitor.py')]
+    win32.join(folder,'rtmp_receiver.py')]
   try {
     const info=await Promise.all(files.map(file=>inspect(file)))
     return info.every(file=>file.isFile())

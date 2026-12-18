@@ -415,7 +415,7 @@ def main(argv=None):
         decoder = Path(args.native_decoder)
         if not decoder.is_absolute() or not decoder.is_file() or not os.access(decoder, os.X_OK):
             parser.error("--native-decoder requires an existing executable with an absolute path")
-        command = [sys.executable, "-B", str(Path(__file__).with_name("gate0_rtmp_wire.py")),
+        command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "bridges/windows/rtmp_receiver.py"),
                    "--execute", "--i-understand-state-change", "--bind", args.bind, "--decoder", str(decoder),
                    "--accept-seconds", str(args.seconds)]
     else:

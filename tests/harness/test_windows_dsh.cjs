@@ -23,14 +23,14 @@ from types import SimpleNamespace
 root = pathlib.Path.cwd()
 # Keep fixtures outside the installed bridge. Resolve production modules first.
 fixtures = pathlib.Path(sys.argv.pop(1))
-sys.path[:0] = [str(root/'desktop/windows'), str(root/'tools'),
-                str(fixtures/'tools'), str(fixtures/'tests')]
+sys.path[:0] = [str(root/'bridges/windows'),
+                str(fixtures/'tests/swift'), str(fixtures/'tests')]
 import worker
 from win_audio import Header, Format, system_driver
 from win_media import MediaDecoder
-from gate0_swift_fixture import transcript
-from test_gate0_rtmp_wire import FakePeer
-from gate0_rtmp_wire import Publisher
+from swift_rtmp_fixture import transcript
+from test_rtmp_receiver import FakePeer
+from rtmp_receiver import Publisher
 assert ctypes.sizeof(Format)==18 and ctypes.sizeof(Header)==48 and system_driver().waveInStart
 serve = worker.serve
 def fixture(media, audio, stdin, send, clock):
@@ -96,7 +96,7 @@ raise SystemExit(worker.main())
 async function smoke() {
   assert(process.platform==='win32' && process.arch==='x64' && process.versions.electron)
   const [runtime,plugin,python,ffmpeg,ble] = process.argv.slice(2)
-  const paths={python,ffmpeg,ble,worker:path.resolve('desktop/windows/worker.py')}
+  const paths={python,ffmpeg,ble,worker:path.resolve('bridges/windows/worker.py')}
   assert([runtime,plugin,...Object.values(paths)].every(p=>p && path.isAbsolute(p)))
   const dsh = createRequire(path.join(runtime,'package.json'))
   const mod = name => dsh('@deepseek-ai/'+name)

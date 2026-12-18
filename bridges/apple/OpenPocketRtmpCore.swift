@@ -147,7 +147,7 @@ private final class Channel {
     init(_ h: Header) { header = h }
 }
 
-/// Single-publisher simple RTMP v3. Protocol limits mirror tools/gate0_rtmp_wire.py.
+/// Single-publisher simple RTMP v3. Protocol limits mirror bridges/windows/rtmp_receiver.py.
 final class RTMPPublisher {
     private let send: (Data) -> Void, media: (Int,Int,[UInt8]) throws -> Void
     private let didPublish: () -> Void

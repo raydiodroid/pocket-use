@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import gate0_rtmp_wire as wire
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridges/windows"))
+import rtmp_receiver as wire
 
 
 def command(*args, stream=0):

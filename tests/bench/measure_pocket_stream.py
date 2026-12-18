@@ -441,7 +441,7 @@ def install(media, worker, observer):
 
 def load_worker(path):
     here = path.parent
-    sys.path[:0] = [str(here), str(here.parent.parent/'tools')]
+    sys.path.insert(0, str(here))
     spec = importlib.util.spec_from_file_location('_pocket_media_worker', path)
     worker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker)

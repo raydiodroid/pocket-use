@@ -1,27 +1,27 @@
 # Windows 本地平台桥
 
-Windows 官方桌面 DSH 导入同一 tgz。仓库提供 WinRT GATT C++ helper、Python 标准库媒体与 WinMM 默认端点音频工作者，媒体解码使用本机已有的 FFmpeg。它们通过两个匿名管道子进程运行，插件和 iOS 均无第三方 npm 或桌面 .node 依赖。需要 Windows 10/11、已启用 C++/WinRT 头文件的 Windows SDK 和 C++17 编译器、已有 Python 3.10+ 与支持 FLV/H.264/AAC/MJPEG/Matroska 的 FFmpeg。源码包解压后保持 desktop/windows 和 tools 的相对位置。
+Windows 官方桌面 DSH 导入同一 tgz。仓库提供 WinRT GATT C++ helper、Python 标准库媒体与 WinMM 默认端点音频工作者，媒体解码使用本机已有的 FFmpeg。它们通过两个匿名管道子进程运行，插件和 iOS 均无第三方 npm 或桌面 .node 依赖。需要 Windows 10/11、已启用 C++/WinRT 头文件的 Windows SDK 和 C++17 编译器、已有 Python 3.10+ 与支持 FLV/H.264/AAC/MJPEG/Matroska 的 FFmpeg。所有 Windows 桥文件自包含在 `bridges/windows/` 目录中。
 
 在现有 VS x64 Native Tools 命令提示符下，从源码包根目录构建。将产物和 Python 脚本置于操作员控制的固定位置，保留应用自身的系统权限策略。
 
 ~~~bat
-cl /nologo /std:c++17 /EHsc /utf-8 /W4 desktop\windows\ble.cpp /Fe:OpenPocketBLE.exe windowsapp.lib
+cl /nologo /std:c++17 /EHsc /utf-8 /W4 bridges\windows\ble.cpp /Fe:OpenPocketBLE.exe windowsapp.lib
 ~~~
 
 ## Windows 桌面 DSH
 
 Windows 工作进程根据 FLV 毫秒时间戳生成 JPEG 和 16×9 亮度网格，每秒最多 30 对。管道繁忙时替换尚未写入的旧预览，音频有序排队，控制回执优先。接收端完全停止读取时，已经开始写入的消息仍可能阻塞。连续直播保留握手、空闲和分片超时，Gate 0 实验另有一小时总时限。
 
-请把同次构建的插件和 Windows 桥源码包一起更新，包括 tools 下的接收器。隐私恢复时，插件按接收端首次读到该音视频消息的时间过滤积压，已标定时还会扣除延迟上界。未标定时，仍在网络或相机中排队的媒体无法确认采集时间。旧版工作进程缺少接收时间，使用新插件连接时会在媒体助手握手阶段提示更新。
+请把同次构建的插件和 Windows 桥源码包一起更新（确保 `bridges/windows/` 下的 `worker.py`、`win_*.py` 与 `rtmp_receiver.py` 位于同一目录）。隐私恢复时，插件按接收端首次读到该音视频消息的时间过滤积压，已标定时还会扣除延迟上界。未标定时，仍在网络或相机中排队的媒体无法确认采集时间。旧版工作进程缺少接收时间，使用新插件连接时会在媒体助手握手阶段提示更新。
 
-在官方 DSH 中导入插件 tgz，使用 `/pocket` 或 Guide 中的 OpenPocket 卡片打开右侧栏。`/pocket close` 释放控制台。首次打开可在未配置设备时检查面板。向导会检查下列文件及其相对导入，缺少文件时禁止扫描和连接。
+在官方 DSH 中导入插件 tgz，使用 `/pocket` 或 Guide 中的 OpenPocket 卡片打开右侧栏。`/pocket close` 释放控制台。首次打开可在未配置设备时检查面板。向导会检查下列文件及同目录 Python 模块，缺少文件时禁止扫描和连接。
 
 把以下示例中的 `windowsPaths` 放入 `dsh-openpocket` 自身的插件配置，按本机实际路径替换。使用本机盘符的绝对路径，保留原有其他配置项。配置只能由可信操作者编辑，因为这些程序会以 DSH 当前用户的身份执行。
 
 ~~~yaml
 windowsPaths:
   python: 'C:/Python312/python.exe'
-  worker: 'C:/OpenPocket/desktop/windows/worker.py'
+  worker: 'C:/OpenPocket/bridges/windows/worker.py'
   ble: 'C:/OpenPocket/OpenPocketBLE.exe'
   ffmpeg: 'C:/Tools/ffmpeg/bin/ffmpeg.exe'
 ~~~

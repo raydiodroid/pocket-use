@@ -13,7 +13,7 @@ import tempfile
 import unittest
 import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import check_openpocket_docs
 import package_openpocket as release
 
@@ -61,10 +61,9 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             plugin = root/'dsh-openpocket'
-            tools = ['package_openpocket', 'check_openpocket_docs', 'duml', 'udp_datalink',
-                     'rndis_datalink', 'hg212_livestream', 'openpocket_ctrl']
+            scripts = ['package_openpocket', 'check_openpocket_docs']
             for base, dest, names in (
-                    (release.ROOT, root, release.APPLE + release.WINDOWS + ['tools/'+n+'.py' for n in tools]),
+                    (release.ROOT, root, release.APPLE + release.WINDOWS + ['scripts/'+n+'.py' for n in scripts]),
                     (release.PLUGIN, plugin, release.SOURCES + release.ASSETS + ['build.mjs'])):
                 for name in names:
                     target = dest/name
@@ -85,7 +84,7 @@ class ReleaseTests(unittest.TestCase):
             run('npm.cmd' if sys.platform == 'win32' else 'npm', 'pack', '--offline', '--no-update-notifier',
                 '--userconfig', config, '--cache', root/'cache', '--pack-destination', direct)
             first, second = root/'first', root/'second'
-            package = [sys.executable, '-B', root/'tools/package_openpocket.py']
+            package = [sys.executable, '-B', root/'scripts/package_openpocket.py']
             run(*package, first)
             os.utime(plugin/'web/index.html', (946684800, 946684800))
             run(*package, second)
@@ -97,11 +96,11 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(data, contents(second))
             version = json.loads((plugin/'package.json').read_bytes())['version']
             tgz = f'dsh-openpocket-{version}.tgz'
-            ios = f'FishPocketOpenPocketBridge-{version}-src.zip'
+            apple = f'AppleOpenPocketBridge-{version}-src.zip'
             windows = f'WindowsOpenPocketBridge-{version}-src.zip'
-            self.assertEqual(set(data), {tgz, ios, windows, 'release.json', 'SHA256SUMS'})
+            self.assertEqual(set(data), {tgz, apple, windows, 'release.json', 'SHA256SUMS'})
             self.assertEqual(data[tgz], (direct/tgz).read_bytes())
-            for name, members in [(ios, release.APPLE), (windows, release.WINDOWS)]:
+            for name, members in [(apple, release.APPLE), (windows, release.WINDOWS)]:
                 with zipfile.ZipFile(first/name) as archive:
                     self.assertEqual(archive.namelist(), sorted(members + ['VERSION']))
                     self.assertEqual(archive.read('VERSION'), (version + '\n').encode('ascii'))
@@ -110,7 +109,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(meta['buildId'], release.verify_build(plugin, version))
             digest = {n: hashlib.sha256(b).hexdigest() for n,b in data.items() if n != 'SHA256SUMS'}
             self.assertEqual(meta['artifacts'], [dict(name=n, bytes=len(data[n]), sha256=digest[n])
-                                                for n in sorted([tgz, ios, windows])])
+                                                for n in sorted([tgz, apple, windows])])
             self.assertEqual(data['SHA256SUMS'].decode('ascii'),
                              ''.join(f'{digest[n]}  {n}\n' for n in sorted(digest)))
             with (plugin/'web/index.html').open('ab') as out:

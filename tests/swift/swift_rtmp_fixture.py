@@ -1,8 +1,11 @@
 """Emit an in-memory RTMP publish transcript to stdout for tests/swift/BridgeSmoke.swift.
 Bytes are synthetic 32px light patterns and 48 kHz silence/tone from gate0_media_decoder.swift.
 """
+from pathlib import Path
 import sys
-from gate0_rtmp_wire import amf_encode, message
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bridges/windows"))
+from rtmp_receiver import amf_encode, message
 
 
 def command(*args, stream=0):

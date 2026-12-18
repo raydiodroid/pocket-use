@@ -1,8 +1,8 @@
 # 将 OpenPocket 接入单个 Fish Pocket App
 
-将[原生源码](../ios/FishPocketOpenPocketBridge/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
+将[原生源码](../bridges/apple/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
 
-当前 **1.0.0 本地候选版** 配套使用 `FishPocketOpenPocketBridge-1.0.0-src.zip` 和 `dsh-openpocket-1.0.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
+当前 **1.0.0 本地候选版** 配套使用 `AppleOpenPocketBridge-1.0.0-src.zip` 和 `dsh-openpocket-1.0.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
 
 DSH 会话、工具、起停播流程与隐私规则由共用插件处理。iOS 侧负责静态绑定、蓝牙与媒体收发、音频路由、原生取景、钥匙串和前后台生命周期。宿主负责展示系统授权、接收用户操作并释放所选设备。
 
@@ -12,7 +12,7 @@ Apple 本机控制通道在 `ready` 消息中声明 `motionPolicy=2`。该版使
 
 先在具备上游访问权限的开发机从 imsai-sh/fish-pocket 建立自己的 Fork，记录选用的上游提交，在本地检出该提交的工作分支。按项目 MIT 许可保留 LICENSE、版权与许可声明；嵌入框架遵循各自许可证。个人侧载可使用自己的签名团队。[Fish Pocket 上游](https://github.com/imsai-sh/fish-pocket)
 
-1. 在本地已准备的 Fish Pocket checkout 中打开实际的 Xcode workspace 或 project，将 FishPocketOpenPocketBridge 目录中所有 Swift 文件和 OpenPocketBinding.c 加入主 app target 的 Compile Sources。依赖系统 Foundation、Network、CoreBluetooth、CoreMedia、CoreVideo、VideoToolbox、AudioToolbox、AVFoundation、CoreImage、CoreText、ImageIO、Security 与 UIKit。开发基线为 Swift 5 语言模式、iOS 17+。保留 Fish Pocket 现有的 nodejs-mobile 与架构/签名设置。
+1. 在本地已准备的 Fish Pocket checkout 中打开实际的 Xcode workspace 或 project，将 `bridges/apple/` 根目录中所有 Swift 文件（不含 `macos/` 子目录）和 `OpenPocketBinding.c` 加入主 app target 的 Compile Sources。依赖系统 Foundation、Network、CoreBluetooth、CoreMedia、CoreVideo、VideoToolbox、AudioToolbox、AVFoundation、CoreImage、CoreText、ImageIO、Security 与 UIKit。开发基线为 Swift 5 语言模式、iOS 17+。保留 Fish Pocket 现有的 nodejs-mobile 与架构/签名设置。
 2. 让 C 文件使用嵌入的 Node 24 自带的 node_api.h。向 Fish Pocket **现有、静态链接**的 Apple N-API 模块初始化函数加入以下注册。模块的实际导入名取自该 checkout 原有的 JS 调用点。注册只提供领取设备连接的函数，加载时没有扫描或监听副作用。
 
 ~~~c
@@ -21,11 +21,11 @@ Apple 本机控制通道在 `ready` 消息中声明 `motionPolicy=2`。该版使
 if (openpocket_register(env, exports) != napi_ok) return NULL;
 ~~~
 
-3. 将[权限片段](../ios/FishPocketOpenPocketBridge/InfoPlist_OpenPocket_Additions.xml)的三个键合入主 target 的 Info.plist；保留现有条目。首次蓝牙连接、局域网接收以及选择本机/耳机麦时分别触发相应系统权限。该链路采用私有 socketpair 和定向 RTMP 接收，不需要额外配置公网监听或 Bonjour 浏览。
+3. 将[权限片段](../bridges/apple/InfoPlist_OpenPocket_Additions.xml)的三个键合入主 target 的 Info.plist；保留现有条目。首次蓝牙连接、局域网接收以及选择本机/耳机麦时分别触发相应系统权限。该链路采用私有 socketpair 和定向 RTMP 接收，不需要额外配置公网监听或 Bonjour 浏览。
 4. 通过 Fish Pocket 的本地插件导入流程或现有 DSH bundle 打包流程将已核验的 tgz 纳入同一 App。确认内嵌 Node 能从包名导入 ESM 并加载 `cordis.patch.yml`。从 `dsh-openpocket/release` 导入的 `version` 和 `buildId` 应与 `release.json` 一致。如需重建，请在完整仓库根目录用已有的 Node.js 22.13+、npm 和 Python 执行以下命令。若目录已有其他构建，请换用新目录。
 
 ~~~sh
-python3 -B tools/package_openpocket.py ./outputs/release
+python3 -B scripts/package_openpocket.py ./outputs/release
 ~~~
 
 ## 2. 传递本次设备选择
@@ -121,18 +121,18 @@ Xcode Organizer 也可完成同一开发签名导出。导出选项使用实际�
 
 ~~~sh
 swiftc -swift-version 5 -warnings-as-errors -D OPENPOCKET_SELF_TEST \
-  ios/FishPocketOpenPocketBridge/*.swift -o /tmp/openpocket-apple-selftest
+  bridges/apple/*.swift -o /tmp/openpocket-apple-selftest
 /tmp/openpocket-apple-selftest --self-test
-swiftc -parse ios/FishPocketOpenPocketBridge/OpenPocketIOSLifecycle.swift
+swiftc -parse bridges/apple/OpenPocketIOSLifecycle.swift
 ~~~
 
 在完整仓库中，另一组合成用例让 Python 参考实现生成握手后的 RTMP 字节，在 Swift 内存中分片送入接收器，同时对私有 socketpair 发起认证、越权设备拒绝和关闭。
 
 ~~~sh
 swiftc -swift-version 5 -target arm64-apple-macos14 -warnings-as-errors \
-  ios/FishPocketOpenPocketBridge/*.swift tests/swift/BridgeSmoke.swift -o /tmp/openpocket-swift-smoke
-python3 -B tools/gate0_swift_fixture.py | /tmp/openpocket-swift-smoke
-python3 -B tools/gate0_swift_fixture.py | /tmp/openpocket-swift-smoke --codec
+  bridges/apple/*.swift tests/swift/BridgeSmoke.swift -o /tmp/openpocket-swift-smoke
+python3 -B tests/swift/swift_rtmp_fixture.py | /tmp/openpocket-swift-smoke
+python3 -B tests/swift/swift_rtmp_fixture.py | /tmp/openpocket-swift-smoke --codec
 ~~~
 
 --codec 使用本机 VideoToolbox 和 AudioToolbox 验证合成黑白图和双声道 48 kHz AAC。受限环境返回 AVC -12911 时应记录系统服务不可用。在装有 Catalyst 框架的 macOS SDK 上可以进一步检查共用的 iOS 条件编译分支。
@@ -142,7 +142,7 @@ SDKROOT_PATH=$(xcrun --sdk macosx --show-sdk-path)
 swiftc -swift-version 5 -target arm64-apple-ios17.0-macabi -sdk "$SDKROOT_PATH" \
   -F "$SDKROOT_PATH/System/iOSSupport/System/Library/Frameworks" \
   -I "$SDKROOT_PATH/System/iOSSupport/usr/include" -warnings-as-errors \
-  -typecheck ios/FishPocketOpenPocketBridge/*.swift
+  -typecheck bridges/apple/*.swift
 ~~~
 
 真实 iPhone 目标仍须使用 iphoneos SDK 在实际 Fish Pocket app target 内编译并链接内嵌 Node，随后检查签名和安装。

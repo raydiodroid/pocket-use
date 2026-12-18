@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded RTMP v3 publishing receiver for a single Gate 0 trial.
+"""Bounded RTMP v3 publishing receiver for OpenPocket.
 
 Passes AAC/AVC tag bodies directly to an already-built native decoder over
 an anonymous pipe. No listening socket or child process in rehearsal mode.
@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import hmac
 import io
+import ipaddress
 import math
 import os
 from pathlib import Path
@@ -22,7 +24,29 @@ import subprocess
 import sys
 import time
 
-from hg212_rtmp_monitor import private_address, publisher_tag
+LAN = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+
+
+def private_address(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError:
+        address = None
+    if address is None or not any(address in network for network in LAN):
+        raise argparse.ArgumentTypeError("use the existing receiver interface's RFC 1918 IPv4 address")
+    return str(address)
+
+
+def publisher_tag(session_id, address):
+    """Bind the accepted TCP peer to this trial without logging the address."""
+    if not re.fullmatch(r"[0-9a-f]{32}", session_id):
+        raise ValueError("invalid publisher session")
+    packed = ipaddress.IPv4Address(private_address(address)).packed
+    return hmac.digest(bytes.fromhex(session_id), b"gate0-publisher\x00" + packed, "sha256").hex()
 
 
 class ProtocolError(ValueError):

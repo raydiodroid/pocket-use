@@ -12,8 +12,7 @@ import subprocess
 import threading
 import time
 
-from gate0_rtmp_wire import ChunkReader, Publisher
-from hg212_rtmp_monitor import private_address
+from rtmp_receiver import ChunkReader, Publisher, private_address
 
 
 # FFmpeg may unwrap the last minute of the 32-bit FLV clock into negative
