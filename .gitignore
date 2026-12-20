@@ -30,8 +30,14 @@ decrypted/
 *.pdf
 outputs/
 archive/
+/dist/
+node_modules/
+/OpenPocketBLE.exe
+/ble.obj
 dsh-openpocket/*.tgz
 debug-session.json
+antigravity-console.json
+antigravity-console.json.*.tmp
 saved-wifi.json
 reconnect-profile.json
 openpocket-diag*.jsonl
@@ -40,3 +46,4 @@ openpocket-diag*.jsonl
 .saved-wifi.*.tmp
 .reconnect-profile.*.tmp
 .debug-session.*.tmp
+docs/INJECTED_PROMPTS_*.md
