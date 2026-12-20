@@ -72,7 +72,7 @@ test('extractWindowsPathsFromPatchYml parses DSH cordis.patch.yml windowsPaths c
   assert.equal(extractWindowsPathsFromPatchYml('windowsPaths:\n  python: \\\\unc\\bad.exe\n  worker: C:\\a\\worker.py\n  ble: C:\\a\\b.exe\n  ffmpeg: C:\\a\\f.exe\n'), null)
 })
 
-test('MCP stdio server handles handshake, 13 tools, live JPEG pocket_look, privacy pause, and cancellation', async () => {
+test('MCP stdio server handles handshake, 15 tools, live JPEG pocket_look, privacy pause, and cancellation', async () => {
   const attachments = createMemoryAttachmentStore(8)
   const mock = mockBridge('mock')
   const host = createPocketHost({
@@ -123,11 +123,12 @@ test('MCP stdio server handles handshake, 13 tools, live JPEG pocket_look, priva
 
     const listed = await rpcRoundTrip(input, output, { jsonrpc: '2.0', id: 3, method: 'tools/list' })
     const toolNames = listed.result.tools.map(t => t.name)
-    assert.equal(toolNames.length, 13)
+    assert.equal(toolNames.length, 15)
     for (const expected of [
       'pocket_console', 'pocket_status', 'pocket_look', 'pocket_zoom', 'pocket_move_gimbal',
       'pocket_recenter', 'pocket_gimbal_settings', 'pocket_camera_control', 'pocket_track_subject',
       'pocket_compare_frames', 'pocket_privacy_pause', 'pocket_stop_gimbal', 'pocket_gimbal_path',
+      'pocket_reconnect', 'pocket_diagnostics',
     ]) {
       assert.ok(toolNames.includes(expected), `Missing tool ${expected}`)
     }
@@ -280,7 +281,14 @@ test('openpocket-mcp CLI parses flags cleanly and spawns end-to-end over stdio w
   const rt = await startOpenPocketMcp({ noConsole: true }, { log: () => {} })
   try {
     const res = await rt.server.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
-    assert.equal(res.result.tools.length, 13)
+    assert.equal(res.result.tools.length, 15)
+    const diag = await rt.server.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'pocket_diagnostics', arguments: { limit: 5 } } })
+    assert.equal(diag.result.isError, false)
+    const diagBody = JSON.parse(diag.result.content[0].text)
+    assert.equal(Object.hasOwn(diagBody, 'pid'), false)
+    const rec = await rt.server.handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'pocket_reconnect', arguments: {} } })
+    assert.equal(rec.result.isError, false)
+    assert.equal(JSON.parse(rec.result.content[0].text).code, 'RECONNECT_UNAVAILABLE')
   } finally {
     await rt.close()
   }

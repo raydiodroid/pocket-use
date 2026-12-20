@@ -7,6 +7,7 @@ import { createPocketHost } from '../lib/host.js'
 import { createPocketConsole } from '../lib/console.js'
 import { openSystemBrowser } from '../lib/platform.js'
 import { validateWindowsPaths } from '../lib/platform-config.js'
+import { publicDiagnostic, StartupError } from '../lib/startup-diagnostics.js'
 import {
   createMemoryAttachmentStore,
   createPocketMcpServer,
@@ -71,6 +72,15 @@ export function resolveWindowsPathsConfig(parsed, env = process.env, home = home
     validateWindowsPaths(raw)
     return raw
   }
+  const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local')
+  const installerJson = join(localAppData, 'OpenPocket', 'windows-paths.json')
+  try {
+    const raw = JSON.parse(readFileSync(installerJson, 'utf8'))
+    validateWindowsPaths(raw)
+    return raw
+  } catch {
+    // Fall through to DSH profile patch if installer config is absent or invalid.
+  }
   const defaultPatch = join(home, '.dsh', 'profiles', 'desktop', 'cordis.patch.yml')
   try {
     return extractWindowsPathsFromPatchYml(readFileSync(defaultPatch, 'utf8')) ?? undefined
@@ -134,6 +144,31 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
         connected: Boolean(host.session('mcp')?.status().rtmp === 'streaming'),
         sessionScope: host.getSessionScope(),
       }),
+      hooks: {
+        connectionStatus: () => host.panel.connectionStatus(),
+        diagnostics: opts => host.readDiagnostics(opts),
+        async reconnect(_agentId, signal) {
+          signal.throwIfAborted()
+          try {
+            if (!consolePanel) throw new StartupError('RECONNECT_UNAVAILABLE')
+            await host.panel.triggerReconnect('agent', signal)
+            return {
+              connected: Boolean(host.session('mcp')?.status().rtmp === 'streaming'),
+              stage: 'connected',
+              message: '已通过受控 STA 模式重连上次保存的 Pocket 3（未切换本机网络），可以开始查看画面或操控云台。',
+            }
+          } catch (error) {
+            if (signal.aborted) throw error
+            const pub = publicDiagnostic(error, 'START_FAILED')
+            return {
+              connected: false,
+              stage: pub.stage,
+              code: pub.code,
+              message: pub.message + (consolePanel?.url ? ' 如需连接新设备或切换新 Wi-Fi，请调用 pocket_console 获取控制台链接并在浏览器中重新配置。' : ''),
+            }
+          }
+        },
+      },
     })
     let closing
     function close() {

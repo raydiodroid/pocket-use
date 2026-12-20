@@ -2,7 +2,7 @@
 // Pure functions: only whitelisted fields rendered by the UI pass through.
 import { antiFlickerCodeMap, isoMaxCodeMap, motionLimits, shutterSpeedValueMap } from './commands.js'
 import type { CameraIso, GimbalLimitAxis } from './commands.js'
-import type { DebugAccessStatus, PanelAttitude, PanelDeviceTelemetry, SavedWifiMeta } from './panel-types.js'
+import type { DebugAccessStatus, PanelAttitude, PanelDeviceTelemetry, ReconnectProfile, ReconnectProfileSummary, SavedWifiMeta } from './panel-types.js'
 import type { CameraParamsSnapshot, PresetSlot } from './types.js'
 
 export const allowedIsoValues: readonly CameraIso[] = ['auto', 50, 100, 200, 400, 800, 1600, 3200, 6400]
@@ -15,6 +15,17 @@ export function savedWifiSummary(saved?: SavedWifiMeta | null) {
   if (!saved) return null
   if (saved.legacy) return { ssid: '', hasPassword: false, savedAt: '', legacy: true }
   return { ssid: saved.ssid, hasPassword: saved.hasPassword, savedAt: saved.savedAt }
+}
+
+export function reconnectProfileSummary(profile?: ReconnectProfile | ReconnectProfileSummary | null): ReconnectProfileSummary | null {
+  if (!profile) return null
+  const name = typeof profile.deviceName === 'string' ? profile.deviceName.trim().slice(0, 64) : ''
+  const resolution = profile.resolution === '480p' || profile.resolution === '720p' || profile.resolution === '1080p'
+    ? profile.resolution : null
+  const controlRoute = profile.controlRoute === 'ble' || profile.controlRoute === 'sta' ? profile.controlRoute : null
+  const savedAt = typeof profile.savedAt === 'string' ? profile.savedAt.slice(0, 40) : ''
+  if (!resolution || !controlRoute || !savedAt) return null
+  return { deviceName: name || 'Pocket 3', resolution, controlRoute, savedAt }
 }
 
 // Project only values rendered by the panel. Never forward raw parameter bytes or host extensions.

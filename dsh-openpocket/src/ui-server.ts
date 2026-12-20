@@ -2,11 +2,11 @@ import { allowsConnection, controllerCapabilities, panelCapabilities } from './c
 import { version, buildId } from './release.js'
 import type { HardwareBridge, UiAction, ViewState } from './bridge.js'
 import { createDiagnosticLog } from './diagnostic-log.js'
-import { debugSummary, panelSettings, sanitizeAttitude, sanitizeDeviceTelemetry, savedWifiSummary } from './panel-project.js'
+import { debugSummary, panelSettings, reconnectProfileSummary, sanitizeAttitude, sanitizeDeviceTelemetry, savedWifiSummary } from './panel-project.js'
 import type {
   DebugAccessStatus, LocalStreamStatus, PanelAttitude, PanelCapabilities, PanelConnectionController,
   PanelDeviceControlHandler, PanelDeviceTelemetry, PanelImage, PanelOptions, PanelProgress,
-  PanelTelemetry, SavedWifiMeta,
+  PanelTelemetry, ReconnectProfileSummary, SavedWifiMeta,
 } from './panel-types.js'
 import { parseDeviceControlPayload, privateAddress, validConnection } from './panel-validate.js'
 import { publicDiagnostic, startupFailure } from './startup-diagnostics.js'
@@ -22,7 +22,7 @@ export type {
 
 const startingStages: readonly PanelProgress[] = ['connecting','keychain','ap-prepare','wifi-switch','arming','pair-request','pairing','entering','wifi','rtmp','starting','waiting']
 const cameraId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const connectionPaths = new Set(['/api/interfaces','/api/wifi-networks','/api/scan','/api/connect','/api/stop','/api/diagnostics','/api/diagnostics/clear','/api/local-stream','/api/debug-access','/api/saved-wifi','/api/device-control'])
+const connectionPaths = new Set(['/api/interfaces','/api/wifi-networks','/api/scan','/api/connect','/api/reconnect','/api/stop','/api/diagnostics','/api/diagnostics/clear','/api/local-stream','/api/debug-access','/api/saved-wifi','/api/device-control'])
 type Audience = 'public' | 'main' | 'debug' | 'paired'
 const debugPaths = new Set(['/api/device-control','/api/stop','/api/diagnostics'])
 const pairedPaths = new Set(['/api/interfaces','/api/scan','/api/connect','/api/stop','/api/device-control'])
@@ -138,6 +138,8 @@ export function createPocketPanel(options: PanelOptions = {}) {
   let localStream:LocalStreamStatus|undefined
   let debugAccess:DebugAccessStatus|undefined
   let savedWifi:SavedWifiMeta|null|undefined
+  let reconnectProfile:ReconnectProfileSummary|null|undefined
+  let reconnectNotice = ''
   let wifiSaveWarning = false, wifiRestoreWarning = false
   let capabilities: PanelCapabilities | undefined
   let telemetryTimer:ReturnType<typeof setTimeout>|undefined
@@ -173,6 +175,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
     connectionError=undefined
     connecting=false
     publisherSelection=undefined
+    reconnectNotice=''
   }
   function clearScan() {
     scanGeneration=generation
@@ -215,6 +218,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
     const debug = features?.debugAccess ? (debugAccess ?? connection?.getDebugAccess?.()) : undefined
     const savedWifiSupported = features?.wifiStore
     const saved = savedWifiSupported ? (savedWifi !== undefined ? savedWifi : connection?.getSavedWifi?.() ?? null) : undefined
+    const reconnect = savedWifiSupported ? (reconnectProfile !== undefined ? reconnectProfile : connection?.getReconnectProfile?.() ?? null) : undefined
     const conversation = local || audience === 'public'
     return { epoch, revision, ...(conversation ? {artVersion} : {}), previewVersion, previewGeneration,
       hasPreview: !!preview, interactive: input.size > 0 && !halted,
@@ -223,7 +227,8 @@ export function createPocketPanel(options: PanelOptions = {}) {
       ...(local || audience === 'debug' ? { diagnostics: diagnostics.meta() } : {}),
       ...(stream ? { localStream: stream } : {}),
       ...(debug ? { debugAccess: debugSummary(debug) } : {}),
-      ...(savedWifiSupported ? { savedWifi:savedWifiSummary(saved) } : {}),
+      ...(savedWifiSupported ? { savedWifi:savedWifiSummary(saved), reconnectProfile:reconnectProfileSummary(reconnect) } : {}),
+      ...(local && reconnectNotice ? { reconnectNotice } : {}),
       ...(local && wifiSaveWarning ? {wifiSaveWarning:true} : {}),
       ...(features?.wifiAutoSwitch && wifiRestoreWarning ? {wifiRestoreWarning:true} : {}),
       connection:{available:!!features?.bridgeReady,stage,generation,scanGeneration,
@@ -508,6 +513,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
       await owner.clearSavedWifi()
       if (closed || owner !== connection) return response(409)
       savedWifi = null
+      reconnectProfile = null
       changed()
       return json({ savedWifi: null })
     } catch {
@@ -589,10 +595,57 @@ export function createPocketPanel(options: PanelOptions = {}) {
     }
   }
 
+  async function triggerReconnect(source: 'panel' | 'agent', signal?: AbortSignal): Promise<void> {
+    if (closed) throw new StartupError('START_CANCELLED')
+    const owner = connection, features = capabilities
+    if (!owner || !features?.bridgeReady) throw new StartupError('HELPER_START')
+    if (!features.wifiStore || !owner.reconnect) throw new StartupError('RECONNECT_UNAVAILABLE')
+    if (stopping || connecting || !['idle', 'error'].includes(stage)) throw new StartupError('RECONNECT_BUSY')
+    invalidate()
+    const current = generation
+    streamOutcome = undefined
+    directPreview = false
+    connecting = true
+    reconnectNotice = source === 'agent'
+      ? 'AI 正在重连上次的 Pocket 3（仅 STA，不切换本机网络）…'
+      : '正在一键重连上次的 Pocket 3（仅 STA）…'
+    progress('scanning')
+    try {
+      await owner.reconnect({ source, signal })
+      if (current !== generation || closed) throw new StartupError('START_CANCELLED')
+      reconnectNotice = ''
+      progress('connected')
+    } catch (error) {
+      const failure = startupFailure(error, signal?.aborted ? 'START_CANCELLED' : 'START_FAILED')
+      if (current === generation && !closed) {
+        reconnectNotice = ''
+        showConnectionFailure(failure)
+      }
+      throw failure
+    } finally {
+      if (current === generation) {
+        connecting = false
+        if (reconnectNotice) { reconnectNotice = ''; changed() }
+      }
+    }
+  }
+
+  async function handleReconnect(data: Record<string, unknown>, signal: AbortSignal) {
+    if (Object.keys(data).length !== 1) return response(400)
+    const before = generation
+    try {
+      await triggerReconnect('panel', signal)
+      return response(204)
+    } catch (error) {
+      if (closed || generation > before + 1) return response(409)
+      return json(publicDiagnostic(error, 'START_FAILED'), 503)
+    }
+  }
+
   async function routeConnection(path: string, req: Request, audience: Audience) {
     const features = capabilities
     if ((path === '/api/debug-access' && !features?.debugAccess) ||
-        (path === '/api/saved-wifi' && !features?.wifiStore) ||
+        ((path === '/api/saved-wifi' || path === '/api/reconnect') && !features?.wifiStore) ||
         (path === '/api/wifi-networks' && !features?.wifiPicker)) return response(404)
     if (path === '/api/diagnostics') {
       return req.method === 'GET' ? json(diagnostics.snapshot()) : response(405)
@@ -627,6 +680,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
     const canConnectWhileScanning = path === '/api/connect' && stage === 'scanning' && candidates.size > 0
     if (stopping || connecting || before !== generation || data.generation !== generation ||
         (!['idle', 'error'].includes(stage) && !canConnectWhileScanning)) return response(409)
+    if (path === '/api/reconnect') return handleReconnect(data, req.signal)
     return path === '/api/scan' ? handleScan(owner, data) : handleConnect(owner, features, data, audience)
   }
 
@@ -768,8 +822,30 @@ export function createPocketPanel(options: PanelOptions = {}) {
       return () => {
         if (connection!==controller) return
         capabilities = undefined
-        connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry();stage='idle';changed()
+        connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;reconnectProfile=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry();stage='idle';changed()
       }
+    },
+    connectionStatus() {
+      const currentReconnect = reconnectProfile !== undefined ? reconnectProfile : connection?.getReconnectProfile?.() ?? null
+      const panelOpen = !!connection
+      return {
+        stage,
+        panelOpen,
+        ...(panelOpen ? {
+          reconnectAvailable: Boolean(capabilities?.bridgeReady && capabilities?.wifiStore && reconnectProfileSummary(currentReconnect)),
+        } : {}),
+        lastError: connectionError ? publicDiagnostic(connectionError, 'START_FAILED') : null,
+      }
+    },
+    triggerReconnect,
+    beginAutoPublisher(receiver: string) {
+      if (closed || !connecting || !privateAddress(receiver)) return
+      publisherSelection = { receiver }
+    },
+    setReconnectProfile(next: ReconnectProfileSummary | null | undefined) {
+      if (closed) return
+      reconnectProfile = next ? reconnectProfileSummary(next) : next
+      changed()
     },
     setLocalStream(next:LocalStreamStatus|undefined) {
       if (closed) return
@@ -867,7 +943,7 @@ export function createPocketPanel(options: PanelOptions = {}) {
       closed = true
       capabilities = undefined
       clearTimeout(diagTimer); diagTimer = undefined; offDiagnostics()
-      connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry()
+      connection=undefined;localStream=undefined;debugAccess=undefined;savedWifi=undefined;reconnectProfile=undefined;deviceControl=undefined;invalidate();clearScan();resetTelemetry()
       connectionListeners.clear()
       for (const viewer of [...viewers]) viewer.end()
       resetPreview()

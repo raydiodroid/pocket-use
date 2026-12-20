@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {EventEmitter} from 'node:events'
 import {PassThrough, Writable} from 'node:stream'
 import {createDesktopBridge,createPocketHost,launchWindowsBridge} from 'dsh-openpocket'
@@ -239,33 +242,38 @@ test('Windows coalesces only overdue previews across pipe reads and cancels the 
 test('Windows private store passes credentials only via stdin and sanitizes worker failures',async()=>{
   const password='fictitious-example', ssid='测试网络', calls=[]
   const inspect=async()=>({isFile:()=>true})
-  assert.equal(await windowsSavedWifiStore(undefined,inspect),undefined)
-  assert.equal(await windowsSavedWifiStore(paths,async()=>{throw Error()}),undefined)
-  const store=await windowsSavedWifiStore(paths,inspect,(exe,args,options,done)=>{
-    assert.equal(exe,paths.python)
-    assert.deepEqual(args,['-I','-B','C:\\Fixture\\bridges\\windows\\win_saved_wifi.py','--private-saved-wifi'])
-    assert.ok(options.windowsHide && options.timeout && options.maxBuffer<=4096)
-    const stdin=new PassThrough()
-    stdin.once('data',raw=>{
-      const request=JSON.parse(raw)
-      calls.push(request.action)
-      if(request.action==='save') {
-        assert.deepEqual(request,{action:'save',ssid,password})
-        done(null,JSON.stringify({ok:true,ssid,hasPassword:true,savedAt:new Date().toISOString(),password}))
-      }else if(request.action==='password'){
-        if(request.ssid!==ssid)return done(Error(password))
-        done(null,JSON.stringify({ok:true,password}))
-      }else done(null,JSON.stringify({ok:true,empty:true}))
-    })
-    return {stdin}
-  })
-  assert.equal(await store.loadMeta(),null)
-  assert.equal((await store.save(ssid,password)).password,undefined)
-  assert.equal(await store.readPassword(ssid),password)
-  await assert.rejects(store.readPassword('other'),e=>e.code==='WIFI_SAVED_UNAVAILABLE' && !String(e).includes(password))
-  await assert.rejects(store.readPassword(ssid,AbortSignal.abort()),{code:'START_CANCELLED'})
-  await store.clear()
-  assert.deepEqual(calls,['metadata','save','password','password','clear'])
+  const baseDir=await mkdtemp(join(tmpdir(),'openpocket-win-wifi-'))
+  try{
+    assert.equal(await windowsSavedWifiStore(undefined,inspect),undefined)
+    assert.equal(await windowsSavedWifiStore(paths,async()=>{throw Error()}),undefined)
+    const store=await windowsSavedWifiStore(paths,inspect,(exe,args,options,done)=>{
+      assert.equal(exe,paths.python)
+      assert.deepEqual(args,['-I','-B','C:\\Fixture\\bridges\\windows\\win_saved_wifi.py','--private-saved-wifi'])
+      assert.ok(options.windowsHide && options.timeout && options.maxBuffer<=4096)
+      const stdin=new PassThrough()
+      stdin.once('data',raw=>{
+        const request=JSON.parse(raw)
+        calls.push(request.action)
+        if(request.action==='save') {
+          assert.deepEqual(request,{action:'save',ssid,password})
+          done(null,JSON.stringify({ok:true,ssid,hasPassword:true,savedAt:new Date().toISOString(),password}))
+        }else if(request.action==='password'){
+          if(request.ssid!==ssid)return done(Error(password))
+          done(null,JSON.stringify({ok:true,password}))
+        }else done(null,JSON.stringify({ok:true,empty:true}))
+      })
+      return {stdin}
+    },baseDir)
+    assert.equal(await store.loadMeta(),null)
+    assert.equal((await store.save(ssid,password)).password,undefined)
+    assert.equal(await store.readPassword(ssid),password)
+    await assert.rejects(store.readPassword('other'),e=>e.code==='WIFI_SAVED_UNAVAILABLE' && !String(e).includes(password))
+    await assert.rejects(store.readPassword(ssid,AbortSignal.abort()),{code:'START_CANCELLED'})
+    await store.clear()
+    assert.deepEqual(calls,['metadata','save','password','password','clear'])
+  }finally{
+    await rm(baseDir,{recursive:true,force:true})
+  }
 })
 
 test('optional Windows features require their own helpers and never select the other platform helper',async()=>{
@@ -560,4 +568,21 @@ test('Windows port isolates BLE worker loss without terminating active media wor
   await assert.rejects(port.request('ble.disconnect', {}, signal()))
   assert.equal(await port.request('sta.close', {}, signal()), null)
   assert.equal(mediaKilled, false)
+})
+
+test('windowsConsoleIO exposes a stable hashed deviceKey across rotating ephemeral scan UUIDs without leaking raw BLE MAC', async () => {
+  const rawMac = 'a1b2c3d4e5f6'
+  const io = windowsConsoleIO(paths, {
+    list: async () => [{ id: rawMac, name: 'OsmoPocket3', rssi: -50 }],
+    pickerAvailable: false,
+  })
+  const first = await io.discover('', signal())
+  const key1 = io.deviceKey(first[0].id)
+  const second = await io.discover('', signal())
+  const key2 = io.deviceKey(second[0].id)
+  assert.notEqual(first[0].id, second[0].id)
+  assert.equal(key1, key2)
+  assert.match(key1, /^[a-f0-9]{64}$/)
+  assert.equal(key1.includes(rawMac), false)
+  assert.equal(io.deviceKey('00000000-0000-4000-8000-000000000000'), null)
 })

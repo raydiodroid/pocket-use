@@ -8,7 +8,7 @@ import {platformConfig,validatePlatformConfig} from './platform-config.js'
 import type {PlatformConfig} from './platform-config.js'
 import {StartupError} from './startup-diagnostics.js'
 import {listenPocketPanel} from './ui-server.js'
-import type {LocalStreamStatus,PanelWifiNetwork,PanelWifiPicker,SavedWifiMeta} from './panel-types.js'
+import type {LocalStreamStatus,PanelWifiNetwork,PanelWifiPicker,ReconnectProfile,SavedWifiMeta} from './panel-types.js'
 
 export type ConsolePlatformOptions = PlatformConfig
 export type Candidate = {id:string;name:string;rssi:number|null}
@@ -29,10 +29,14 @@ interface DebugLeaseStore {
 }
 interface SavedWifiStore {
   readonly filePath: string
+  readonly reconnectFilePath?: string
   loadMeta(): Promise<SavedWifiMeta | null>
   save(ssid: string, password: string, signal?: AbortSignal): Promise<SavedWifiMeta>
   readPassword(ssid: string, signal?: AbortSignal): Promise<string>
   clear(): Promise<void>
+  loadReconnectProfile?(expectedSsid: string): Promise<ReconnectProfile | null>
+  saveReconnectProfile?(ssid: string, profile: Omit<ReconnectProfile, 'ssidHash'>): Promise<ReconnectProfile>
+  clearReconnectProfile?(): Promise<void>
 }
 export interface WifiRollback { cameraSsid:string; restoreSsid:string; interface:string }
 export interface ConsoleIO {
@@ -50,6 +54,8 @@ export interface ConsoleIO {
   wifiPassword?(ssid:string,signal:AbortSignal,options?:{onOutcome?:(info:{ok:boolean;cancelled?:boolean;exitCode?:number;timedOut?:boolean})=>void}):Promise<string>
   joinCameraWifi?(helperPath:string,ssid:string,password:string,signal:AbortSignal,options:{onPrepared:(plan:WifiRollback)=>void;onOutcome?:(info:Record<string,unknown>)=>void}):Promise<{localAddress:string;interface:string;method:string;joinMs:number;dhcpMs:number}>
   restoreWifi?(helperPath:string,options:WifiRollback,signal?:AbortSignal):Promise<{ok:boolean;method:string;ms:number}>
+  /** Return a stable opaque device fingerprint for a scanned candidate ID without exposing raw BLE MACs. */
+  deviceKey?(deviceId:string):string | null
   discover(path:string,signal:AbortSignal,onCandidate?:(row:Candidate)=>void):Promise<Candidate[]>
   launch(path:string,choice:Parameters<typeof launchDesktopBridge>[1],signal:AbortSignal):Promise<Lease>
   listen:typeof listenPocketPanel

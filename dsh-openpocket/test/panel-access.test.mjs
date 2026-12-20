@@ -121,9 +121,9 @@ test('state, events and privileged operations use distinct main, paired and debu
       assert.equal(state.connection.capabilities.debugAccess,false)
       delete state.connection.capabilities.debugAccess
     }
-    assert.doesNotMatch(JSON.stringify(state),/synthetic-known-network|private-folder|unlisted-fixture-field|synthetic-stream-url|leaseFile|expiresAt|ttlMinutes|savedWifi|debugAccess|localStream|private-caption|hasCard/)
+    assert.doesNotMatch(JSON.stringify(state),/synthetic-known-network|private-folder|unlisted-fixture-field|synthetic-stream-url|leaseFile|expiresAt|ttlMinutes|savedWifi|reconnectProfile|reconnectNotice|debugAccess|localStream|private-caption|hasCard/)
     assert.equal((await handle(request('card'))).status,403)
-    const denied=['wifi-networks','saved-wifi','debug-access','local-stream','diagnostics/clear']
+    const denied=['wifi-networks','saved-wifi','reconnect','debug-access','local-stream','diagnostics/clear']
     if(audience==='paired')denied.push('diagnostics')
     else denied.push('connect','interfaces','scan')
     for(const route of denied){

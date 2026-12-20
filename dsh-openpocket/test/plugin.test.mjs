@@ -18,13 +18,14 @@ const frame = {
   attachment: { attachmentId: 'fixture', mediaType: 'image/jpeg', width: 16, height: 16, bytes: 12 },
 }
 
-test('Cordis activation registers twelve semantic tools with no bridge', async () => {
+test('Cordis activation registers fourteen semantic tools with no bridge', async () => {
   assert.deepEqual(inject, ['tools'])
   const tools = load()
   assert.deepEqual([...tools.keys()].sort(), [
-    'pocket_camera_control', 'pocket_compare_frames', 'pocket_gimbal_path', 'pocket_gimbal_settings', 'pocket_look',
-    'pocket_move_gimbal', 'pocket_privacy_pause', 'pocket_recenter', 'pocket_status',
-    'pocket_stop_gimbal', 'pocket_track_subject', 'pocket_zoom',
+    'pocket_camera_control', 'pocket_compare_frames', 'pocket_diagnostics', 'pocket_gimbal_path',
+    'pocket_gimbal_settings', 'pocket_look', 'pocket_move_gimbal', 'pocket_privacy_pause',
+    'pocket_recenter', 'pocket_reconnect', 'pocket_status', 'pocket_stop_gimbal',
+    'pocket_track_subject', 'pocket_zoom',
   ])
   const status = await tools.get('pocket_status').execute({}, { signal })
   assert.equal(status.attitude, null)
@@ -32,6 +33,17 @@ test('Cordis activation registers twelve semantic tools with no bridge', async (
   assert.equal(status.rtmp, 'stopped')
   assert.equal(status.steerCurve, 'progressive')
   assert.equal(status.privacyPaused, false)
+  assert.equal(status.watching, false)
+  assert.equal(status.connectionStage, 'idle')
+  assert.equal(status.panelOpen, false)
+  const diag = await tools.get('pocket_diagnostics').execute({}, { signal })
+  assert.equal(typeof diag.version, 'string')
+  assert.equal(Object.hasOwn(diag, 'pid'), false)
+  assert.equal(Array.isArray(diag.entries), true)
+  const rec = await tools.get('pocket_reconnect').execute({}, { signal })
+  assert.equal(rec.connected, false)
+  assert.equal(rec.code, 'RECONNECT_UNAVAILABLE')
+  assert.match(rec.message, /\/pocket/)
   for (const [name, args] of [
     ['pocket_look', {}],
     ['pocket_zoom', { x: 0.1, y: 0.1, width: 0.5, height: 0.5 }],
@@ -300,9 +312,13 @@ test('apply optionally registers static systemPrompt section with Pocket 3 form 
     'pocket_status', 'pocket_look', 'pocket_zoom', 'pocket_compare_frames', 'pocket_privacy_pause',
     'pocket_move_gimbal', 'pocket_stop_gimbal', 'pocket_gimbal_path', 'pocket_recenter',
     'pocket_gimbal_settings', 'pocket_camera_control', 'pocket_track_subject',
+    'pocket_reconnect', 'pocket_diagnostics',
   ]) {
     assert.match(p1, new RegExp(toolName))
   }
+  assert.match(p1, /\/pocket/)
+  assert.match(p1, /OpenPocket/)
+  assert.match(p1, /单条记录/)
   // Key tool schema clarity checks from live model feedback.
   const trackDesc = tools.get('pocket_track_subject').description
   assert.doesNotMatch(trackDesc, /02\/89|02\/A6|02\/A5/)
@@ -318,4 +334,66 @@ test('apply optionally registers static systemPrompt section with Pocket 3 form 
   assert.match(moveProps.velocity_yaw_dps.description, /Mode 3 velocity/)
   const wpProps = tools.get('pocket_gimbal_path').parameters.properties.waypoints.items.properties
   assert.ok(wpProps.yaw_relative_deg.description && wpProps.pitch_deg.description && wpProps.dwell_ms.description)
+})
+
+test('pocket_diagnostics filters entries cleanly and pocket_reconnect handles live/hook states', async () => {
+  const tools = new Map()
+  let streaming = false
+  let reconnectCalls = 0
+  registerTools(
+    { tools: { register: t => tools.set(t.name, t) } },
+    () => streaming ? {
+      epoch: 'e-live',
+      status: () => ({
+        ble: 'connected', rtmp: 'streaming', control: 'sta', activeInputs: ['camera_mic'],
+        dsh: 'registered', modelLink: 'online', model: 'image', attitude: null,
+        batteryPercent: 88, temperatureC: 36, overheat: false, watching: true,
+      }),
+      look: async () => { throw Error('unused') },
+      move: async () => { throw Error('unused') },
+      recenter: async () => { throw Error('unused') },
+    } : undefined,
+    {
+      connectionStatus: () => ({
+        stage: streaming ? 'connected' : 'error',
+        panelOpen: true,
+        reconnectAvailable: true,
+        lastError: streaming ? null : { stage: 'ble-connect', code: 'BLE_DISCONNECTED', message: '相机蓝牙连接已断开。' },
+      }),
+      diagnostics: ({ limit, level, category }) => ({
+        version: '1.0.0', buildTag: 'testbuild', startedAt: '2026-12-19T00:00:00Z', helperReady: true,
+        totalCount: 3, returnedCount: 1,
+        entries: [{ seq: 3, at: '2026-12-19T00:00:02Z', level: level ?? 'error', category: category ?? 'ble', event: 'link.lost', fields: { limit } }],
+      }),
+      async reconnect(_id, s) {
+        s.throwIfAborted()
+        reconnectCalls++
+        streaming = true
+        return { connected: true, stage: 'connected', message: 'ok' }
+      },
+    },
+  )
+  const before = await tools.get('pocket_status').execute({}, { signal })
+  assert.equal(before.connectionStage, 'error')
+  assert.equal(before.panelOpen, true)
+  assert.equal(before.reconnectAvailable, true)
+  assert.equal(before.lastError.code, 'BLE_DISCONNECTED')
+  assert.equal(before.watching, false)
+
+  const diag = await tools.get('pocket_diagnostics').execute({ limit: 10, level: 'error', category: 'ble' }, { signal })
+  assert.equal(diag.entries[0].fields.limit, 10)
+  await assert.rejects(tools.get('pocket_diagnostics').execute({ limit: 0 }, { signal }), /limit/)
+  await assert.rejects(tools.get('pocket_diagnostics').execute({ level: 'debug' }, { signal }), /level/)
+  await assert.rejects(tools.get('pocket_diagnostics').execute({ category: 'bogus' }, { signal }), /category/)
+
+  const r1 = await tools.get('pocket_reconnect').execute({}, { signal })
+  assert.equal(r1.connected, true)
+  assert.equal(reconnectCalls, 1)
+  assert.equal(r1.status.watching, true)
+  assert.equal(r1.status.connectionStage, 'connected')
+
+  const r2 = await tools.get('pocket_reconnect').execute({}, { signal })
+  assert.equal(r2.connected, true)
+  assert.equal(r2.alreadyConnected, true)
+  assert.equal(reconnectCalls, 1)
 })

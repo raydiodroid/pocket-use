@@ -33,8 +33,10 @@ archive/
 dsh-openpocket/*.tgz
 debug-session.json
 saved-wifi.json
+reconnect-profile.json
 openpocket-diag*.jsonl
 .saved-wifi.key
 .saved-wifi-key.*.tmp
 .saved-wifi.*.tmp
+.reconnect-profile.*.tmp
 .debug-session.*.tmp

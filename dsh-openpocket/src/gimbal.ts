@@ -45,20 +45,68 @@ const failures = {
   drift: 'New movement after settling',
 } as const
 
+type MotionPose = { atMs: number; yawRelativeDeg: number; pitchDeg: number; rollDeg: number }
+export interface MotionReceipt {
+  outcome: 'partial'
+  code: 'drift'
+  movementApplied: true | null
+  settledOnce: true
+  frameStatus: 'unconfirmed'
+  retryMotion: false
+  reason: 'resetting' | 'outside_target' | 'pose_changed'
+  atSettle: MotionPose
+  lastObserved: MotionPose
+  guidance: string
+}
+
 export class GimbalFault extends Error {
   readonly code: keyof typeof failures
   readonly status?: number
   readonly limitDetail?: GimbalLimitDetail
+  readonly motionReceipt?: MotionReceipt
   constructor(
     code: keyof typeof failures,
     status?: number,
-    detail?: { message?: string; limitDetail?: GimbalLimitDetail },
+    detail?: { message?: string; limitDetail?: GimbalLimitDetail; motionReceipt?: MotionReceipt },
   ) {
     super(detail?.message ?? failures[code])
     this.code = code
     if (typeof status === 'number' && Number.isInteger(status) && status >= 0 && status <= 255) this.status = status
     if (detail?.limitDetail) this.limitDetail = detail.limitDetail
+    if (detail?.motionReceipt) this.motionReceipt = detail.motionReceipt
   }
+}
+
+export interface MotionContext {
+  origin: Pose
+  requested?: { yawDeg: number; pitchDeg: number; rollDeg: number }
+  acknowledged?: boolean
+}
+
+// Report evidence from this operation only. An ACK, a later status lookup or
+// a target inside the no-op tolerance alone cannot prove physical movement.
+export function driftFault(ctx: MotionContext | undefined, settled: Pose, next: Pose, outsideTarget = false) {
+  if (!ctx?.requested) return new GimbalFault('drift')
+  const { origin, requested: req } = ctx
+  const distance = Math.hypot(req.yawDeg, req.pitchDeg, req.rollDeg)
+  const forward = distance > 0 ? (
+    yawDeltaWithinTravel(settled.yawRelativeDeg, origin.yawRelativeDeg) * req.yawDeg +
+    (levelPitchDeg(settled) - levelPitchDeg(origin)) * req.pitchDeg +
+    angleDifference(settled.rollDeg, origin.rollDeg) * req.rollDeg
+  ) / distance : 0
+  const observed = !!ctx.acknowledged && forward > motionLimits.jitterDeg + 1e-9
+  const sample = (p: Pose): MotionPose => ({
+    atMs: p.atMs, yawRelativeDeg: round1(normalizeYawTravel(p.yawRelativeDeg)),
+    pitchDeg: levelPitchDeg(p), rollDeg: round1(p.rollDeg),
+  })
+  const guidance = (observed ? 'Movement observed.' : 'Movement not independently confirmed.') +
+    ' Pose changed after settling. No verified image. Do not repeat the motion. Check pocket_status and use pocket_look once stable.'
+  return new GimbalFault('drift', undefined, { motionReceipt: {
+    outcome: 'partial', code: 'drift', movementApplied: observed ? true : null,
+    settledOnce: true, frameStatus: 'unconfirmed', retryMotion: false,
+    reason: next.resetting ? 'resetting' : outsideTarget ? 'outside_target' : 'pose_changed',
+    atSettle: sample(settled), lastObserved: sample(next), guidance,
+  } })
 }
 
 export function makeLimitFault(
@@ -143,7 +191,7 @@ export function manualFailure(error: unknown, command: Motion, route: 'sta'|'ble
     case 'rejected': return channel+' '+operation+' 被相机拒绝'+(error.status === undefined ? '' : '（状态 0x'+error.status.toString(16).padStart(2,'0')+'）')+'。'+retry
     case 'malformed': return channel+' '+operation+' 应答格式无法确认。'+retry
     case 'settle': return channel+' '+operation+' 已收到成功 ACK，等候 04/05 确认转稳超时。请核对实际姿态。'
-    case 'drift': return '云台转稳后姿态再次变化。请等机身稳定后重试。'
+    case 'drift': return '云台曾转稳，随后姿态又发生变化。请先核对姿态，待稳定后重新取景，勿直接重复移动。'
   }
 }
 

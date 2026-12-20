@@ -1,6 +1,7 @@
 import type { BleLink, CropRegion, HardwareBridge, InputMode, MediaListener, PcmChunk, UiAction, VideoFrame } from './bridge.js'
 import { appPresenceFrame, openDatalink, repeatAppPresence } from './datalink.js'
 import { createDiagnosticLog } from './diagnostic-log.js'
+import type { DiagnosticLevel } from './diagnostic-log.js'
 import { ObservationGate } from './observation.js'
 import type { WatchOptions } from './observation.js'
 import { createCordisConversation } from './cordis-session.js'
@@ -630,6 +631,24 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
   }
   return {
     panel, diagnostics,
+    readDiagnostics(options: { limit?: number; level?: DiagnosticLevel; category?: string } = {}) {
+      const snap = diagnostics.snapshot()
+      const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 25)))
+      const filtered = snap.entries.filter(entry =>
+        (!options.level || entry.level === options.level) &&
+        (!options.category || entry.category === options.category),
+      )
+      const tail = filtered.slice(-limit)
+      return {
+        version: snap.runtime.version,
+        buildTag: snap.runtime.buildTag,
+        startedAt: snap.runtime.startedAt,
+        ...(snap.runtime.helperReady !== undefined ? { helperReady: snap.runtime.helperReady } : {}),
+        totalCount: snap.count,
+        returnedCount: tail.length,
+        entries: tail,
+      }
+    },
     startOnBridge:(opts:StartOptions,platform:HostPlatform,hooks:ConnectionHooks)=>activate(opts,opts,platform,hooks),
     start:(opts:StartOptions)=>activate(opts,opts),
     // The caller has already witnessed both media tracks when handing over a live session.

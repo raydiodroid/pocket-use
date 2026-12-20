@@ -126,8 +126,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   const session = {
     epoch, status: (): Status => {
       const state = raw.status()
-      return active ? { ...state, activeInputs: view.activeInputs } : { ...state, ble: 'disconnected', rtmp: 'stopped', control: 'none',
-        attitude: null, activeInputs: [], batteryPercent: null, batteryCharging: null, temperatureC: null, overheat: null }
+      return active ? { ...state, activeInputs: view.activeInputs, watching } : { ...state, ble: 'disconnected', rtmp: 'stopped', control: 'none',
+        attitude: null, activeInputs: [], watching: false, batteryPercent: null, batteryCharging: null, temperatureC: null, overheat: null }
     },
     look: (v: 'stable'|'recent', s: AbortSignal) => raw.look(v, AbortSignal.any([s, abort.signal])),
     zoom: (r: CropRegion, s: AbortSignal) => raw.zoom!(r, AbortSignal.any([s, abort.signal])),

@@ -1,13 +1,15 @@
 import {allowsConnection} from './capabilities.js'
 import type {createPocketHost, HostPlatform} from './host.js'
 import {readCameraApCredentials} from './livestream.js'
+import {reconnectProfileSummary} from './panel-project.js'
+import {privateAddress} from './panel-validate.js'
 import {validateStreamConfig} from './stream-config.js'
 import {resolveConsoleIO} from './platform.js'
 import type {Candidate, ConsolePlatformOptions, InjectedConsoleIO, Lease, WifiRollback} from './platform.js'
 import {StartupError, startupFailure} from './startup-diagnostics.js'
 import type {DiagnosticCode} from './startup-diagnostics.js'
 import {untilAbort} from './transaction.js'
-import type {DebugAccessStatus,PanelConnectInput,PanelProgress,SavedWifiMeta} from './panel-types.js'
+import type {DebugAccessStatus,PanelConnectInput,PanelProgress,ReconnectProfile,SavedWifiMeta} from './panel-types.js'
 import type {listenPocketPanel} from './ui-server.js'
 
 type Host = ReturnType<typeof createPocketHost>
@@ -68,14 +70,20 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
   if (debugStore) panel.setDebugAccess(debugStatus())
   const savedWifiStore = capabilities.wifiStore ? io.createSavedWifiStore?.(path) : undefined
   let savedWifiMeta: SavedWifiMeta | null = null
+  let reconnectProfile: ReconnectProfile | null = null
   if (savedWifiStore) {
     savedWifiMeta = await savedWifiStore.loadMeta().catch(() => null)
     panel.setSavedWifi(savedWifiMeta)
+    if (savedWifiMeta && !savedWifiMeta.legacy && savedWifiMeta.ssid) {
+      reconnectProfile = await savedWifiStore.loadReconnectProfile?.(savedWifiMeta.ssid).catch(() => null) ?? null
+    }
+    panel.setReconnectProfile(reconnectProfileSummary(reconnectProfile))
   }
   diagnostics.record('info', 'runtime', 'console.ready', {localConsole:!!options.localConsole})
   let scan:{abort:AbortController; done:Promise<Candidate[]>}|undefined
   let closed=false
   let candidates=new Set<string>()
+  let candidateNames=new Map<string, string>()
   type Owner={work:AbortController; io:AbortController; lease?:Lease; start?:Promise<void>; release?:Promise<void>; stopping:boolean; switchedWifi?:WifiRollback}
   let current:Owner|undefined
   let stopping:Promise<void>|undefined
@@ -143,6 +151,9 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
     const restoreSsid = input.restoreSsid ?? ''
     const useSavedWifi = networkMode === 'sta' && input.useSavedWifi === true
     const rememberWifi = networkMode === 'sta' && input.rememberWifi === true
+    const savedProfileSsid = networkMode === 'sta' ? input.ssid : ''
+    const savedDeviceKey = io.deviceKey?.(input.deviceId) ?? input.deviceId
+    const savedDeviceName = candidateNames.get(input.deviceId) ?? 'Pocket 3'
     const pwdSource = networkMode === 'ap' ? 'none' : useSavedWifi ? 'saved' : input.useKeychainPassword === true ? 'keychain' : 'manual'
     let receiverAddress = input.localAddress
     diagnostics.record('info', 'session', 'connect.start', {
@@ -296,6 +307,37 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
           diagnostics.record('warn', 'wifi', 'wifi.saved_store', { ok: false })
         }
       }
+      // Retain only the single latest STA profile bound to the OS-vault saved Wi-Fi record.
+      // Never persist Wi-Fi SSID/password, AP mode, autoSwitchWifi, or multi-device history.
+      if (networkMode === 'sta' && savedWifiStore && savedDeviceKey && savedProfileSsid &&
+          (rememberWifi || useSavedWifi) && savedWifiMeta && !savedWifiMeta.legacy &&
+          savedWifiMeta.ssid === savedProfileSsid) {
+        try {
+          const savedProfile = await savedWifiStore.saveReconnectProfile?.(savedProfileSsid, {
+            deviceKey: savedDeviceKey,
+            deviceName: savedDeviceName,
+            localAddress: receiverAddress,
+            resolution: input.resolution,
+            ...(input.bitrateKbps !== undefined ? { bitrateKbps: input.bitrateKbps } : {}),
+            ...(input.fps !== undefined ? { fps: input.fps } : {}),
+            ...(input.bitrateAdaptive !== undefined ? { bitrateAdaptive: input.bitrateAdaptive } : {}),
+            ...(input.copy2Sd !== undefined ? { copy2Sd: input.copy2Sd } : {}),
+            controlRoute: input.controlRoute,
+            ...(input.publisher ? { publisher: input.publisher } : {}),
+            ...(effectiveMaxDelayMs !== undefined ? { maximumDelayMs: effectiveMaxDelayMs } : {}),
+            savedAt: new Date().toISOString(),
+          })
+          if (savedProfile) {
+            reconnectProfile = savedProfile
+            if (!closed) panel.setReconnectProfile(reconnectProfileSummary(reconnectProfile))
+            diagnostics.record('info', 'session', 'reconnect.profile_saved', {
+              resolution: savedProfile.resolution, controlRoute: savedProfile.controlRoute,
+            })
+          }
+        } catch {
+          diagnostics.record('warn', 'session', 'reconnect.profile_save_failed')
+        }
+      }
       diagnostics.record('info', 'session', 'connect.done', {ms:Math.round(performance.now()-connectStart)})
     } catch (error) {
       const failure = startupFailure(error,signal.aborted?'START_CANCELLED':fallback)
@@ -329,6 +371,7 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
       if(closed || scan || current || stopping)throw Error('Console busy')
       const abort=new AbortController()
       candidates.clear()
+      candidateNames.clear()
       const scanStart = performance.now()
       diagnostics.record('info', 'ble', 'scan.start')
       const done=Promise.resolve().then(async()=>{
@@ -337,10 +380,12 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
           const rows=await io.discover(path,abort.signal,row => {
             if (abort.signal.aborted) return
             candidates.add(row.id)
+            candidateNames.set(row.id, row.name)
             panel.reportScanCandidate(row)
           })
           abort.signal.throwIfAborted()
           candidates=new Set(rows.map(row=>row.id))
+          candidateNames=new Map(rows.map(row=>[row.id, row.name]))
           diagnostics.record('info', 'ble', 'scan.done', {count:rows.length, ms:Math.round(performance.now()-scanStart)})
           return rows
         } catch (error) {
@@ -377,6 +422,120 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
       })
       return owner.start
     },
+    async reconnect(opts = {}) {
+      const source = opts.source === 'agent' ? 'agent' : 'panel'
+      const callerSignal = opts.signal
+      callerSignal?.throwIfAborted()
+      if (!capabilities.bridgeReady) throw new StartupError('HELPER_START')
+      if (!capabilities.wifiStore || !savedWifiStore) throw new StartupError('RECONNECT_UNAVAILABLE')
+      if (closed) throw new StartupError('START_CANCELLED')
+      if (current || scan || stopping) throw new StartupError('RECONNECT_BUSY')
+      // Security invariants for controlled reconnect (shared by panel one-click button and pocket_reconnect):
+      // 1. STA-only: NEVER allow AP mode or autoSwitchWifi (must never disrupt DSH's active host network).
+      // 2. Single latest record only: never accept arbitrary SSID/password/deviceId or retain multi-device history;
+      //    connecting a new camera or new Wi-Fi always requires explicit operator entry in the panel.
+      // 3. Exact deviceKey binding: BLE 07/47 sends OS-vault Wi-Fi credentials to the selected peripheral, so
+      //    reconnect strictly matches the previously bound opaque deviceKey and never matches by name or picks first.
+      if (!savedWifiMeta || savedWifiMeta.legacy || !savedWifiMeta.ssid) {
+        throw new StartupError('RECONNECT_UNAVAILABLE')
+      }
+      const profile = reconnectProfile ?? await savedWifiStore.loadReconnectProfile?.(savedWifiMeta.ssid).catch(() => null) ?? null
+      if (!profile) throw new StartupError('RECONNECT_UNAVAILABLE')
+      reconnectProfile = profile
+
+      if (capabilities.wifiPicker && io.wifiNetworks) {
+        try {
+          const wifiRaw = callerSignal ? await untilAbort(io.wifiNetworks(), callerSignal) : await io.wifiNetworks()
+          const networks = Array.isArray(wifiRaw) ? wifiRaw : wifiRaw?.networks ?? []
+          const currentWifi = networks.find(n => n.current && typeof n.ssid === 'string' && n.ssid.length > 0)
+          if (currentWifi && currentWifi.ssid !== savedWifiMeta.ssid) {
+            diagnostics.record('warn', 'wifi', 'reconnect.wifi_mismatch', { source })
+            throw new StartupError('RECONNECT_WIFI_CHANGED')
+          }
+        } catch (error) {
+          if (error instanceof StartupError) throw error
+          if (callerSignal?.aborted) throw new StartupError('START_CANCELLED')
+        }
+      }
+
+      const liveIfaces = io.interfaces().filter(row => privateAddress(row.address))
+      let localAddress: string | undefined
+      if (profile.localAddress && liveIfaces.some(row => row.address === profile.localAddress)) {
+        localAddress = profile.localAddress
+      } else if (liveIfaces.length === 1) {
+        localAddress = liveIfaces[0].address
+      } else {
+        diagnostics.record('warn', 'wifi', 'reconnect.interface_unavailable', { source, count: liveIfaces.length })
+        throw new StartupError('RECONNECT_INTERFACE_UNAVAILABLE')
+      }
+
+      const owner: Owner = { work: new AbortController(), io: new AbortController(), stopping: false }
+      const onCallerAbort = () => owner.work.abort()
+      if (callerSignal) {
+        if (callerSignal.aborted) throw new StartupError('START_CANCELLED')
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+      }
+      panel.setWifiRestoreWarning(false)
+      panel.setWifiSaveWarning(false)
+      current = owner
+      diagnostics.record('info', 'session', 'reconnect.start', {
+        source, resolution: profile.resolution, controlRoute: profile.controlRoute,
+      })
+
+      owner.start = Promise.resolve().then(async () => {
+        owner.work.signal.throwIfAborted()
+        const scanStart = performance.now()
+        let rows: Candidate[]
+        try {
+          rows = await io.discover(path, owner.work.signal)
+        } catch (error) {
+          const failure = startupFailure(error, owner.work.signal.aborted ? 'START_CANCELLED' : 'BLE_UNAVAILABLE')
+          diagnostics.record('warn', 'ble', 'reconnect.scan_error', { source, code: failure.code, ms: Math.round(performance.now() - scanStart) })
+          throw failure
+        }
+        owner.work.signal.throwIfAborted()
+        const matched = rows.find(row => (io.deviceKey?.(row.id) ?? row.id) === profile.deviceKey)
+        if (!matched) {
+          diagnostics.record('warn', 'ble', 'reconnect.device_not_found', {
+            source, found: rows.length, ms: Math.round(performance.now() - scanStart),
+          })
+          throw new StartupError('RECONNECT_DEVICE_NOT_FOUND')
+        }
+        candidates = new Set(rows.map(row => row.id))
+        candidateNames = new Map(rows.map(row => [row.id, row.name]))
+        diagnostics.record('info', 'ble', 'reconnect.device_matched', { source, ms: Math.round(performance.now() - scanStart) })
+
+        const staInput: PanelConnectInput = {
+          deviceId: matched.id,
+          localAddress,
+          networkMode: 'sta',
+          autoSwitchWifi: false,
+          ssid: savedWifiMeta.ssid,
+          password: '',
+          useSavedWifi: true,
+          rememberWifi: false,
+          resolution: profile.resolution,
+          ...(profile.bitrateKbps !== undefined ? { bitrateKbps: profile.bitrateKbps } : {}),
+          ...(profile.fps !== undefined ? { fps: profile.fps } : {}),
+          ...(profile.bitrateAdaptive !== undefined ? { bitrateAdaptive: profile.bitrateAdaptive } : {}),
+          ...(profile.copy2Sd !== undefined ? { copy2Sd: profile.copy2Sd } : {}),
+          controlRoute: profile.controlRoute,
+          ...(profile.publisher && profile.publisher !== localAddress ? { publisher: profile.publisher } : {}),
+          requireNewPairing: false,
+          maximumDelayMs: profile.maximumDelayMs ?? 600,
+        }
+        if (!allowsConnection(capabilities, staInput)) throw new StartupError('RECONNECT_UNAVAILABLE')
+        if (!staInput.publisher) panel.beginAutoPublisher(localAddress)
+        panel.setProgress('connecting')
+        return start(owner, staInput)
+      }).catch(async error => {
+        await release(owner).catch(() => {})
+        throw error
+      }).finally(() => {
+        callerSignal?.removeEventListener('abort', onCallerAbort)
+      })
+      return owner.start
+    },
     stop,
     ...(avBridge ? {
       getLocalStream: () => avBridge.status(),
@@ -390,10 +549,15 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
     } : {}),
     ...(savedWifiStore ? {
       getSavedWifi: () => savedWifiMeta,
+      getReconnectProfile: () => reconnectProfileSummary(reconnectProfile),
       async clearSavedWifi() {
         await savedWifiStore.clear()
         savedWifiMeta = null
-        if (!closed) panel.setSavedWifi(null)
+        reconnectProfile = null
+        if (!closed) {
+          panel.setSavedWifi(null)
+          panel.setReconnectProfile(null)
+        }
         diagnostics.record('info', 'wifi', 'wifi.saved_clear')
       },
     } : {}),

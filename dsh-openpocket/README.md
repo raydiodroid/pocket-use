@@ -16,7 +16,7 @@
 
 源码用户先在当前目录执行 `node build.mjs`。MCP 的 `pocket_console` 链接在本次服务期间可重复使用，请勿分享。
 
-在对话中输入 `/pocket`，或在原生右侧栏 Guide 点击 **OpenPocket** 卡片启动面板；关闭标签或 `/pocket close` 自动释放会话。也可直接运行 `node bin/openpocket-console.mjs` 启动独立本机控制台，或运行 `node bin/openpocket-mcp.mjs` 启动零依赖标准 stdio MCP Server（向 Antigravity / Codex / Claude Code / Cursor 暴露全部 12 个 `pocket_*` 工具与 `pocket_console`）。完整仓库中的操作说明见 `docs/platforms/macos.md`。安装包不含 Mac 助手和仓库文档。
+在对话中输入 `/pocket`，或在原生右侧栏 Guide 点击 **OpenPocket** 卡片启动面板；关闭标签或 `/pocket close` 自动释放会话。也可直接运行 `node bin/openpocket-console.mjs` 启动独立本机控制台，或运行 `node bin/openpocket-mcp.mjs` 启动零依赖标准 stdio MCP Server（向 Antigravity / Codex / Claude Code / Cursor 暴露全部 14 个 `pocket_*` 工具与 `pocket_console`）。完整仓库中的操作说明见 `docs/platforms/macos.md`。安装包不含 Mac 助手和仓库文档。
 
 ## Windows 桌面 DSH
 
@@ -45,13 +45,15 @@ node --test test/*.test.mjs
 
 在 STA 模式下，码率菜单的第一项为「自适应」，固定目标精简为 6 档真机实测可稳跑满帧的档位（`1 / 1.5 / 2 / 3 / 4 / 6 Mbps`）。切换分辨率时，480p、720p 和 1080p 的工作台建议值分别为 `1.5`、`3` 和 `4 Mbps`，默认 `720p · 30 fps · 3 Mbps`。底层协议 API 仍支持程序指定 `1000–20000 kbps`，但 5 GHz STA 真机实测吞吐上限约 `10.5 Mbps`、`8 Mbps` 及以上可能掉帧，因此不再在界面菜单暴露。AP 直连时工作台不发送 RTMP 码率、帧率和录卡选项。
 
-## 注册的 12 个 AI 工具
+## 注册的 14 个 AI 工具
 
 `pocket_status.canConfirmPostMotionFrame` 为 `false` 时，`pocket_move_gimbal` 会在移动前拒绝请求。手动控制与预览仍可用。需要移动后取景或主动观察时，请标定接收延迟上界并重新连接。
 
 | 工具名 | 能力说明 |
 |---|---|
-| `pocket_status` | 读取链路状态（BLE/RTMP/STA）、电量、温度、SD 剩余容量、云台姿态/模式、`limitAxes`/`gimbalLimits`、预设机位、智能跟随与隐私暂停状态。 |
+| `pocket_status` | 读取链路状态（BLE/RTMP/STA）、电量、温度、SD 剩余容量、云台姿态/模式、`limitAxes`/`gimbalLimits`、预设机位、智能跟随、隐私暂停、只读主动观察状态（`watching`）与连接阶段/最近错误。 |
+| `pocket_reconnect` | 受控 STA 重连上次成功连接的单台 Pocket 3（复用系统凭据库已保存的单条 Wi-Fi，严禁 AP 切网，触发时在面板显示状态提示条且不泄露 URL）。新设备或新 Wi-Fi 需在面板重新输入。 |
+| `pocket_diagnostics` | 只读查看尾部脱敏运行诊断日志（阶段、错误码、耗时与各链路事件），未连接时同样可用。 |
 | `pocket_look` | 获取最新清晰帧（`stable`）或近期变化序列（`recent`）。 |
 | `pocket_zoom` | 对最新画面的归一化 ROI 局部放大裁剪，便于读清文字与细节。 |
 | `pocket_compare_frames` | 曝光补偿 `16×9` 亮度网格变化检测，只返回纯 JSON 变化指标与热点 ROI（不吐原图，大幅节省 VLM Token）。 |
@@ -64,11 +66,25 @@ node --test test/*.test.mjs
 | `pocket_camera_control` | 调节或只读回读相机参数。**纯 RTMP 直播态实测生效**：变焦 `1.0–4.0×`（20–80mm 等效焦距）、对焦（AF-C/AF-S）、产品展示、曝光（AE/M + 手动快门/ISO）、EV、ISO 上限、AE 锁、白平衡、抗频闪、`sync_params=true`、录卡（`record_start`/`record_stop`）。**ActiveTrack 6.0 锁定期间互斥（报 `0xe3`，先停跟随即可用）**：`exposure_mode="manual"`、`focus_mode="single"`、`product_showcase=true`。**仅非直播态支持**：`action="photo"`（直播报 `0xd9`）、`med_tele`、`hlg/dlog_m`、`photo_countdown`、`photo_ratio`。 |
 | `pocket_track_subject` | 控制机身原生 ActiveTrack 6.0 目标锁定（`start`）、取消（`stop`）与状态查询（`status`）。 |
 
+### 移动与回帧的回执
+
+`pocket_move_gimbal` 正常完成时仍返回转稳后的图像或视觉说明。若已确认过一次落稳，取景期间又出现姿态变化、离开目标范围或复位，工具返回一份不含图片的文字回执。DSH 和 MCP 均应先判断 `outcome`。MCP 的 `isError=false` 只表示工具已返回回执，不能据此说明目标保持成功。
+
+| 字段 | 含义 |
+|---|---|
+| `outcome="partial"`、`code="drift"` | 取景前姿态发生变化，原本等待的帧失去有效性 |
+| `movementApplied=true` | 本次收到运动指令成功应答，且首次落稳时沿请求方向的净位移超过抖动容差。不能保证当前仍停在目标 |
+| `movementApplied=null` | 证据不足。例如初始位置已经处于容差内，未发出运动指令。不能推断未发生运动 |
+| `atSettle` 与 `lastObserved` | 首次落稳与触发保护时的姿态。时间来自同一会话时钟，角度为度。后者并非实时读数 |
+| `frameStatus="unconfirmed"`、`retryMotion=false` | 未返回已验证图像。禁止为补图直接重发移动，尤其是相对转角和速度扫拍 |
+
+用 `pocket_status` 核对新姿态，待稳定后按需调用 `pocket_look(view="stable")`。旧版单行错误 `New movement after settling` 也应按此流程处理。该提示本身不能证明另一条运动命令抢占了控制权。限位、堵转、过期、取消和无有效链路等仍走原错误流程。低层会话仍拒绝失效的取景结果，通过 `GimbalFault.motionReceipt` 携带运动证据。
+
 ## 自定义宿主接入
 
 1. 宿主提供 `ctx.tools`、`ctx.attachments`、DSH 主会话服务并注入 `ctx.openpocketPlatform`（包含 `ble`、`rtmp`、`audioOut`、`display`、`lifecycle` 五原语及 `acceptsImages`、`resolveCredential`）。
 2. 插件配置支持 `controlRoute`（`sta` 或 `ble`）、`input`（`camera_mic` / `user_mic` / `both`）、`profile`（`480p` / `720p` / `1080p`，可选 `fps: 25 | 30`、`bitrateKbps: 1000..20000`）。工作台和机身麦电平固定使用 Pocket 3 音频，宿主可通过 `input` 和 `setInputMode` 独立选流。音频处理不内置语音识别逻辑，通过 `SpeechProvider` 与 `openpocket/audio-input` 事件留出接口。
-3. 单次连接凭据默认只在内存中使用。macOS 与 iOS 用户可勾选「记住此次 Wi-Fi」将网络名称和密码保存到系统钥匙串。若检测到旧版文件，请先清除旧记录并重新输入。没有系统存储能力时不会改用文件保存。
+3. 单次连接凭据默认只在内存中使用。macOS 与 iOS 用户可勾选「记住此次 Wi-Fi」将最近一次网络名称和密码保存到系统钥匙串。macOS 上如果之前记住过 Wi-Fi、后来又更新或重编了本机连接程序，系统可能会再问一次钥匙串授权，点「始终允许」或重输一次密码保存后就不会再弹（平时正常使用和纯插件更新不会弹窗）。若检测到旧版文件，请先清除旧记录并重新输入。没有系统存储能力时不会改用文件保存。
 4. 未注入语音提供方也可以使用 `start` 和 `attach`。如需转写或播报，可在运行中调用 `setSpeechProvider`。宿主可在 `saveImage(input, {signal})` 中响应取消并中止尚未完成的附件写入。
 5. 默认 Cordis 补丁允许共享相机。面板转交后，原会话仍接收主动观察。工具只可恢复本会话发起的暂停，人工暂停要由操作者在面板恢复。
 

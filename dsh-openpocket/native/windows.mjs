@@ -2,7 +2,7 @@
 import {spawn,execFile} from 'node:child_process'
 import {isAbsolute,win32} from 'node:path'
 import {stat} from 'node:fs/promises'
-import {randomUUID} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {StringDecoder} from 'node:string_decoder'
 import {checkEdgeCall} from '../lib/edge-policy.js'
 import {bridgeClockWindow} from '../lib/remote-bridge.js'
@@ -50,11 +50,11 @@ export async function windowsWifiPicker(paths,run=execFile) {
 
 // This helper owns one OpenPocket record, entirely separate from Windows WLAN profiles.
 // Older bridge bundles can still connect with a manually entered password.
-export async function windowsSavedWifiStore(paths, inspect=stat, run=execFile) {
+export async function windowsSavedWifiStore(paths, inspect=stat, run=execFile, baseDir) {
   if(!paths)return
   const file=win32.join(win32.dirname(paths.worker),'win_saved_wifi.py')
   try { if(!(await inspect(file)).isFile())return } catch { return }
-  return createSavedWifiStore(undefined,(request,signal)=>new Promise((resolve,reject)=>{
+  return createSavedWifiStore(baseDir,(request,signal)=>new Promise((resolve,reject)=>{
     const fail=()=>reject(new Error('Wi-Fi credential operation unavailable'))
     const child=run(paths.python,['-I','-B',file,'--private-saved-wifi'],
       {windowsHide:true,encoding:'utf8',timeout:5000,maxBuffer:4096,signal},(err,out)=>{
@@ -82,6 +82,10 @@ export function windowsConsoleIO(paths, {list=listWindowsPocketCameras,launch=la
     defaultHelper,selectHelper:defaultHelper,
     ...(wifiPicker ? {wifiNetworks:()=>wifi(tools)} : {}),
     ...(wifiStore ? {createSavedWifiStore:()=>savedWifiStore} : {}),
+    deviceKey(deviceId) {
+      const address=devices.get(deviceId)
+      return address ? createHash('sha256').update('openpocket-win-ble-v1\0'+address,'utf8').digest('hex') : null
+    },
     async discover(_path,signal) {
       devices.clear()
       signal.throwIfAborted()

@@ -6,7 +6,8 @@ import { platformConfig } from './platform-config.js'
 import { bindPocketCommands } from './pocket-command.js'
 import type { ConsoleContext } from './pocket-command.js'
 import { registerSystemPrompt, registerTools } from './agent-tools.js'
-import type { PromptContext, ToolRegistry } from './agent-tools.js'
+import type { PromptContext, ToolHostHooks, ToolRegistry } from './agent-tools.js'
+import { publicDiagnostic, StartupError } from './startup-diagnostics.js'
 import type { PocketSession } from './types.js'
 
 export const name = 'dsh-openpocket'
@@ -51,7 +52,44 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
       ctx.on!('agent/disposed', fn)} : {}),
     emit: (event, payload) => ctx.emit?.(event, payload),
   }, config)
-  registerTools(ctx, id => host.session(id))
+  const consoleBinding = bindPocketCommands(ctx, host, platformConfig(config))
+  const hooks: ToolHostHooks = {
+    connectionStatus: () => host.panel.connectionStatus(),
+    diagnostics: opts => host.readDiagnostics(opts),
+    async reconnect(agentId, signal) {
+      signal.throwIfAborted()
+      try {
+        if (!host.panel.connectionStatus().panelOpen) {
+          const opened = await consoleBinding.ensureSessionPanel(agentId, signal)
+          if (!opened) throw new StartupError('RECONNECT_UNAVAILABLE')
+        }
+        await host.panel.triggerReconnect('agent', signal)
+        return {
+          connected: host.session(agentId)?.status().rtmp === 'streaming',
+          stage: 'connected',
+          message: '已通过受控 STA 模式重连上次保存的 Pocket 3（未切换本机网络），可以开始查看画面或操控云台。',
+        }
+      } catch (error) {
+        if (signal.aborted) throw error
+        if ((error as { code?: string })?.code === 'openpocket/busy') {
+          return {
+            connected: false,
+            stage: 'reconnect',
+            code: 'RECONNECT_BUSY',
+            message: '控制台正由另一个会话占用，请先关闭原会话的 OpenPocket 标签或运行 /pocket close。',
+          }
+        }
+        const pub = publicDiagnostic(error, 'START_FAILED')
+        return {
+          connected: false,
+          stage: pub.stage,
+          code: pub.code,
+          message: pub.message + ' 如需连接新设备或切换新 Wi-Fi，请在对话输入 /pocket 或点击右侧栏 OpenPocket 卡片打开面板重新配置。',
+        }
+      }
+    },
+  }
+  registerTools(ctx, id => host.session(id), hooks)
   registerSystemPrompt(ctx)
   const rawLogger = optional('logger' as keyof HostContext) as Context['logger'] | undefined
   const logger = typeof rawLogger === 'function' ? rawLogger(name) : rawLogger
@@ -62,7 +100,6 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
     else if (entry.level === 'warn') logger.warn?.(line)
     else logger.info?.(line)
   }) : undefined
-  const consoleBinding = bindPocketCommands(ctx, host, platformConfig(config))
   ctx.provide?.('openpocket', host)
   const dispose = async () => {
     offLog?.()
@@ -76,10 +113,11 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
 // ---- Plugin, agent tools and domain types
 export { registerTools, buildOpenPocketSystemPrompt } from './agent-tools.js'
 export type {
-  AbsoluteGimbalTarget, CameraControlInput, CameraParamsSnapshot, ControlCommandResult, FrameCompareInput,
-  FrameCompareResult, GimbalPathInput, GimbalPathResult, GimbalSettingsInput, GimbalWaypoint, MoveGimbalOptions,
-  Observation, ObservationAttitude, PocketSession, PresetPose, PresetSlot, PrivacyPauseResult, Status,
-  StopGimbalInput, StopGimbalResult, TrackingState, TrackSubjectInput, VelocityGimbalInput,
+  AbsoluteGimbalTarget, CameraControlInput, CameraParamsSnapshot, ControlCommandResult, DiagnosticsResult,
+  DiagnosticSummaryEntry, FrameCompareInput, FrameCompareResult, GimbalPathInput, GimbalPathResult,
+  GimbalSettingsInput, GimbalWaypoint, MoveGimbalOptions, Observation, ObservationAttitude, PocketSession,
+  PresetPose, PresetSlot, PrivacyPauseResult, ReconnectResult, Status, StopGimbalInput, StopGimbalResult,
+  TrackingState, TrackSubjectInput, VelocityGimbalInput,
 } from './types.js'
 export { version, buildId } from './release.js'
 

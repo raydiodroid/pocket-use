@@ -657,4 +657,152 @@ test('opt-in Wi-Fi uses only a system vault, round-trips UTF-8/quotes, reconnect
   assert.equal(await store.loadMeta(), null)
   await assert.rejects(stat(store.filePath), { code: 'ENOENT' })
   await assert.rejects(stat(store.keyPath), { code: 'ENOENT' })
+  await assert.rejects(stat(store.reconnectFilePath), { code: 'ENOENT' })
+})
+
+test('controlled STA reconnect matches only the single bound deviceKey, blocks Wi-Fi/NIC mismatches, and never stores SSID/password on disk', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'openpocket-reconnect-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = fakeSavedWifiStore(dir)
+  const secretSsid = 'DeskRouter-5G'
+  const secretPass = 'VaultOnly#2026'
+  const spoofedId = '00000000-0000-4000-8000-000000000099'
+
+  let discovered = [{ id: deviceId, name: 'OsmoPocket3', rssi: -45 }]
+  let currentWifi = [{ ssid: secretSsid, current: true, saved: true }]
+  let ifaces = [{ name: 'en0', address: '192.168.50.10' }]
+  let scanCount = 0
+  let readPassCount = 0
+  const startedDevices = []
+  const observedNotices = []
+
+  const origReadPassword = store.readPassword.bind(store)
+  store.readPassword = (...args) => { readPassCount++; return origReadPassword(...args) }
+
+  const host = createPocketHost({})
+  const panel = host.panel
+  host.startOnBridge = async device => {
+    startedDevices.push({
+      deviceId: device.deviceId, networkMode: device.networkMode,
+      ssid: device.ssid, password: device.password, receiver: device.receiver,
+      resolution: device.resolution,
+    })
+    const st = await (await panel.handleLoopback(new Request(origin + '/api/state'))).json()
+    if (st.reconnectNotice) observedNotices.push(st.reconnectNotice)
+  }
+
+  const consolePanel = await createPocketConsole(host, { sessionId: 'reconnect-test', localConsole: true }, {
+    defaultHelper: () => '/synthetic/helper',
+    createSavedWifiStore: () => store,
+    interfaces: () => ifaces,
+    wifiNetworks: async () => ({ networks: currentWifi, security: 'wpa2', currentHidden: false }),
+    discover: async () => { scanCount++; return discovered },
+    launch: async () => ({ bridge: {}, async close() {} }),
+    listen: async () => ({ url: `${origin}/p/${'c'.repeat(64)}/`, close: async () => {} }),
+  })
+  t.after(async () => { await consolePanel.close(); await host.dispose() })
+
+  const post = (route, body) => panel.handleLoopback(new Request(origin + '/api/' + route, {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'X-OpenPocket-Action': '1' },
+    body: JSON.stringify(body),
+  }))
+  const getState = async () => (await panel.handleLoopback(new Request(origin + '/api/state'))).json()
+
+  // Before any remembered STA connection, reconnect fails closed with RECONNECT_UNAVAILABLE.
+  let st = await getState()
+  assert.equal(st.reconnectProfile, null)
+  assert.equal(panel.connectionStatus().reconnectAvailable, false)
+  const beforeSave = await post('reconnect', { generation: st.connection.generation })
+  assert.equal(beforeSave.status, 503)
+  assert.equal((await beforeSave.json()).code, 'RECONNECT_UNAVAILABLE')
+
+  // First manual STA connect with rememberWifi=true saves single non-secret reconnect profile.
+  st = await getState()
+  const scan = await (await post('scan', { generation: st.connection.generation })).json()
+  const first = await post('connect', {
+    generation: scan.generation, scanGeneration: scan.scanGeneration, deviceId,
+    localAddress: '192.168.50.10', ssid: secretSsid, password: secretPass, rememberWifi: true,
+    resolution: '720p', controlRoute: 'sta', requireNewPairing: false,
+  })
+  assert.equal(first.status, 204)
+  const diskText = await readFile(store.reconnectFilePath, 'utf8')
+  assert.equal(diskText.includes(secretSsid), false)
+  assert.equal(diskText.includes(secretPass), false)
+  assert.equal(diskText.includes(deviceId), true)
+
+  st = await getState()
+  assert.equal(st.reconnectProfile.deviceName, 'OsmoPocket3')
+  assert.equal(st.reconnectProfile.resolution, '720p')
+  assert.equal(panel.connectionStatus().reconnectAvailable, true)
+  assert.equal((await post('stop', {})).status, 204)
+
+  // 1. Panel one-click reconnect succeeds via STA + OS vault and shows panel notice.
+  st = await getState()
+  const panelReconnect = await post('reconnect', { generation: st.connection.generation })
+  assert.equal(panelReconnect.status, 204)
+  assert.equal(startedDevices.at(-1).deviceId, deviceId)
+  assert.equal(startedDevices.at(-1).networkMode, 'sta')
+  assert.equal(startedDevices.at(-1).password, secretPass)
+  assert.match(observedNotices.at(-1), /一键重连/)
+  assert.equal((await getState()).reconnectNotice, undefined)
+  assert.equal((await post('stop', {})).status, 204)
+
+  // 2. Agent-initiated reconnect surfaces explicit AI banner and connects cleanly.
+  await panel.triggerReconnect('agent')
+  assert.match(observedNotices.at(-1), /AI 正在重连/)
+  assert.equal((await getState()).reconnectNotice, undefined)
+  assert.equal((await post('stop', {})).status, 204)
+
+  // 3. Spoofed BLE peripheral with identical name but different deviceKey is rejected before reading password!
+  const readsBeforeSpoof = readPassCount
+  discovered = [{ id: spoofedId, name: 'OsmoPocket3', rssi: -30 }]
+  await assert.rejects(panel.triggerReconnect('agent'), err => err.code === 'RECONNECT_DEVICE_NOT_FOUND')
+  assert.equal(readPassCount, readsBeforeSpoof)
+  assert.equal(panel.connectionStatus().lastError.code, 'RECONNECT_DEVICE_NOT_FOUND')
+
+  // 4. Switched host Wi-Fi is rejected before scanning or reading password!
+  const scansBeforeWifi = scanCount
+  discovered = [{ id: deviceId, name: 'OsmoPocket3', rssi: -45 }]
+  currentWifi = [{ ssid: 'CoffeeShop-5G', current: true, saved: true }]
+  await assert.rejects(panel.triggerReconnect('agent'), err => err.code === 'RECONNECT_WIFI_CHANGED')
+  assert.equal(scanCount, scansBeforeWifi)
+  assert.equal(readPassCount, readsBeforeSpoof)
+
+  // 5. Disappeared saved IP with multiple ambiguous NICs is rejected cleanly.
+  currentWifi = [{ ssid: secretSsid, current: true, saved: true }]
+  ifaces = [{ name: 'en0', address: '192.168.60.10' }, { name: 'en1', address: '10.0.0.10' }]
+  await assert.rejects(panel.triggerReconnect('agent'), err => err.code === 'RECONNECT_INTERFACE_UNAVAILABLE')
+  assert.equal(readPassCount, readsBeforeSpoof)
+
+  // 6. Clearing saved Wi-Fi also deletes reconnect-profile.json and blocks reconnect.
+  const cleared = await post('saved-wifi', { action: 'clear' })
+  assert.equal(cleared.status, 200)
+  await assert.rejects(stat(store.reconnectFilePath), { code: 'ENOENT' })
+  assert.equal((await getState()).reconnectProfile, null)
+  assert.equal(panel.connectionStatus().reconnectAvailable, false)
+  await assert.rejects(panel.triggerReconnect('agent'), err => err.code === 'RECONNECT_UNAVAILABLE')
+
+  // 7. readDiagnostics omits PID and never leaks SSID/password.
+  const diag = host.readDiagnostics({ limit: 20 })
+  assert.equal(Object.hasOwn(diag, 'pid'), false)
+  assert.equal(JSON.stringify(diag).includes(secretSsid), false)
+  assert.equal(JSON.stringify(diag).includes(secretPass), false)
+})
+
+test('status.watching reflects runtime proactive watch toggles read-only', async t => {
+  const mock = mockBridge('watch-status')
+  const host = createPocketHost({
+    attachments: { async saveImage() { return { attachmentId: 'a1', mediaType: 'image/jpeg', bytes: 4, width: 16, height: 16 } } },
+    openpocketPlatform: { bridge: mock.bridge, acceptsImages: () => true, resolveCredential: () => new Headers() },
+  })
+  t.after(async () => { mock.lifecycle({ type: 'link', link: 'rtmp', connected: false }); await host.dispose() })
+  const link = await mock.bridge.ble.connect('fixture', AbortSignal.timeout(5000))
+  const media = await mock.bridge.rtmp.listen({}, AbortSignal.timeout(5000))
+  await host.attach({ sessionId: 'main', link, media, execute: true, confirmRisk: true })
+  assert.equal(host.session('main').status().watching, false)
+  host.setWatch(true)
+  assert.equal(host.session('main').status().watching, true)
+  host.setWatch(false)
+  assert.equal(host.session('main').status().watching, false)
 })

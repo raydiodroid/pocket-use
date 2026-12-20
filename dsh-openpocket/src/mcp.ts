@@ -1,5 +1,6 @@
 import { packBytes } from './native-port.js'
 import { buildOpenPocketSystemPrompt, registerTools } from './agent-tools.js'
+import type { ToolHostHooks } from './agent-tools.js'
 import type { Observation, PocketSession } from './types.js'
 import { validateWindowsPaths } from './platform-config.js'
 import type { WindowsPaths } from './platform-config.js'
@@ -41,6 +42,7 @@ export interface PocketMcpOptions {
   attachments?: MemoryAttachmentStore
   sessionId?: string
   getConsoleInfo?: () => McpConsoleInfo
+  hooks?: ToolHostHooks
   serverInfo?: { name: string; version: string }
   instructions?: string
 }
@@ -225,8 +227,8 @@ function defaultInstructions(): string {
     buildOpenPocketSystemPrompt(),
     '',
     '[OpenPocket MCP 接入说明]',
-    '- 如果 pocket_status 显示未连接（ble="disconnected" / rtmp="stopped"），先调用 pocket_console 获取本机浏览器控制台链接，请用户在浏览器中扫描并连接 Pocket 3（不要在终端轮询或伪造连接）。',
-    '- 隐私暂停开启后画面工具会被宿主拦截，如需操作者恢复请在控制台点击恢复。',
+    '- 未连接且无法 pocket_reconnect（首次/新设备/新 Wi-Fi）时，调 pocket_console 获取本机浏览器控制台链接请用户操作，勿在终端轮询。',
+    '- 操作者开启的隐私暂停需在控制台恢复；故障排障调 pocket_diagnostics。',
   ].join('\n')
 }
 
@@ -243,7 +245,7 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
         toolMap.set(tool.name, tool as unknown as RegisteredTool)
       },
     },
-  }, resolveSession)
+  }, resolveSession, options.hooks)
 
   toolMap.set('pocket_console', {
     name: 'pocket_console',

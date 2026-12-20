@@ -205,12 +205,50 @@ export interface Status {
   rotationSpeedDegPerSec?: number
   steerCurve?: GimbalSteerCurve
   privacyPaused?: boolean
+  /** Read-only indicator of whether host proactive visual watch is currently enabled. */
+  watching?: boolean
+  /** Workbench / console lifecycle stage (e.g. idle, scanning, connecting, pairing, connected, error). */
+  connectionStage?: string
+  /** Whether the local operator panel is currently open for this host. */
+  panelOpen?: boolean
+  /** Whether controlled STA reconnect has a valid saved single-device/Wi-Fi profile ready. */
+  reconnectAvailable?: boolean
+  /** Last sanitized public startup/connection error, if any. */
+  lastError?: { stage: string; code: string; message: string } | null
   rotationSpeedBounds?: {
     readonly minDegPerSec: number
     readonly maxDegPerSec: number
     readonly presets: Readonly<Record<GimbalRotationPreset, number>>
   }
   gimbalLimits?: typeof gimbalControlLimits
+}
+
+export interface ReconnectResult {
+  connected: boolean
+  alreadyConnected?: boolean
+  stage: string
+  code?: string
+  message: string
+  status: Status
+}
+
+export interface DiagnosticSummaryEntry {
+  seq: number
+  at: string
+  level: 'info' | 'warn' | 'error'
+  category: string
+  event: string
+  fields?: Readonly<Record<string, string | number | boolean>>
+}
+
+export interface DiagnosticsResult {
+  version: string
+  buildTag: string
+  startedAt: string
+  helperReady?: boolean
+  totalCount: number
+  returnedCount: number
+  entries: readonly DiagnosticSummaryEntry[]
 }
 
 /** DSH image attachment produced by the host from the selected JPEG. */

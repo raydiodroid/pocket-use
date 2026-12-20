@@ -15,7 +15,8 @@ import type { BatteryTelemetry, CameraStatusTelemetry, StorageTelemetry } from '
 import { untilAbort } from './transaction.js'
 import type { DiagnosticRecord } from './diagnostic-log.js'
 import { DumlStream } from './duml.js'
-import { angleDifference, GimbalFault, levelPitchDeg, makeLimitFault, motionPoseFault, MotionWitness, normalizeYawTravel, posesNear, yawDeltaWithinTravel } from './gimbal.js'
+import { angleDifference, driftFault, GimbalFault, levelPitchDeg, makeLimitFault, motionPoseFault, MotionWitness, normalizeYawTravel, posesNear, yawDeltaWithinTravel } from './gimbal.js'
+import type { MotionContext } from './gimbal.js'
 import type { Motion, Pose } from './gimbal.js'
 import type {
   AbsoluteGimbalTarget, CameraControlInput, CameraParamsSnapshot, ControlCommandResult, FrameCompareInput,
@@ -215,7 +216,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
   let retryBrake = false
   const brakes = new WeakMap<AbortController, Promise<BrakeResult>>()
   let activeInitialLimits = { yaw: false, pitch: false, roll: false, any: false }
-  let activeLimitCtx: { origin: Pose; requested?: { yawDeg: number; pitchDeg: number; rollDeg: number } } | undefined
+  let activeLimitCtx: MotionContext | undefined
   let softLimitAxes: GimbalLimitAxis[] = []
   let softLimitLatch: Partial<Record<'yaw' | 'pitch', { atDeg: number; dir: 1 | -1 }>> = {}
   const pendingControls = new Map<string, (reply: { status: number | undefined; payload: Uint8Array }) => void>()
@@ -907,7 +908,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     onPose = p => {
       if (p.atMs <= now) return
       if (positionAtSettle) {
-        if (p.resetting || !posesNear(positionAtSettle, p)) controller.abort(new GimbalFault('drift'))
+        if (p.resetting || !posesNear(positionAtSettle, p)) controller.abort(driftFault(activeLimitCtx, positionAtSettle, p))
       } else {
         try {
           candidate = witness.observe(p) ? p : undefined
@@ -931,6 +932,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
         return
       }
       accepted = true
+      if (activeLimitCtx) activeLimitCtx.acknowledged = true
       finishIfConfirmed()
     }
     port.trace?.({
@@ -1379,6 +1381,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
       await cancellable(new Promise<void>(r => setTimeout(r, 100)), combined)
       return false
     }
+    if (activeLimitCtx) activeLimitCtx.acknowledged = true
     const stepMs = target.durationTicks * 100
     // Blend intermediate chunks smoothly (slight overlap like manualSteer), use exact stepMs for
     // zero-dwell pass-through waypoints, and keep +110 ms settle margin only for final/dwelled stops.
@@ -1422,8 +1425,9 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
         issuedMotion = undefined
         // The image can arrive much later. Keep observing through the handoff.
         onPose = p => {
-          if (p.resetting || !posesNear(finalPose, p) || (atTarget && !atTarget(p))) {
-            active?.abort(new GimbalFault('drift'))
+          const outside = !!atTarget && !atTarget(p)
+          if (p.resetting || !posesNear(finalPose, p) || outside) {
+            active?.abort(driftFault(activeLimitCtx, finalPose, p, outside))
           }
         }
         resolve({ epoch, atMs: finalPose.atMs })
@@ -2420,6 +2424,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
               undefined, { message: '云台制动未获确认，请检查机身状态。' })
           }
           if (!accepted) throw new GimbalFault('busy', 0xd7, { message: '云台持续忙碌，未确认执行速度扫拍。' })
+          if (activeLimitCtx) activeLimitCtx.acknowledged = true
           const settled = await waitForPoseSettle(combined, 100)
           // A stable, stationary pose can also follow a silently ignored sweep.
           // Check net travel along the requested direction without assuming a

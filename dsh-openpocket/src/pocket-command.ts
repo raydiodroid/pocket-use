@@ -125,6 +125,8 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
   let owner: Owner | undefined
   const sidebar=createSidebarRelay()
   let removeConnection:(()=>Promise<void>)|undefined
+  let sidebarScope: CommandScope | undefined
+  let commandScope: CommandScope | undefined
   let removeWebRoute:(()=>void)|undefined
   interface WebReq extends AsyncIterable<Uint8Array> {
     url?: string
@@ -351,10 +353,29 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
     } catch { return {kind:'error',text:'无法打开本机控制台，请检查当前会话和插件状态。'} }
   }
 
+  async function resolveSessionAgent(id: string, signal: AbortSignal): Promise<Agent | undefined> {
+    const lookup = (key: string) => ctx.get ? ctx.get(key) : (ctx as Record<string, unknown>)[key]
+    const agents = lookup('agents') as {get(id:string):Agent|undefined}|undefined
+    const typert = lookup('typert') as {lookups:{get(kind:string):{resolve?(id:string):Promise<Agent>}|undefined}}|undefined
+    const sc = lookup('sessionController') as {resolveAgent?(id:string):Promise<{agent?:Agent}>}|undefined
+    const bounded=AbortSignal.any([signal,shutdown.signal,AbortSignal.timeout(10000)])
+    let agent = agents?.get(id)
+    if (!agent && typert?.lookups.get('agent')?.resolve) {
+      try { agent = await untilAbort(Promise.resolve(typert.lookups.get('agent')!.resolve!(id)), bounded) }
+      catch (err) { if (bounded.aborted) throw err }
+    }
+    if (!agent && sc?.resolveAgent) {
+      try { agent = (await untilAbort(Promise.resolve(sc.resolveAgent(id)), bounded))?.agent }
+      catch (err) { if (bounded.aborted) throw err }
+    }
+    return agent?.id === id ? agent : undefined
+  }
+
   function registerConnection(scope:CommandScope) {
     ensureWebRoute()
     const connection=scope.connection
     if(!connection)return
+    sidebarScope = scope
     const lifetime=new AbortController()
     const handler=sidebarHandler(sidebar,lifetime.signal,
       (id,signal)=>enqueue(async()=>{
@@ -362,20 +383,8 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
         if(owner && owner.id!==id && host.getSessionScope?.() !== 'shared') {
           throw Object.assign(Error('Another session is active'), { code: 'openpocket/busy' })
         }
-        const agents=ctx.get?.('agents') as {get(id:string):Agent|undefined}|undefined
-        const typert=ctx.get?.('typert') as {lookups:{get(kind:string):{resolve?(id:string):Promise<Agent>}|undefined}}|undefined
-        const sc=ctx.get?.('sessionController') as {resolveAgent?(id:string):Promise<{agent?:Agent}>}|undefined
-        const bounded=AbortSignal.any([signal,shutdown.signal,AbortSignal.timeout(10000)])
-        let agent = agents?.get(id)
-        if (!agent && typert?.lookups.get('agent')?.resolve) {
-          try { agent = await untilAbort(Promise.resolve(typert.lookups.get('agent')!.resolve!(id)), bounded) }
-          catch (err) { if (bounded.aborted) throw err }
-        }
-        if (!agent && sc?.resolveAgent) {
-          try { agent = (await untilAbort(Promise.resolve(sc.resolveAgent(id)), bounded))?.agent }
-          catch (err) { if (bounded.aborted) throw err }
-        }
-        if(agent?.id!==id)throw Error('Unknown session')
+        const agent = await resolveSessionAgent(id, signal)
+        if(!agent)throw Error('Unknown session')
         await ensurePanel(agent,signal,scope,true)
         return sidebar.current(id)!
       }),
@@ -389,6 +398,7 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
     const remove=async()=>{
       if(removed)return
       removed=true
+      if (sidebarScope === scope) sidebarScope = undefined
       // Settle outstanding watches before removing their authenticated carrier.
       const target=owner
       if(target && sidebar.current(target.id)?.action==='open')sidebar.publish(target.id)
@@ -405,6 +415,7 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
   }
 
   function register(scope: CommandScope) {
+    commandScope = scope
     scope.commands?.register({
       name: 'pocket', description: '打开当前会话的本机 OpenPocket 控制台，或关闭控制台。',
       input: {hint: '[close]'}, recordInput: false,
@@ -413,6 +424,7 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
       })),
     })
     scope.effect?.(() => async () => {
+      if (commandScope === scope) commandScope = undefined
       const target = owner
       if (target?.scope !== scope) return
       target.lifetime.abort()
@@ -429,6 +441,31 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
     }
   }
   return {
+    /** Ensure the local operator panel is open for visibility before agent-initiated reconnect.
+     *  Never returns or exposes the loopback capability URL to the caller or model context. */
+    ensureSessionPanel(agentId: string | undefined, signal: AbortSignal): Promise<boolean> {
+      return enqueue(async () => {
+        if (disposed || signal.aborted) return false
+        if (owner?.panel) {
+          if (agentId && owner.id !== agentId && host.getSessionScope?.() !== 'shared') {
+            throw Object.assign(Error('Another session is active'), { code: 'openpocket/busy' })
+          }
+          if (agentId && owner.id === agentId && sidebar.hasClient(agentId) && sidebar.current(agentId)?.action !== 'open') {
+            sidebar.publish(agentId, owner.panel.url)
+          }
+          return true
+        }
+        if (!support.supported || !agentId?.trim()) return false
+        const scope = sidebarScope ?? commandScope
+        if (!scope) return false
+        const nativeTab = !!removeConnection || sidebar.hasClient(agentId)
+        if (!nativeTab && !support.externalBrowser) return false
+        const agent = await resolveSessionAgent(agentId, signal)
+        if (!agent) return false
+        await ensurePanel(agent, signal, scope, nativeTab)
+        return !!owner?.panel
+      })
+    },
     dispose() {
       disposed = true
       shutdown.abort()

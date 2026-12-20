@@ -33,7 +33,7 @@ function setup(overrides = {}, deps = {}) {
     run: (who, rawInput = '', op = signal()) => command.handler({agent: who, rawInput, signal: op})}
 }
 
-test('Cordis registers twelve tools and the supported operator commands without device I/O', async () => {
+test('Cordis registers fourteen tools and the supported operator commands without device I/O', async () => {
   let command, register, disposed, host, systemPromptBound = false
   const tools = []
   apply({
@@ -47,7 +47,7 @@ test('Cordis registers twelve tools and the supported operator commands without 
     on(event, cb) { assert.equal(event, 'dispose'); disposed = cb },
   })
   assert.equal(systemPromptBound, true)
-  assert.equal(tools.length, 12)
+  assert.equal(tools.length, 14)
   assert.equal(host.session('sample'), undefined)
   if (['darwin','ios','win32'].includes(process.platform)) {
     register({commands: {register(c) { command = c }}})
@@ -210,7 +210,7 @@ test('Cordis strict property lookup uses ctx.get for optional services and await
     return target[prop]
   }})
   apply(ctx)
-  assert.equal(tools.length, 12)
+  assert.equal(tools.length, 14)
   if (['darwin','ios','win32'].includes(process.platform)) assert.equal(typeof commandRegistration, 'function')
   assert.ok(host.panel)
   await dispose()
@@ -402,4 +402,20 @@ test('Windows uses the authenticated sidebar and never passes its URL to a brows
   assert.deepEqual(h.counts(),[1,0,0])
   assert.equal((await h.run(who,'close')).kind,'success')
   assert.deepEqual(h.counts(),[1,0,1])
+})
+
+test('ensureSessionPanel opens the authenticated sidebar panel without leaking the loopback URL', async t => {
+  const who = agent('auto-panel')
+  const other = agent('other-session')
+  const agentsMap = new Map([[who.id, who], [other.id, other]])
+  const h = setup({
+    agents: { get: id => agentsMap.get(id) },
+    connection: { fetch: { register() { return async () => {} } } },
+  }, { mac: undefined, platform: 'win32', windowsPaths })
+  t.after(() => h.mac.dispose())
+  assert.deepEqual(h.counts(), [0, 0, 0])
+  const opened = await h.mac.ensureSessionPanel(who.id, signal())
+  assert.equal(opened, true)
+  assert.deepEqual(h.counts(), [1, 0, 0])
+  await assert.rejects(h.mac.ensureSessionPanel(other.id, signal()), { code: 'openpocket/busy' })
 })

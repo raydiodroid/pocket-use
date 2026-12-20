@@ -55,6 +55,11 @@ const codes = {
   STA_IDENTITY:['sta','STA UDP:9004 握手已完成，未取得匹配的 PP-101 型号回包，云台控制未启用。'],
   SESSION_START:['session','未能为当前会话启用控制或声源。'],
   START_CANCELLED:['startup','启动已中止。'],
+  RECONNECT_UNAVAILABLE:['reconnect','当前没有可用的已保存重连记录。连接新设备或切换新 Wi-Fi 后需在 OpenPocket 面板重新选择并输入信息；出于安全考虑，插件仅保留最近一次成功连接的单条记录，不会保存所有历史设备或 Wi-Fi 凭据。'],
+  RECONNECT_WIFI_CHANGED:['reconnect','当前主机连接的 Wi-Fi 与已保存网络不一致。切换新 Wi-Fi 后请在 OpenPocket 面板重新输入网络信息；出于安全考虑，插件不会保存所有历史 Wi-Fi 凭据，且不会自动切换宿主网络。'],
+  RECONNECT_DEVICE_NOT_FOUND:['reconnect','附近未扫描到上次绑定的 Pocket 3（可能已关机、超出蓝牙距离或更换了新设备）。请确认相机已开机；若连接新设备，请在 OpenPocket 面板重新扫描并连接（出于安全考虑，插件不会盲连未绑定的陌生蓝牙设备）。'],
+  RECONNECT_INTERFACE_UNAVAILABLE:['reconnect','上次使用的局域网接收地址已不可用且当前存在多块网卡，无法自动确定接收接口。请在 OpenPocket 面板确认接收网卡后连接。'],
+  RECONNECT_BUSY:['reconnect','控制台当前正在扫描、连接或停止中，请稍后再试。'],
 } as const
 export type DiagnosticCode = keyof typeof codes
 const reasons = {write:'写入未确认', timeout:'等待应答超时', shape:'应答格式未识别', status:'相机返回失败状态'} as const

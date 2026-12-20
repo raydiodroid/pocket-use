@@ -9,10 +9,10 @@ const captureModeText = {
   hyperlapse: '运动延时', panorama: '全景', motionlapse: '轨迹延时', livestream: '直播中', low_light: '低光',
 }
 let latest, connected = false, previousProfile
-let selected, scannedGeneration, previousStage, shownFailure, scanRequest, submitPending
+let selected, scannedGeneration, previousStage, shownFailure, scanRequest, submitPending, reconnectPending
 let localStreamBusy = false, deviceCtrlBusy = false, debugAccessBusy = false, savedWifiBusy = false
 let privacyBusy = false, controlSequence = 0, autoPublisher = ''
-let savedWifiMeta = null, savedWifiHydrated = false, userEditedSsid = false
+let savedWifiMeta = null, savedWifiHydrated = false, userEditedSsid = false, reconnectProfile = null
 let access = {}, lookupBlocked = false, switchBlocked = false
 const RATE_MIN = 5, RATE_MAX = 120, RATE_DEFAULT = 60
 let desiredRateDps = RATE_DEFAULT, rateDragging = false, lastSyncedRateEpoch = null
@@ -29,6 +29,7 @@ const presetPatrol = byId('preset-patrol'), cameraSyncBtn = byId('camera-sync-pa
 const btnAeLock = byId('btn-ae-lock'), btnShowcase = byId('btn-showcase')
 const joystickPad = byId('gimbal-joystick'), joystickThumb = byId('joystick-thumb'), joystickReadout = byId('joystick-readout')
 const bitrate = byId('stream-bitrate'), adaptiveTarget = byId('adaptive-target')
+const reconnectBanner = byId('reconnect-banner'), quickReconnect = byId('quick-reconnect')
 const suggestedRate = { '480p':'1500', '720p':'3000', '1080p':'4000' }
 for (const option of bitrate.querySelectorAll('optgroup option')) adaptiveTarget.append(option.cloneNode(true))
 function selectQuality(profile) {
@@ -135,9 +136,14 @@ function wizardPermissions(connection) {
   const scanPending = !!scanRequest?.waiting || connection?.stage === 'scanning'
   const canConnectDuringScan = connection?.stage === 'scanning' && !!selected && scannedGeneration === connection?.scanGeneration
   const mayConfigure = connected && access.ready && (inactive(connection.stage) || canConnectDuringScan)
-  const fieldsLocked = !mayConfigure || !!submitPending
-  byId('scan').disabled = !connected || !access.ready || !inactive(connection.stage) || scanPending || !!submitPending
+  const fieldsLocked = !mayConfigure || !!submitPending || !!reconnectPending
+  byId('scan').disabled = !connected || !access.ready || !inactive(connection.stage) || scanPending || !!submitPending || !!reconnectPending
   byId('pair').disabled = fieldsLocked || !selected || scannedGeneration !== connection?.scanGeneration
+  if (quickReconnect) {
+    const showQuick = access.local && access.wifiStore && !!reconnectProfile
+    quickReconnect.hidden = !showQuick
+    quickReconnect.disabled = !showQuick || !connected || !access.ready || !inactive(connection.stage) || scanPending || !!submitPending || !!reconnectPending
+  }
   for (const field of wizard.querySelectorAll('input,select')) field.disabled = fieldsLocked
   networkMode.disabled = fieldsLocked || !access.cameraAp
   if (!access.cameraAp) networkMode.value = 'sta'
@@ -940,12 +946,14 @@ function renderWifiHelp(currentHidden = false) {
   wifiHint.textContent = latest.audience === 'paired'
     ? '配对面板仅支持手动输入 Wi-Fi 名称和密码，不会读取宿主保存的网络。'
     : [
-        access.wifiPicker && (currentHidden
-          ? '系统未提供当前网络名称。列表仅显示已保存的网络，请核对热点名称的拼写和空格。'
-          : '可从列表中选择已知 Wi-Fi。'),
-        '可手动输入 Wi-Fi 名称和密码。',
-        canLookupWifi() && '勾选读取密码后，仅在点击「配对并起播」时向系统申请。',
-        (canLookupWifi() || access.wifiStore) && '已保存的密码不会回传网页。',
+        access.wifiPicker
+          ? (currentHidden
+              ? '未能从系统设置读取当前使用的网络名称，请从列表选择或手动输入。\n列表仅显示已保存的网络，可手动输入 Wi-Fi 名称和密码。'
+              : '可从列表中选择已知 Wi-Fi。\n列表仅显示已保存的网络，可手动输入 Wi-Fi 名称和密码。')
+          : '可手动输入 Wi-Fi 名称和密码。',
+        canLookupWifi() && (currentHidden
+          ? '勾选读取密码后，在点击「配对并起播」时将会向系统申请读取当前连接的网络信息。'
+          : '勾选读取密码后，在点击「配对并起播」时向系统申请当前使用的网络信息。'),
       ].filter(Boolean).join('')
 }
 
@@ -1087,6 +1095,7 @@ function renderConnection(state) {
   }
   // SSE can confirm completion even when the original POST response was lost.
   if (submitPending && generation > submitPending.generation && (inactive(stage) || stage === 'connected')) submitPending = false
+  if (reconnectPending && generation > reconnectPending.generation && (inactive(stage) || stage === 'connected')) reconnectPending = false
   updateAccess(state)
   const {capabilities} = state.connection
   const setupRequired = (state.audience === 'main' || state.audience === 'paired') &&
@@ -1114,6 +1123,18 @@ function renderConnection(state) {
   }
   renderLocalStream(state.localStream, access.local)
   renderSavedWifi(state.savedWifi)
+  reconnectProfile = access.local && access.wifiStore && state.reconnectProfile ? state.reconnectProfile : null
+  if (reconnectBanner) {
+    const noticeText = access.local && typeof state.reconnectNotice === 'string' ? state.reconnectNotice : ''
+    reconnectBanner.hidden = !noticeText
+    if (reconnectBanner.textContent !== noticeText) reconnectBanner.textContent = noticeText
+  }
+  if (quickReconnect && reconnectProfile) {
+    const ssidSuffix = savedWifiMeta && !savedWifiMeta.legacy && savedWifiMeta.ssid ? ` · ${savedWifiMeta.ssid}` : ''
+    const label = `一键重连（${reconnectProfile.deviceName} · ${reconnectProfile.resolution}）`
+    if (quickReconnect.textContent !== label) quickReconnect.textContent = label
+    quickReconnect.title = `仅 STA 受控重连上次保存的 ${reconnectProfile.deviceName}${ssidSuffix}（不切换本机网络；连接新设备或切换新 Wi-Fi 请在下方重新输入）`
+  }
   renderDebugAccess(state.debugAccess)
   renderRelease(state)
   renderDiagnosticsMeta(state.diagnostics)
@@ -1316,8 +1337,9 @@ function renderSavedWifi(meta) {
   byId('saved-wifi-row').hidden = !access.wifiStore
   const status = byId('saved-wifi-status')
   status.hidden = !access.wifiStore || savedWifiMeta?.legacy === true
-  status.textContent = status.hidden ? '' : (savedWifiMeta ? '已记住「' + savedWifiMeta.ssid + '」。下次连接该网络时密码可留空。' : '') +
-    '勾选后，起播成功时将网络名称和密码保存到系统凭据库。仅保留最近一次保存的网络。'
+  status.textContent = status.hidden
+    ? ''
+    : '仅保留最近一次使用的网络信息。\n更新插件后，系统可能会重新请求密码授权。输入密码并点击「始终允许」，或者清除现存 Wi-Fi 密码并重新输入即可。'
   if (byId('legacy-wifi-note')) byId('legacy-wifi-note').hidden = !savedWifiMeta?.legacy
   if (savedWifiMeta?.legacy) {
     if (rememberWifi) rememberWifi.checked = false
@@ -1665,6 +1687,29 @@ byId('connection-form').addEventListener('submit', async event => {
     else if (!shownFailure) wizardNotice.textContent = '控制台未收到启动结果，请检查本机面板连接。'
   }
   finally { if (submitPending === attempt) submitPending = false; permissions(); void syncState() }
+})
+
+quickReconnect?.addEventListener('click', async () => {
+  if (quickReconnect.disabled || !latest?.connection) return
+  const requestGeneration = latest.connection.generation
+  const attempt = { generation: requestGeneration }
+  reconnectPending = attempt
+  wizardNotice.textContent = ''
+  permissions()
+  try {
+    await localPost('reconnect', { generation: requestGeneration })
+  } catch (reply) {
+    if (reply?.status === 409 || reconnectPending !== attempt) return
+    const generation = reply?.status === 400 ? requestGeneration : requestGeneration + 1
+    const error = await readFailure(reply)
+    if (reconnectPending !== attempt || latest.connection.generation > generation || latest.connection.stage === 'stopping' || latest.connection.stage === 'connected') return
+    if (error) showFailure(error, generation)
+    else if (!shownFailure) wizardNotice.textContent = '控制台未收到重连结果，请检查本机面板连接。'
+  } finally {
+    if (reconnectPending === attempt) reconnectPending = false
+    permissions()
+    void syncState()
+  }
 })
 
 byId('stream-stop').addEventListener('click', async () => {

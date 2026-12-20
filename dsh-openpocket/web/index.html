@@ -22,6 +22,7 @@
     </div>
   </header>
   <p id="session-scope" class="hint" role="status" hidden></p>
+  <p id="reconnect-banner" class="publisher-check" role="status" hidden></p>
   <p id="publisher-status" class="hint" role="status" hidden></p>
   <p id="wifi-save-warning" class="publisher-check" role="alert" hidden>未能将 Wi-Fi 保存到系统凭据库。下次连接请手动输入。</p>
   <p id="wifi-restore-warning" class="publisher-check" role="alert" hidden>未确认本机已恢复原 Wi-Fi。请检查系统网络并手动连接。</p>
@@ -66,7 +67,8 @@
             <summary>热点与密码说明</summary>
             <div class="tips-body">
               <p id="wifi-hint" class="hint">可手动输入 Wi-Fi 名称和密码。</p>
-              <p id="iphone-hotspot-hint" class="hint"><span id="iphone-hotspot-action">使用 iPhone 热点时，请保持 iPhone 解锁，在「设置 → 个人热点」开启「允许其他人加入」和「最大兼容性」，停留在该页再点击「配对并起播」。</span>离开该页面约 90 秒后，即使本机仍连着热点，Pocket 3 也可能搜不到它。</p>
+              <p id="saved-wifi-reauth-hint" class="hint">当需要保存、读取 Wi-Fi 密码时，可能会弹出系统密码验证。如果不希望输入系统密码，可以清除已保存的Wi-Fi 名称和密码，重新手动输入一次。</p>
+              <p id="iphone-hotspot-hint" class="hint"><span id="iphone-hotspot-action">使用 iPhone 热点时，请保持 iPhone 解锁，在「设置 → 个人热点」开启「允许其他人加入」和「最大兼容性」，停留在该页面点击「配对并起播」。</span>离开该页面约 90 秒后， iPhone 将停止广播 SSID ，此时 Pocket 3 无法搜索并加入网络。</p>
             </div>
           </details>
         </div>
@@ -116,6 +118,7 @@
 
       <p class="hint">默认已填入实测延迟上界（600 ms）以直接支持 AI 移动取景与移动后看图；如需手动标定或禁用，可在高级选项调整或清空。</p>
       <div class="connect-row">
+        <button type="button" id="quick-reconnect" class="secondary" hidden disabled title="使用上次保存的单台 Pocket 3 与已保存 Wi-Fi 直接 STA 重连（不切换本机网络）">一键重连上次相机</button>
         <button type="submit" id="pair" class="primary" aria-describedby="iphone-hotspot-hint" disabled>配对并起播</button>
       </div>
       <p id="wizard-notice" role="status"></p>

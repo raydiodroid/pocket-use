@@ -336,7 +336,7 @@ for(const wifiPicker of [false,true]) test(`Wi-Fi storage ${wifiPicker?'with':'w
   assert.equal(firstPage.byId('saved-wifi-row').hidden,false)
   assert.equal(firstPage.byId('remember-wifi').disabled,false)
   assert.equal(firstPage.byId('clear-saved-wifi').disabled,true)
-  assert.match(firstPage.byId('saved-wifi-status').textContent,/起播成功.*网络名称和密码.*系统凭据库/)
+  assert.match(firstPage.byId('saved-wifi-status').textContent,/仅保留最近一次.*重新请求密码授权.*始终允许/s)
   assert.equal(firstPage.byId('wifi-lookup-row').hidden,true)
   const remember = firstPage.byId('remember-wifi')
   assert.equal(remember.checked, false)
@@ -407,14 +407,14 @@ test('web form loads networks and interfaces without scanning, selects or edits 
   assert.match(html,/id="publisher-status"[^>]*hidden/)
   assert.doesNotMatch(html,/id="confirm-publisher"|id="publisher-check"/)
   assert.match(action,/iPhone.*解锁.*「设置 → 个人热点」.*「配对并起播」/)
-  assert.match(html,/<p id="iphone-hotspot-hint"[^>]*>.*最大兼容性.*约 90 秒.*Pocket 3.*搜不到/)
+  assert.match(html,/<p id="iphone-hotspot-hint"[^>]*>.*最大兼容性.*约 90 秒.*Pocket 3.*无法搜索并加入网络/)
   assert.match(html,/<button[^>]*id="pair"[^>]*aria-describedby="iphone-hotspot-hint"/)
   assert.deepEqual(requests,['api/interfaces','api/wifi-networks']);assert.equal(count.scan,0)
   assert.equal(byId('local-address').value,'172.20.10.2')
   const picker=byId('wifi-select')
   assert.equal(picker.children[0].textContent,'fixture network')
   assert.equal(byId('wifi-security-warning').hidden,false)
-  assert.match(byId('wifi-hint').textContent,/仅显示已保存.*空格/)
+  assert.match(byId('wifi-hint').textContent,/未能从系统设置读取.*仅显示已保存/s)
   byId('wifi-password').value='unchanged'
   picker.value=picker.children[0].value;picker.fire('change')
   assert.equal(byId('ssid').value,picker.value);assert.equal(byId('wifi-password').value,'unchanged')
@@ -499,7 +499,7 @@ test('password lookup clears manual input, requests access only on pair, and per
   t.after(()=>panel.close())
   const {byId,html,refresh,requests,stream}=await openWizard(panel)
   assert.match(html,/id="use-keychain-password">起播时向系统申请读取 Wi-Fi 密码<\/label>/)
-  assert.match(byId('wifi-hint').textContent,/仅显示已保存.*可手动输入.*点击「配对并起播」.*不会回传网页/)
+  assert.match(byId('wifi-hint').textContent,/仅显示已保存.*可手动输入.*点击「配对并起播」.*向系统申请/)
   assert.equal(byId('wifi-lookup-row').hidden,false)
   const choice=byId('use-keychain-password'), password=byId('wifi-password'), picker=byId('wifi-select')
   assert.equal(choice.checked,false)
@@ -1193,7 +1193,7 @@ test('a picker-only bridge offers saved names but no lookup, persistence, AP or 
   assert.equal(byId('ssid').value,network.ssid)
   assert.equal(byId('wifi-password').value,'')
   assert.equal(byId('wifi-password').focused,true)
-  assert.match(byId('wifi-hint').textContent,/已知 Wi-Fi.*手动输入/)
+  assert.match(byId('wifi-hint').textContent,/已知 Wi-Fi.*手动输入/s)
   assert.equal(byId('network-mode').value,'sta')
   assert.equal(byId('network-mode').disabled,true)
   assert.equal(byId('ap-mode-option').hidden,true)
@@ -1586,4 +1586,50 @@ test('soft-boundary amber pill, joystick JSON fault preservation, merged rate+cu
   assert.equal(pad.dataset.dragging, 'true')
   pad.fire('pointerup', { pointerId: 11 })
   assert.equal(pad.dataset.dragging, 'false')
+})
+
+test('workbench renders one-click reconnect button and AI reconnect visibility banner only on local main panel', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'openpocket-gui-reconnect-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = fakeSavedWifiStore(dir)
+  await store.save('Home-5G', 'secret-pass')
+  await store.saveReconnectProfile('Home-5G', {
+    deviceKey: target, deviceName: 'OsmoPocket3', localAddress: '172.20.10.2',
+    resolution: '720p', controlRoute: 'sta', savedAt: new Date().toISOString(),
+  })
+
+  const calls = sideEffects()
+  const hold = Promise.withResolvers()
+  const panel = createPocketPanel()
+  t.after(() => panel.close())
+  panel.bindConnection(controller(calls, {
+    capabilities: { ...basicBridge, wifiStore: true },
+    getSavedWifi: () => ({ ssid: 'Home-5G', hasPassword: true, savedAt: new Date().toISOString() }),
+    getReconnectProfile: () => ({ deviceName: 'OsmoPocket3', resolution: '720p', controlRoute: 'sta', savedAt: new Date().toISOString() }),
+    async reconnect() { await hold.promise },
+  }))
+
+  const { byId, refresh } = await openWizard(panel)
+  const quick = byId('quick-reconnect')
+  const banner = byId('reconnect-banner')
+  assert.equal(quick.hidden, false)
+  assert.equal(quick.disabled, false)
+  assert.match(quick.textContent, /OsmoPocket3.*720p/)
+  assert.equal(banner.hidden, true)
+
+  const pending = quick.fire('click')
+  await new Promise(r => setImmediate(r))
+  await refresh()
+  assert.equal(banner.hidden, false)
+  assert.match(banner.textContent, /一键重连/)
+  assert.equal(quick.disabled, true)
+  hold.resolve()
+  await pending
+  await refresh()
+  assert.equal(banner.hidden, true)
+
+  // Paired audience never sees quick-reconnect or reconnect-banner.
+  const pairedPage = await openWizard({ handleLoopback: req => panel.handlePaired(req), handle: req => panel.handle(req) })
+  assert.equal(pairedPage.byId('quick-reconnect').hidden, true)
+  assert.equal(pairedPage.byId('reconnect-banner').hidden, true)
 })

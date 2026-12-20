@@ -6,10 +6,10 @@ OpenPocket 以跨平台纯 TypeScript / ESM 插件 [`dsh-openpocket`](../dsh-ope
 
 - **Pocket 3**：提供现场音视频、云台运动、姿态与状态遥测（`04/05`、`0D/02`、`02/80`、`02/DC`、`02/89`）及白名单相机控制；不包含机身自定义屏显或扬声器下行（见[硬件边界报告](research/USB_AND_DISPLAY_BOUNDARY.md)）。
 - **原生硬件桥（`bridges/`）**：仅处理 BLE GATT、本地 RTMP/AP 媒体接收与解码、STA UDP:9004 单播控制、本机音频输入输出、系统钥匙串/凭据存储与网络接口查询。
-- **跨平台插件（`dsh-openpocket/`）**：负责 DUML 编解码与命令白名单、配对/起停播状态机、云台安全限位与转稳校验、16×9 亮度差分、多路语音管线、12 个 AI 工具、MCP Server、Web 工作台及隐私暂停。
+- **跨平台插件（`dsh-openpocket/`）**：负责 DUML 编解码与命令白名单、配对/起停播与受控 STA 重连状态机、云台安全限位与转稳校验、16×9 亮度差分、多路语音管线、14 个 AI 工具、MCP Server、Web 工作台及隐私暂停。
 - **DSH 宿主与生态**：持有会话、人格、长期记忆、模型路由与外部工具。
 
-`dsh-openpocket/package.json` 声明 ESM 入口与 `dsh.bundle.patch`。`cordis.patch.yml` 用 `insert` 加载模块，`apply(ctx)` 通过 `ctx.tools.register` 注册 12 个工具。默认 `sessionScope: shared` 向同宿主多个会话共享设备（设为 `bound` 时仅限绑定主会话）。版本来自 `package.json`，`buildId` 由 `build.mjs` 根据交付内容稳定计算并写入 `lib/release.js`。
+`dsh-openpocket/package.json` 声明 ESM 入口与 `dsh.bundle.patch`。`cordis.patch.yml` 用 `insert` 加载模块，`apply(ctx)` 通过 `ctx.tools.register` 注册 14 个工具。默认 `sessionScope: shared` 向同宿主多个会话共享设备（设为 `bound` 时仅限绑定主会话）。版本来自 `package.json`，`buildId` 由 `build.mjs` 根据交付内容稳定计算并写入 `lib/release.js`。
 
 ## 插件分层（无环单向依赖）
 
@@ -17,7 +17,7 @@ OpenPocket 以跨平台纯 TypeScript / ESM 插件 [`dsh-openpocket`](../dsh-ope
 
 | 层次 | 模块 | 职责 |
 |---|---|---|
-| 入口与工具面 | [index.ts](../dsh-openpocket/src/index.ts)、[agent-tools.ts](../dsh-openpocket/src/agent-tools.ts)、[mcp.ts](../dsh-openpocket/src/mcp.ts)、[types.ts](../dsh-openpocket/src/types.ts) | Cordis 插件入口与公开导出、12 个 AI 工具 schema 与系统提示词、零依赖 stdio MCP Server、共享领域类型。 |
+| 入口与工具面 | [index.ts](../dsh-openpocket/src/index.ts)、[agent-tools.ts](../dsh-openpocket/src/agent-tools.ts)、[mcp.ts](../dsh-openpocket/src/mcp.ts)、[types.ts](../dsh-openpocket/src/types.ts) | Cordis 插件入口与公开导出、14 个 AI 工具 schema 与系统提示词、零依赖 stdio MCP Server、共享领域类型。 |
 | 宿主与会话 | [host.ts](../dsh-openpocket/src/host.ts)、[cordis-session.ts](../dsh-openpocket/src/cordis-session.ts)、[runtime.ts](../dsh-openpocket/src/runtime.ts)、[pocket-session.ts](../dsh-openpocket/src/pocket-session.ts) | `ctx.openpocket` 宿主服务、DSH 主会话唤醒与静默回收、媒体/语音/主动观察装配、设备会话与云台运动控制引擎。 |
 | 协议与感知 | [duml.ts](../dsh-openpocket/src/duml.ts)、[commands.ts](../dsh-openpocket/src/commands.ts)、[telemetry.ts](../dsh-openpocket/src/telemetry.ts)、[gimbal.ts](../dsh-openpocket/src/gimbal.ts)、[datalink.ts](../dsh-openpocket/src/datalink.ts)、[livestream.ts](../dsh-openpocket/src/livestream.ts)、[stream-config.ts](../dsh-openpocket/src/stream-config.ts)、[observation.ts](../dsh-openpocket/src/observation.ts)、[vision.ts](../dsh-openpocket/src/vision.ts)、[speech.ts](../dsh-openpocket/src/speech.ts) | DUML 编解码与白名单注册表、遥测与参数回读解析、云台数学与限位证人、STA Datalink、BLE 起停播状态机、纯推流配置校验、16×9 差分、选帧与多路语音管线。 |
 | 控制台与工作台 | [pocket-command.ts](../dsh-openpocket/src/pocket-command.ts)、[console.ts](../dsh-openpocket/src/console.ts)、[sidebar-rpc.ts](../dsh-openpocket/src/sidebar-rpc.ts)、[client.ts](../dsh-openpocket/src/client.ts)、[ui-server.ts](../dsh-openpocket/src/ui-server.ts)、[panel-types.ts](../dsh-openpocket/src/panel-types.ts)、[panel-project.ts](../dsh-openpocket/src/panel-project.ts)、[panel-validate.ts](../dsh-openpocket/src/panel-validate.ts)、[capabilities.ts](../dsh-openpocket/src/capabilities.ts) | `/pocket` 命令与 DSH 侧栏中继、统一发现/连接/清理控制器、HTTP/SSE/MJPEG 工作台服务、字段投影、参数校验与按能力/身份鉴权。 |

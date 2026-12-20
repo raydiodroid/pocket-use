@@ -80,6 +80,31 @@ export interface SavedWifiMeta {
   legacy?: boolean
 }
 
+/** Single-record STA reconnect metadata stored locally without Wi-Fi SSID/password or raw BLE MAC. */
+export interface ReconnectProfile {
+  deviceKey: string
+  deviceName: string
+  ssidHash: string
+  localAddress?: string
+  resolution: '480p' | '720p' | '1080p'
+  bitrateKbps?: number
+  fps?: 25 | 30
+  bitrateAdaptive?: boolean
+  copy2Sd?: boolean
+  controlRoute: 'ble' | 'sta'
+  publisher?: string
+  maximumDelayMs?: number
+  savedAt: string
+}
+
+/** Safe local-panel summary of the single saved STA reconnect target (never includes deviceKey or SSID hash). */
+export interface ReconnectProfileSummary {
+  deviceName: string
+  resolution: '480p' | '720p' | '1080p'
+  controlRoute: 'ble' | 'sta'
+  savedAt: string
+}
+
 export interface DebugAccessStatus {
   enabled: boolean
   expiresAt: string | null
@@ -93,6 +118,7 @@ export interface PanelConnectionController {
   wifiNetworks?(): Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
   scan(): Promise<readonly { id: string; name: string; rssi: number | null }[]>
   connect(input: PanelConnectInput): Promise<void>
+  reconnect?(options?: { source?: 'panel' | 'agent'; signal?: AbortSignal }): Promise<void>
   stop(): Promise<void>
   getLocalStream?(): LocalStreamStatus
   setLocalStream?(options: { enabled: boolean; port?: number }): Promise<LocalStreamStatus>
@@ -100,6 +126,7 @@ export interface PanelConnectionController {
   setDebugAccess?(options: { enabled: boolean; ttlMinutes?: number }): Promise<DebugAccessStatus>
   getSavedWifi?(): SavedWifiMeta | null
   clearSavedWifi?(): Promise<void>
+  getReconnectProfile?(): ReconnectProfileSummary | null
 }
 
 export type PanelProgress =
