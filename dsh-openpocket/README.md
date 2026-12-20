@@ -6,13 +6,13 @@
 
 ## 核对版本与构建号
 
-当前源码对应 **1.0.0 本地候选版**。版本号来自 [package.json](package.json)。仓库保留 `private: true`，本地打包不会发布到 npm。此前的相机实测与合成媒体验证都有各自的适用范围，本次构建仍需分平台验收。
+当前源码对应 **0.1.0 本地候选版**。版本号来自 [package.json](package.json)。仓库保留 `private: true`，本地打包不会发布到 npm。此前的相机实测与合成媒体验证都有各自的适用范围，本次构建仍需分平台验收。
 
 本机工作台和获授权的调试页会显示版本与 20 位十六进制构建号。诊断文本中的 `build`、模块导出的 `buildId` 和随发行件生成的 `release.json` 应一致。宿主可从 `dsh-openpocket/release` 导入 `version` 和 `buildId`。构建号取自插件交付内容的 SHA-256 摘要，原生桥源码包需分别核对完整校验值。
 
 ## Mac 控制台与安装
 
-在 OpenPocket 仓库根目录运行 `sh bridges/apple/macos/build-mac-helper.sh --build-only` 编译 Apple 原生助手（默认路径 `~/.local/share/openpocket/bin/openpocket-mac`）。在官方 Mac DSH 的插件管理页导入核验过的 `dsh-openpocket-1.0.0.tgz` 并启用。
+在 OpenPocket 仓库根目录运行 `sh bridges/apple/macos/build-mac-helper.sh --build-only` 编译 Apple 原生助手（默认路径 `~/.local/share/openpocket/bin/openpocket-mac`）。在官方 Mac DSH 的插件管理页导入核验过的 `dsh-openpocket-0.1.0.tgz` 并启用。
 
 源码用户先在当前目录执行 `node build.mjs`。MCP 的 `pocket_console` 链接在本次服务期间可重复使用，请勿分享。
 
@@ -20,7 +20,7 @@
 
 ## Windows 桌面 DSH
 
-导入同一 tgz 后，用 `/pocket` 或 Guide 卡片打开侧栏。设备接入还需完整解压 `WindowsOpenPocketBridge-1.0.0-src.zip` 并用 Windows SDK 编译 `OpenPocketBLE.exe`。按源码包中的 `bridges/windows/README.md` 配置 `windowsPaths`，提供 Python、worker.py、WinRT 助手和 FFmpeg 的本机绝对路径。缺少关键桥文件时仍可打开面板，扫描和连接保持关闭。
+导入同一 tgz 后，用 `/pocket` 或 Guide 卡片打开侧栏。若尚未安装原生桥，解压 `WindowsOpenPocketBridge-0.1.0-src.zip`，在解压目录运行 `bridges\windows\build-win-helper.cmd`。插件会自动查找 `openpocket-win.exe`，自定义位置可通过 `helperPath` 指定。沿用旧版 Python 和 FFmpeg 桥时，按源码包中的 `bridges/windows/README.md` 配置 `windowsPaths`。缺少关键桥文件时仍可打开面板，扫描和连接保持关闭。
 
 插件与 Windows 桥须配套更新。Windows 使用 STA 模式。本机可选择已保存的 Wi-Fi 名称，也可手填。首次需要手动输入密码，插件不会读取 Windows 保存的 WLAN 密码。勾选「记住此次 Wi-Fi」后，起播成功时保存到 Windows 凭据管理器。点击「清除已保存的 Wi-Fi」即可移除该记录。相机推流 IPv4 留空时工作台自动校验并回填本次推流来源，也可手填固定地址。
 
@@ -106,6 +106,6 @@ async function openWebPanel(ctx) {
 
 - [pocket-command.ts](src/pocket-command.ts) 管理 DSH 命令和侧栏会话，[console.ts](src/console.ts) 统一执行连接、隐私控制与清理流程。[platform.ts](src/platform.ts) 选择本机桥接、网络与凭据接口，[capabilities.ts](src/capabilities.ts) 按实际可用功能和访问身份控制面板与请求权限。
 - 核心入口：[src/index.ts](src/index.ts)、[src/agent-tools.ts](src/agent-tools.ts)、[src/mcp.ts](src/mcp.ts)、[src/pocket-session.ts](src/pocket-session.ts)、[src/desktop-bridge.ts](src/desktop-bridge.ts)、[src/edge-policy.ts](src/edge-policy.ts)。
-- 桌面端：`macOS` 通过 `launchDesktopBridge` 连接 Apple Swift 助手；`Windows` 通过 `listWindowsPocketCameras` / `launchWindowsBridge` 对接 WinRT、FFmpeg 与 WinMM。
+- 桌面端的 `macOS` 通过 `launchDesktopBridge` 连接 Apple Swift 助手，`Windows` 通过 `listWindowsPocketCameras` / `launchWindowsBridge` 对接原生助手或旧版桥。
 - 移动端：iOS Fish Pocket 共享 `bridges/apple/` 核心；Android 适配契约见仓库 `docs/platforms/android.md`。
 - 完整仓库索引见 `docs/DELIVERY.md`。

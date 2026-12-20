@@ -5,7 +5,7 @@ case "${1:-}" in ""|--build-only) ;; *) echo 'Usage: build-mac-helper.sh [--buil
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 helper=${OPENPOCKET_HELPER:-"$HOME/.local/share/openpocket/bin/openpocket-mac"}
 case "$helper" in /*) ;; *) echo 'Helper path must be absolute' >&2; exit 2;; esac
-arch=$(uname -m)
+arch=${OPENPOCKET_ARCH:-$(uname -m)}
 case "$arch" in arm64|x86_64) ;; *) exit 2;; esac
 umask 077
 mkdir -p "$(dirname "$helper")"

@@ -168,6 +168,54 @@ console.log('OK')
 """
             self.assertEqual(self.run_node(script, tmp).strip(), 'OK')
 
+    def test_npm_staging_preserves_existing_files(self):
+        script = ROOT / 'scripts' / 'prepare_npm_release.mjs'
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = Path(tmp) / 'keep.txt'
+            keep.write_text('existing work')
+            for args in (['--out'], ['--out', '--pack'], ['--out', '.']):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        ['node', str(script), '--allow-missing-binaries', *args],
+                        cwd=tmp, capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('directory', result.stderr)
+                    self.assertEqual(list(Path(tmp).iterdir()), [keep])
+                    self.assertEqual(keep.read_text(), 'existing work')
+
+    def test_prepare_npm_release_stages_and_packs_offline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / 'npm-out'
+            res = subprocess.run(
+                [
+                    'node',
+                    str(ROOT / 'scripts' / 'prepare_npm_release.mjs'),
+                    '--out', str(out_dir),
+                    '--allow-missing-binaries',
+                    '--pack',
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            main_pkg = json.loads((out_dir / 'pkg-main' / 'package.json').read_text(encoding='utf-8'))
+            self.assertNotIn('private', main_pkg)
+            self.assertEqual(
+                set(main_pkg['optionalDependencies'].keys()),
+                {
+                    '@raydiodroid/openpocket-darwin-arm64',
+                    '@raydiodroid/openpocket-darwin-x64',
+                    '@raydiodroid/openpocket-win32-x64',
+                },
+            )
+            win_pkg = json.loads((out_dir / 'pkg-win32-x64' / 'package.json').read_text(encoding='utf-8'))
+            self.assertEqual(win_pkg['os'], ['win32'])
+            self.assertEqual(win_pkg['cpu'], ['x64'])
+            self.assertTrue((out_dir / 'tarballs' / 'SHA256SUMS').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

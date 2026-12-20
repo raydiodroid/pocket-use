@@ -1,6 +1,6 @@
 # OpenPocket 交付与现场验收
 
-OpenPocket 提供 Pocket 3 设备插件、Apple 原生桥（macOS + iOS）和 Windows 原生桥三件本地源码发行物。当前 **1.0.0** 为本地候选版，各平台实测状态见[当前状态](STATUS.md)。
+OpenPocket 提供 Pocket 3 设备插件、Apple 原生桥（macOS + iOS）和 Windows 原生桥三件本地源码发行物。当前 **0.1.0** 为本地候选版，各平台实测状态见[当前状态](STATUS.md)。
 
 ## 从源码构建交付物
 
@@ -13,9 +13,9 @@ python3 -B scripts/package_openpocket.py ./outputs/release
 
 脚本会离线重建 ESM、核对归档白名单、许可证、敏感信息特征与解包后的文档链接、验证插件入口导入，并输出三件产物与清单：
 
-- **`dsh-openpocket-1.0.0.tgz`**：跨平台 DSH / MCP 插件（TS 源码、预构建 ESM、原生适配层、Web 工作台与 Cordis 补丁）。详见 [macOS 快速上手](platforms/macos.md) 与 [插件说明](../dsh-openpocket/README.md)。
-- **`AppleOpenPocketBridge-1.0.0-src.zip`**：共享 Apple Swift 桥接核心（`bridges/apple/`）、macOS 助手入口与构建脚本（`bridges/apple/macos/`）、iOS 静态 N-API 绑定、权限片段与 [iOS 集成指南](platforms/ios.md)。
-- **`WindowsOpenPocketBridge-1.0.0-src.zip`**：自包含 Windows 桥源码（`bridges/windows/`：WinRT GATT C++、Python/FFmpeg/WinMM worker、`rtmp_receiver.py` 与 [Windows 桥说明](../bridges/windows/README.md)）。
+- **`dsh-openpocket-0.1.0.tgz`**：跨平台 DSH / MCP 插件（TS 源码、预构建 ESM、原生适配层、Web 工作台与 Cordis 补丁）。详见 [macOS 快速上手](platforms/macos.md) 与 [插件说明](../dsh-openpocket/README.md)。
+- **`AppleOpenPocketBridge-0.1.0-src.zip`**：共享 Apple Swift 桥接核心（`bridges/apple/`）、macOS 助手入口与构建脚本（`bridges/apple/macos/`）、iOS 静态 N-API 绑定、权限片段与 [iOS 集成指南](platforms/ios.md)。
+- **`WindowsOpenPocketBridge-0.1.0-src.zip`** 包含 C++17 原生助手源码、`build-win-helper.cmd`、旧版 Python/FFmpeg 桥及 [Windows 桥说明](../bridges/windows/README.md)。
 
 三件制品均附 Apache-2.0 许可证。Android 接入契约见 [Android 桥接契约](platforms/android.md)。
 
@@ -40,9 +40,19 @@ cmp outputs/release/SHA256SUMS outputs/rebuild/SHA256SUMS
 
 [package_openpocket.py](../scripts/package_openpocket.py) 写入前会校验同名目标，内容相同可重复执行，发现差异则拒绝覆盖。
 
+## 本地准备 npm 包
+
+如需同时打包预编译助手，请将两个 macOS 架构的 `openpocket-mac` 分别放在 `dist/binaries/darwin-arm64/` 和 `dist/binaries/darwin-x64/`，将 `openpocket-win.exe` 放在 `dist/binaries/win32-x64/`，再运行以下命令。
+
+```sh
+node scripts/prepare_npm_release.mjs --binaries dist/binaries --out dist/npm --pack
+```
+
+脚本仅在本地生成主包、三个平台子包和 `tarballs/SHA256SUMS`。输出目录必须为空或尚未创建，重复打包时可用 `--out` 指定新目录。仓库中的插件仍保留 `private: true`。
+
 ## 升级与隐私检查
 
-- 插件与原生桥须配套更新：Apple 重新编译助手/App，Windows 完整替换 `bridges/windows/`。
+- 插件与原生桥须配套更新。Apple 重新编译助手或 App，Windows 从新源码运行 `bridges\windows\build-win-helper.cmd` 重新编译助手。
 - 从干净源码构建 `lib/` 后，离线检查 `node dsh-openpocket/bin/openpocket-mcp.mjs --help` 及 `python3 -B scripts/check_openpocket_docs.py`；归档解压后可另跑 `--tree .`。
 - Wi-Fi 凭据默认仅驻留内存；用户显式勾选「记住此次 Wi-Fi」且起播成功后，Apple 存系统钥匙串、Windows 存凭据管理器。工作台在推流地址留空时自动校验回填本次来源，也可手填固定地址。
 - `tools/hg212_livestream.py` 不接受命令行明文凭据，授权执行时以隐藏输入或 `--credentials-stdin` 管道读取。
@@ -80,7 +90,7 @@ python3 -B tests/bench/benchmark_windows_media.py --resolution 1080p --fps 30 --
 node tests/bench/benchmark_windows_port.mjs --package "$UNPACKED_PACKAGE"
 ```
 
-### Windows 宿主隔离冒烟
+### Windows 旧版 Python 桥宿主隔离冒烟
 
 在独立测试目录解压插件到 `package`、解压 Windows 桥并按 [Windows 桥说明](../bridges/windows/README.md) 编译 `OpenPocketBLE.exe`，在新的 PowerShell 进程运行：
 

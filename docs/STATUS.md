@@ -1,8 +1,8 @@
 # OpenPocket 当前状态
 
-更新于 2026-12-19
+更新于 2026-12-21
 
-## 1.0.0 本地候选版
+## 0.1.0 本地候选版
 
 当前版本尚未正式发布。插件和两份原生桥源码包均可在本地离线构建。版本号统一取自 [package.json](../dsh-openpocket/package.json)；核对同版本的不同构建时，插件看 `release.json` 中的 `buildId`，原生桥看各自 ZIP 的完整 SHA-256。构建与复现步骤见[交付与现场验收](DELIVERY.md#复现与校验)。
 
@@ -13,7 +13,7 @@
 | 平台 | 硬件桥源码 | 已实测验证 | 待现场复验 |
 |---|---|---|---|
 | **macOS** | [bridges/apple/](../bridges/apple/) + [macos/](../bridges/apple/macos/) | `HG212 / 01.07.05.01` 独立起停播、双轨音视频、STA 云台/相机控参、ActiveTrack 6.0、AP 直连、官方 DSH 隔离冒烟、Chrome 面板 30 fps 基准 | 最新候选版重编助手连机冒烟（含软边界与 120°/s 档） |
-| **Windows** | [bridges/windows/](../bridges/windows/) | Windows x64 + 真实 Pocket 3（`01.07.05.01`）5 GHz STA `480p/720p/1080p`（含竖屏）、1–6 Mbps 逐档满帧、弱网自愈、`04/0C` 1:1 标定转速、`0D/02` 充电遥测、ActiveTrack 停推清框、真实 BLE RSSI、`openpocket-mcp` 出图与日常 DSH 部署 | 软边界提示、120°/s 极速手感、机身麦人耳音频核验、跨小时持续收流 |
+| **Windows** | [bridges/windows/](../bridges/windows/) | 旧版 Python/FFmpeg 桥在 Windows x64 + 真实 Pocket 3（`01.07.05.01`）5 GHz STA `480p/720p/1080p`（含竖屏）、1–6 Mbps 逐档满帧、弱网自愈、`04/0C` 1:1 标定转速、`0D/02` 充电遥测、ActiveTrack 停推清框、真实 BLE RSSI、`openpocket-mcp` 出图与日常 DSH 部署 | 新版 C++17 助手编译与全链路实机复验、软边界提示、120°/s 极速手感、机身麦人耳音频核验、跨小时持续收流 |
 | **iOS** | [bridges/apple/](../bridges/apple/) + [platforms/ios.md](platforms/ios.md) | 共享 Swift 源码离线自测、`expectedPeer == nil` 自动锁源与 iOS SDK 类型检查 | 真机签名侧载、个人热点 + 蜂窝并发与 20 分钟热基线 |
 | **Android** | [platforms/android.md](platforms/android.md) | 纯 ESM 插件适配与桥接契约就绪 | Kotlin/Java 宿主侧实现与真机验收 |
 | **远程网页 / WSS** | `remote-bridge.ts` + `/sidebar/openpocket` | 离线单测覆盖认证、配对隔离、反向桥 `authenticatePeer` | 户外手机端到端验收 |

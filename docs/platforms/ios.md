@@ -2,7 +2,7 @@
 
 将[原生源码](../../bridges/apple/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
 
-当前 **1.0.0 本地候选版** 配套使用 `AppleOpenPocketBridge-1.0.0-src.zip` 和 `dsh-openpocket-1.0.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
+当前 **0.1.0 本地候选版** 配套使用 `AppleOpenPocketBridge-0.1.0-src.zip` 和 `dsh-openpocket-0.1.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
 
 DSH 会话、工具、起停播流程与隐私规则由共用插件处理。iOS 侧负责静态绑定、蓝牙与媒体收发、音频路由、原生取景、钥匙串和前后台生命周期。宿主负责展示系统授权、接收用户操作并释放所选设备。
 

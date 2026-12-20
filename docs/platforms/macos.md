@@ -28,9 +28,9 @@ node dsh-openpocket/bin/openpocket-console.mjs
    python3 -B scripts/package_openpocket.py ./outputs/release
    (cd outputs/release && shasum -a 256 -c SHA256SUMS)
    ```
-   在 DSH 的「设置 → 插件管理 → 添加插件 → 安装第三方插件」中安装生成的 `outputs/release/dsh-openpocket-1.0.0.tgz`，启用并按提示重启 DSH。若已有其他构建，请更换输出目录。详见[复现与校验](../DELIVERY.md#复现与校验)。
+   在 DSH 的「设置 → 插件管理 → 添加插件 → 安装第三方插件」中安装生成的 `outputs/release/dsh-openpocket-0.1.0.tgz`，启用并按提示重启 DSH。若已有其他构建，请更换输出目录。详见[复现与校验](../DELIVERY.md#复现与校验)。
 3. 在对话中输入 `/pocket`，或在右侧栏 Guide 点击 **OpenPocket** 卡片打开原生侧栏面板。关闭该标签或执行 `/pocket close` 会自动释放会话与助手。
-4. 展开「脱敏诊断日志与调试」，核对面板上的 `OpenPocket 1.0` 和 20 位构建号。它们对应 `outputs/release/release.json` 中的版本 `1.0.0` 和 `buildId`。核对版本无需扫描或连接相机。更换插件后若仍显示旧构建号，请确认导入了正确的包并重新启动 DSH。
+4. 展开「脱敏诊断日志与调试」，核对面板上的 `OpenPocket 0.1` 和 20 位构建号。它们对应 `outputs/release/release.json` 中的版本 `0.1.0` 和 `buildId`。核对版本无需扫描或连接相机。更换插件后若仍显示旧构建号，请确认导入了正确的包并重新启动 DSH。
 5. 在同一对话中可调用 `pocket_status` 查看状态。成功连接后，可使用 `pocket_look`、`pocket_compare_frames`、`pocket_move_gimbal`、`pocket_camera_control`、`pocket_track_subject` 等工具。候选版的实机验收需另行取得操作授权。
 
 ## 3. 连接、起播与画质设置
