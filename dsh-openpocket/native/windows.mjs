@@ -10,11 +10,42 @@ import {checkSelection,launchWindowsBridge,listWindowsPocketCameras} from '../li
 import {untilAbort} from '../lib/transaction.js'
 import {pickerNetworks} from '../lib/wifi-networks.js'
 import {StartupError} from '../lib/startup-diagnostics.js'
+import {version, buildId} from '../lib/release.js'
 import {createSavedWifiStore} from './saved-wifi-store.mjs'
+import {resolveDefaultHelper} from './binary-resolver.mjs'
+
+const startedAt = new Date().toISOString()
+
+export function defaultWindowsHelper(options = {}) {
+  return resolveDefaultHelper({ platform: 'win32', ...options })
+}
+
+export function isWindowsUnifiedHelper(source) {
+  return typeof source === 'string' && source.length > 0
+}
+
+export async function windowsRuntimeInfo(source, inspect = stat) {
+  const target = isWindowsUnifiedHelper(source) ? source : source?.ble
+  let helperReady = false
+  let helperMtime = null
+  if (target) {
+    try {
+      const info = await inspect(target)
+      if (info.isFile()) {
+        helperReady = true
+        helperMtime = info.mtime ? info.mtime.toISOString().replace(/\.\d{3}Z$/, 'Z') : null
+      }
+    } catch { helperReady = false }
+  }
+  return { version, buildTag: buildId, pid: process.pid, startedAt, helperReady, helperMtime }
+}
 
 // Inspect files only. Opening a workbench must not start a worker or scan the radio.
 export async function windowsFilesReady(paths, inspect=stat) {
   if (!paths) return false
+  if (isWindowsUnifiedHelper(paths)) {
+    try { return (await inspect(paths)).isFile() } catch { return false }
+  }
   const folder=win32.dirname(paths.worker)
   const files=[paths.ble,paths.python,paths.ffmpeg,paths.worker,
     win32.join(folder,'win_media.py'),win32.join(folder,'win_audio.py'),
@@ -28,6 +59,9 @@ export async function windowsFilesReady(paths, inspect=stat) {
 // A missing WLAN service or an older bridge still permits manual SSID entry.
 export async function windowsWifiPickerReady(paths,inspect=stat) {
   if(!paths)return false
+  if(isWindowsUnifiedHelper(paths)) {
+    try { return (await inspect(paths)).isFile() } catch { return false }
+  }
   const reader=win32.join(win32.dirname(paths.worker),'win_wifi.py')
   try { return (await inspect(reader)).isFile() } catch { return false }
 }
@@ -35,9 +69,11 @@ export async function windowsWifiPickerReady(paths,inspect=stat) {
 export async function windowsWifiPicker(paths,run=execFile) {
   const empty={networks:[],security:'unknown',currentHidden:false,keychainAvailable:false,autoWifiAvailable:false}
   if(!paths)return empty
-  const reader=win32.join(win32.dirname(paths.worker),'win_wifi.py')
+  const unified=isWindowsUnifiedHelper(paths)
+  const exe=unified ? paths : paths.python
+  const args=unified ? ['--wifi-networks'] : ['-I','-B',win32.join(win32.dirname(paths.worker),'win_wifi.py')]
   return new Promise(resolve=>{
-    run(paths.python,['-I','-B',reader],{windowsHide:true,encoding:'utf8',timeout:5000,maxBuffer:65536},(err,out)=>{
+    run(exe,args,{windowsHide:true,encoding:'utf8',timeout:5000,maxBuffer:65536},(err,out)=>{
       if(err)return resolve(empty)
       try {
         const {networks,currentHidden}=JSON.parse(out)
@@ -52,11 +88,14 @@ export async function windowsWifiPicker(paths,run=execFile) {
 // Older bridge bundles can still connect with a manually entered password.
 export async function windowsSavedWifiStore(paths, inspect=stat, run=execFile, baseDir) {
   if(!paths)return
-  const file=win32.join(win32.dirname(paths.worker),'win_saved_wifi.py')
-  try { if(!(await inspect(file)).isFile())return } catch { return }
+  const unified=isWindowsUnifiedHelper(paths)
+  const checkFile=unified ? paths : win32.join(win32.dirname(paths.worker),'win_saved_wifi.py')
+  try { if(!(await inspect(checkFile)).isFile())return } catch { return }
+  const exe=unified ? paths : paths.python
+  const args=unified ? ['--private-saved-wifi'] : ['-I','-B',checkFile,'--private-saved-wifi']
   return createSavedWifiStore(baseDir,(request,signal)=>new Promise((resolve,reject)=>{
     const fail=()=>reject(new Error('Wi-Fi credential operation unavailable'))
-    const child=run(paths.python,['-I','-B',file,'--private-saved-wifi'],
+    const child=run(exe,args,
       {windowsHide:true,encoding:'utf8',timeout:5000,maxBuffer:4096,signal},(err,out)=>{
         if(err || signal?.aborted)return fail()
         try { resolve(JSON.parse(out)) } catch { fail() }
@@ -70,16 +109,19 @@ export async function windowsSavedWifiStore(paths, inspect=stat, run=execFile, b
 // fresh opaque IDs to the panel, including to paired sidebar clients.
 export function windowsConsoleIO(paths, {list=listWindowsPocketCameras,launch=launchWindowsBridge,
   wifi=windowsWifiPicker,pickerAvailable=true,savedWifiStore}={}) {
-  const tools=paths && Object.freeze({...paths})
+  const unified=isWindowsUnifiedHelper(paths)
+  const tools=unified ? paths : (paths && Object.freeze({...paths}))
+  const bleExecutable=unified ? tools : tools?.ble
   const devices=new Map()
   const wifiPicker=!!tools && pickerAvailable
   const wifiStore=!!tools && !!savedWifiStore
-  const defaultHelper=()=>tools?.ble ?? ''
+  const defaultHelper=()=>bleExecutable ?? ''
   return {
     capabilities:{bridgeReady:!!tools,cameraAp:false,wifiPicker,wifiAutoSwitch:false,
       wifiLookup:false,wifiStore,debugAccess:false,
-      ...(!tools ? {setupHint:'请在插件设置中配置 Windows 桥的 windowsPaths，确认桥接文件已安装后重新加载插件。'} : {})},
+      ...(!tools ? {setupHint:'请安装原生 openpocket-win.exe，或在插件设置中配置 helperPath 或 windowsPaths 后重新加载插件。'} : {})},
     defaultHelper,selectHelper:defaultHelper,
+    runtimeInfo:()=>windowsRuntimeInfo(tools),
     ...(wifiPicker ? {wifiNetworks:()=>wifi(tools)} : {}),
     ...(wifiStore ? {createSavedWifiStore:()=>savedWifiStore} : {}),
     deviceKey(deviceId) {
@@ -89,8 +131,8 @@ export function windowsConsoleIO(paths, {list=listWindowsPocketCameras,launch=la
     async discover(_path,signal) {
       devices.clear()
       signal.throwIfAborted()
-      if(!tools)throw new StartupError('HELPER_START')
-      const found=await list(tools.ble,{enable:true},signal)
+      if(!tools || !bleExecutable)throw new StartupError('HELPER_START')
+      const found=await list(bleExecutable,{enable:true},signal)
       signal.throwIfAborted()
       const rows=[], seen=new Set()
       for(const candidate of found) {
@@ -172,8 +214,35 @@ export function windowsCropImage(ffmpeg, {jpeg,x,y,width,height}, signal) {
   })
 }
 
-export function windowsWorkers(selection, paths) {
-  if (process.platform !== 'win32' || ![paths.python,paths.worker,paths.ble,paths.ffmpeg].every(p=>typeof p==='string'&&isAbsolute(p)))
+// One bounded, pipe-only WIC JPEG crop via the unified native Windows helper (no FFmpeg).
+export function windowsNativeCropImage(executable, {jpeg,x,y,width,height}, signal, run=execFile) {
+  signal.throwIfAborted()
+  const bytes=Buffer.from(jpeg,'base64')
+  if(bytes.length>1048576 || bytes[0]!==255 || bytes[1]!==216)throw Error('Invalid JPEG')
+  return new Promise((resolve,reject)=>{
+    const child=run(executable,['--crop',String(x),String(y),String(width),String(height)],
+      {windowsHide:true,encoding:'buffer',maxBuffer:1048576,timeout:4000,signal},(err,out)=>{
+        if(err || signal.aborted || !out || out[0]!==255 || out[1]!==216)return reject(Error('Windows JPEG crop failed'))
+        resolve(out.toString('base64'))
+      })
+    child.stdin.on('error',()=>{})
+    child.stdin.end(bytes)
+  })
+}
+
+export function windowsWorkers(selection, paths, platform = process.platform) {
+  if (isWindowsUnifiedHelper(paths)) {
+    if (platform !== 'win32' || (!isAbsolute(paths) && !/^[a-z]:[\\/]/i.test(paths))) {
+      throw Error('Windows requires a fixed absolute path to openpocket-win.exe')
+    }
+    return {
+      media:()=>helper(paths,['--private-media-v2',selection.localAddress,
+        selection.publisher ?? '-',String(selection.maximumDelayMs ?? '-')]),
+      ble:()=>helper(paths,['--private-ble',selection.deviceId]),
+      crop:(args,signal)=>windowsNativeCropImage(paths,args,signal),
+    }
+  }
+  if (platform !== 'win32' || ![paths.python,paths.worker,paths.ble,paths.ffmpeg].every(p=>typeof p==='string'&&isAbsolute(p)))
     throw Error('Windows requires fixed absolute paths to the local worker and tools')
   return {
     // Legacy workers stamp media after decoding. Reject those at startup,

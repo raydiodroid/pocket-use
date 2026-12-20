@@ -13,12 +13,13 @@ export {createSavedWifiStore, defaultSavedWifiDir} from './saved-wifi-store.mjs'
 import {StartupError} from '../lib/startup-diagnostics.js'
 import {untilAbort} from '../lib/transaction.js'
 import {hasEmbeddedIosBridge, linkedOpenPocketBinding} from './apple-bridge.mjs'
+import {resolveDefaultHelper} from './binary-resolver.mjs'
 
 const startedAt = new Date().toISOString()
 
 export function defaultHelper() {
   if (hasEmbeddedIosBridge()) return '/embedded/openpocket-ios'
-  return join(homedir(),'.local','share','openpocket','bin','openpocket-mac')
+  return resolveDefaultHelper({ platform: 'darwin' })
 }
 
 export async function runtimeInfo(helperPath = defaultHelper()) {

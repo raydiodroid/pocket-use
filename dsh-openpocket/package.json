@@ -32,6 +32,7 @@
     "native/apple-bridge.mjs",
     "native/apple-console.mjs",
     "native/apple-rtmp.mjs",
+    "native/binary-resolver.mjs",
     "native/interfaces.mjs",
     "native/local-streams.mjs",
     "native/saved-wifi-store.mjs",

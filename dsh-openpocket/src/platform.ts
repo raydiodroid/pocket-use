@@ -4,7 +4,7 @@ import type {PanelCapabilities} from './capabilities.js'
 import {launchDesktopBridge} from './desktop-bridge.js'
 import type {DiagnosticEntry, DiagnosticRuntime} from './diagnostic-log.js'
 import type {HostPlatform} from './host.js'
-import {platformConfig,validatePlatformConfig} from './platform-config.js'
+import {isWindowsExePath,platformConfig,validatePlatformConfig} from './platform-config.js'
 import type {PlatformConfig} from './platform-config.js'
 import {StartupError} from './startup-diagnostics.js'
 import {listenPocketPanel} from './ui-server.js'
@@ -92,10 +92,12 @@ async function systemIO(options:ConsolePlatformOptions):Promise<ConsoleIO> {
   const shared={createLocalAvBridge,listen:listenPocketPanel}
   if (platform==='win32') {
     const windows='../native/windows.mjs', interfaces='../native/interfaces.mjs'
-    const {windowsFilesReady,windowsConsoleIO,windowsSavedWifiStore,windowsWifiPickerReady}=await import(windows)
+    const {defaultWindowsHelper,windowsFilesReady,windowsConsoleIO,windowsSavedWifiStore,windowsWifiPickerReady}=await import(windows)
     const {privateInterfaces}=await import(interfaces)
-    const paths=options.windowsPaths && Object.freeze({...options.windowsPaths})
-    const ready=await windowsFilesReady(paths) ? paths : undefined
+    const explicitHelper=isWindowsExePath(options.helperPath) ? options.helperPath : undefined
+    const explicitLegacy=options.windowsPaths && Object.freeze({...options.windowsPaths})
+    const configured=explicitHelper ?? explicitLegacy ?? defaultWindowsHelper()
+    const ready=await windowsFilesReady(configured) ? configured : undefined
     const [savedWifiStore,pickerAvailable]=await Promise.all([windowsSavedWifiStore(ready),windowsWifiPickerReady(ready)])
     return {...shared,...windowsConsoleIO(ready,{savedWifiStore,pickerAvailable}),interfaces:privateInterfaces}
   }
@@ -103,7 +105,8 @@ async function systemIO(options:ConsolePlatformOptions):Promise<ConsoleIO> {
   const native=await import(appleConsole), bridge=await import(appleBridge)
   const embedded=bridge.linkedOpenPocketBinding()
   const useBinding=platform==='ios' || !!embedded
-  const path=useBinding ? native.defaultHelper() : options.helperPath ?? native.defaultHelper()
+  const configuredPosix=options.helperPath?.startsWith('/') ? options.helperPath : undefined
+  const path=useBinding ? native.defaultHelper() : configuredPosix ?? native.defaultHelper()
   const runtime=await native.runtimeInfo(path)
   const ready=useBinding ? !!embedded : runtime.helperReady===true
   const common={

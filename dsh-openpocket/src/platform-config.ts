@@ -12,6 +12,13 @@ export interface WindowsPaths {
   ffmpeg: string
 }
 
+/** Explicit local Windows executable path (drive letter only; no UNC, device paths, ADS or PATH lookup). */
+export function isWindowsExePath(path: unknown): path is string {
+  return typeof path === 'string' && /^[a-z]:[\\/]/i.test(path) &&
+    !path.slice(3).split(/[\\/]/).some(part => !part || /[<>:"|?*\x00-\x1f]|[. ]$/.test(part)) &&
+    /\.exe$/i.test(path)
+}
+
 export function validateWindowsPaths(raw: unknown): asserts raw is WindowsPaths {
   const keys = ['python','worker','ble','ffmpeg'] as const
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
@@ -28,8 +35,10 @@ export function validateWindowsPaths(raw: unknown): asserts raw is WindowsPaths 
 }
 export function validatePlatformConfig(config:PlatformConfig) {
   if (config.windowsPaths !== undefined) validateWindowsPaths(config.windowsPaths)
-  if (config.helperPath !== undefined && (typeof config.helperPath !== 'string' ||
-      !config.helperPath.startsWith('/') || config.helperPath.includes('\0'))) throw Error('Expected an absolute Mac helper path.')
+  if (config.helperPath !== undefined && (typeof config.helperPath !== 'string' || config.helperPath.includes('\0') ||
+      (!config.helperPath.startsWith('/') && !isWindowsExePath(config.helperPath)))) {
+    throw Error('Expected an absolute Mac helper path or local Windows .exe helper path.')
+  }
 }
 
 export function platformConfig(config:PlatformConfig):PlatformConfig {

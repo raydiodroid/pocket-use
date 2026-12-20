@@ -1,18 +1,19 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createPocketHost } from '../lib/host.js'
 import { createPocketConsole } from '../lib/console.js'
-import { validateWindowsPaths } from '../lib/platform-config.js'
+import { isWindowsExePath, validateWindowsPaths } from '../lib/platform-config.js'
 import { extractWindowsPathsFromPatchYml } from '../lib/mcp.js'
+import { defaultWindowsHelper } from '../native/windows.mjs'
 
 const USAGE = [
   'Usage: node openpocket-console.mjs [options]',
-  '  --helper /abs/path                macOS helper executable path override',
-  '  --windows-paths /abs/file.json    Windows JSON with { python, worker, ble, ffmpeg }',
-  '  --python/--worker/--ble/--ffmpeg  Explicit Windows executable/script paths',
+  '  --helper /abs/path                Native helper path override (macOS openpocket-mac or Windows openpocket-win.exe)',
+  '  --windows-paths /abs/file.json    Legacy Windows JSON with { python, worker, ble, ffmpeg }',
+  '  --python/--worker/--ble/--ffmpeg  Explicit legacy Windows executable/script paths',
   '  -h, --help                        Show usage',
 ].join('\n')
 
@@ -33,7 +34,9 @@ export function parseConsoleCliArgs(argv) {
     if (arg === '--help' || arg === '-h') { opts.help = true; continue }
     if (arg === '--helper') {
       const next = argv[++i]
-      if (!next || !next.startsWith('/')) throw new Error('Expected absolute POSIX path after --helper')
+      if (!next || (!next.startsWith('/') && !isWindowsExePath(next))) {
+        throw new Error('Expected absolute POSIX path or local Windows .exe path after --helper')
+      }
       opts.helperPath = next
       continue
     }
@@ -141,8 +144,12 @@ if (isEntryPoint()) {
   } else if (parsed) {
     try {
       const windowsPaths = resolveWindowsPathsConfig(parsed)
-      if (process.platform === 'win32' && !windowsPaths) {
-        console.error('[openpocket-console] No Windows bridge config found. Run `node scripts/install.mjs` or pass --windows-paths.')
+      const hasNativeWinHelper = process.platform === 'win32' && (
+        (isWindowsExePath(parsed.helperPath) && existsSync(parsed.helperPath)) ||
+        existsSync(defaultWindowsHelper())
+      )
+      if (process.platform === 'win32' && !windowsPaths && !hasNativeWinHelper) {
+        console.error('[openpocket-console] No Windows bridge found. Run `node scripts/install.mjs` or pass --helper / --windows-paths.')
       }
       const panel = await runConsole(
         { helperPath: parsed.helperPath, windowsPaths },

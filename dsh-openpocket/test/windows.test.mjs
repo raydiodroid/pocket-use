@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {join,resolve} from 'node:path'
 import {EventEmitter} from 'node:events'
 import {PassThrough, Writable} from 'node:stream'
 import {createDesktopBridge,createPocketHost,launchWindowsBridge} from 'dsh-openpocket'
-import {openWindowsPort,windowsConsoleIO,windowsFilesReady,windowsSavedWifiStore,windowsWifiPicker,windowsWifiPickerReady} from '../native/windows.mjs'
+import {openWindowsPort,windowsConsoleIO,windowsFilesReady,windowsNativeCropImage,windowsSavedWifiStore,windowsWifiPicker,windowsWifiPickerReady} from '../native/windows.mjs'
+import {resolveBundledBinary,resolveDefaultHelper} from '../native/binary-resolver.mjs'
+import {validatePlatformConfig} from '../lib/platform-config.js'
 import {unpackBytes} from '../lib/desktop-bridge.js'
 import {createPocketConsole} from '../lib/console.js'
 import {resolveConsoleIO} from '../lib/platform.js'
@@ -585,4 +587,135 @@ test('windowsConsoleIO exposes a stable hashed deviceKey across rotating ephemer
   assert.match(key1, /^[a-f0-9]{64}$/)
   assert.equal(key1.includes(rawMac), false)
   assert.equal(io.deviceKey('00000000-0000-4000-8000-000000000000'), null)
+})
+
+test('Windows unified single-binary mode runs BLE, Wi-Fi, saved credentials, and WIC crop without Python or FFmpeg', async t => {
+  const exe = 'C:\\Users\\alice\\AppData\\Local\\OpenPocket\\bin\\openpocket-win.exe'
+  const checked = []
+  const inspect = async file => { checked.push(file); return { isFile: () => true } }
+  assert.equal(await windowsFilesReady(exe, inspect), true)
+  assert.deepEqual(checked, [exe])
+  assert.equal(await windowsWifiPickerReady(exe, inspect), true)
+
+  const wifi = await windowsWifiPicker(exe, (cmd, args, options, done) => {
+    assert.equal(cmd, exe)
+    assert.deepEqual(args, ['--wifi-networks'])
+    assert.equal(options.windowsHide, true)
+    done(null, JSON.stringify({ networks: [{ ssid: 'Studio5G', current: true, saved: true }] }))
+  })
+  assert.deepEqual(wifi.networks, [{ ssid: 'Studio5G', current: true, saved: true }])
+
+  const baseDir = await mkdtemp(join(tmpdir(), 'openpocket-win-unified-'))
+  t.after(() => rm(baseDir, { recursive: true, force: true }))
+  const store = await windowsSavedWifiStore(exe, inspect, (cmd, args, options, done) => {
+    assert.equal(cmd, exe)
+    assert.deepEqual(args, ['--private-saved-wifi'])
+    assert.equal(options.windowsHide, true)
+    const stdin = new PassThrough()
+    stdin.once('data', raw => {
+      const req = JSON.parse(raw)
+      if (req.action === 'metadata') done(null, JSON.stringify({ ok: true, empty: true }))
+      else done(null, JSON.stringify({ ok: true }))
+    })
+    return { stdin }
+  }, baseDir)
+  assert.equal(await store.loadMeta(), null)
+
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+  const croppedB64 = await windowsNativeCropImage(
+    exe,
+    { jpeg: fakeJpeg.toString('base64'), x: 0.1, y: 0.2, width: 0.5, height: 0.5 },
+    signal(),
+    (cmd, args, options, done) => {
+      assert.equal(cmd, exe)
+      assert.deepEqual(args, ['--crop', '0.1', '0.2', '0.5', '0.5'])
+      assert.equal(options.encoding, 'buffer')
+      const stdin = new PassThrough()
+      stdin.once('data', buf => {
+        assert.deepEqual(buf, fakeJpeg)
+        done(null, fakeJpeg)
+      })
+      return { stdin }
+    },
+  )
+  assert.equal(croppedB64, fakeJpeg.toString('base64'))
+
+  const io = windowsConsoleIO(exe, {
+    list: async (bin, opts) => {
+      assert.equal(bin, exe)
+      assert.deepEqual(opts, { enable: true })
+      return [{ id: selected.deviceId, name: 'OsmoPocket3', rssi: -55 }]
+    },
+    launch: async (_choice, target) => {
+      assert.equal(target, exe)
+      return {
+        bridge: { ble: { async scan() { return [] }, async connect() {} } },
+        async close() {},
+      }
+    },
+    savedWifiStore: store,
+  })
+  assert.equal(io.defaultHelper(), exe)
+  assert.equal(io.capabilities.bridgeReady, true)
+  assert.equal(io.capabilities.wifiPicker, true)
+  assert.equal(io.capabilities.wifiStore, true)
+  const found = await io.discover('', signal())
+  assert.equal(found.length, 1)
+  const lease = await io.launch('', { ...selected, deviceId: found[0].id }, signal())
+  await lease.close()
+
+  validatePlatformConfig({ helperPath: exe })
+  validatePlatformConfig({ helperPath: '/usr/local/bin/openpocket-mac' })
+  for (const bad of [
+    '\\\\server\\share\\openpocket-win.exe',
+    'C:\\Tools\\openpocket-win.bat',
+    'C:\\Tools\\openpocket-win.exe:ads',
+    'relative\\openpocket-win.exe',
+  ]) {
+    assert.throws(() => validatePlatformConfig({ helperPath: bad }))
+  }
+})
+
+test('binary-resolver prefers bundled npm platform packages and falls back to user install paths', () => {
+  const root = resolve('/fake')
+  const winPkgBin = join(root, 'node_modules', '@raydiodroid', 'openpocket-win32-x64', 'bin', 'openpocket-win.exe')
+  const macPkgBin = join(root, 'node_modules', '@raydiodroid', 'openpocket-darwin-arm64', 'bin', 'openpocket-mac')
+  assert.equal(
+    resolveBundledBinary({
+      platform: 'win32',
+      arch: 'x64',
+      startDir: join(root, 'node_modules', 'dsh-openpocket', 'native'),
+      isFile: p => p === winPkgBin,
+    }),
+    winPkgBin,
+  )
+  assert.equal(
+    resolveBundledBinary({
+      platform: 'darwin',
+      arch: 'arm64',
+      startDir: join(root, 'node_modules', 'dsh-openpocket', 'native'),
+      isFile: p => p === macPkgBin,
+    }),
+    macPkgBin,
+  )
+  assert.equal(
+    resolveDefaultHelper({
+      platform: 'win32',
+      arch: 'x64',
+      startDir: join(root, 'dsh-openpocket', 'native'),
+      env: { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+      isFile: () => false,
+    }),
+    join('C:\\Users\\alice\\AppData\\Local', 'OpenPocket', 'bin', 'openpocket-win.exe'),
+  )
+  assert.equal(
+    resolveDefaultHelper({
+      platform: 'darwin',
+      arch: 'arm64',
+      startDir: join(root, 'dsh-openpocket', 'native'),
+      home: '/Users/alice',
+      isFile: () => false,
+    }),
+    join('/Users/alice', '.local', 'share', 'openpocket', 'bin', 'openpocket-mac'),
+  )
 })

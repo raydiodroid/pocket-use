@@ -42,6 +42,13 @@ test('parseConsoleCliArgs validates macOS and Windows CLI flags cleanly', () => 
     windowsPaths: undefined,
     help: false,
   })
+  assert.deepEqual(parseConsoleCliArgs(['--helper', 'C:\\OpenPocket\\bin\\openpocket-win.exe']), {
+    helperPath: 'C:\\OpenPocket\\bin\\openpocket-win.exe',
+    windowsPathsFile: undefined,
+    windowsPaths: undefined,
+    help: false,
+  })
+  assert.throws(() => parseConsoleCliArgs(['--helper', '\\\\server\\share\\openpocket-win.exe']))
   assert.deepEqual(parseConsoleCliArgs(['--windows-paths', 'C:\\Users\\alice\\windows-paths.json']), {
     helperPath: undefined,
     windowsPathsFile: 'C:\\Users\\alice\\windows-paths.json',

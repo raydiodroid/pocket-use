@@ -319,10 +319,10 @@ export async function launchDesktopBridge(executable:string,selection:BridgeSele
   } catch(error) {port.close();throw error}
 }
 
-/** Windows private WinRT and media workers, loaded only after explicit operator selection. */
+/** Windows private WinRT and media workers (single native exe or legacy 4-path bundle), loaded only after explicit operator selection. */
 export async function launchWindowsBridge(selection: BridgeSelection & {
     publisher?:string;confirmPublisher?:(address:string,signal:AbortSignal)=>Promise<boolean>;maximumDelayMs?:number},
-    paths: WindowsPaths, signal: AbortSignal) {
+    paths: string | WindowsPaths, signal: AbortSignal) {
   checkSelection(selection)
   if (selection.publisher !== undefined) checkSelection({...selection,localAddress:selection.publisher})
   if (selection.publisher === selection.localAddress ||

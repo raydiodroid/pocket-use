@@ -1,6 +1,6 @@
 # OpenPocket 架构与宿主契约
 
-OpenPocket 以跨平台纯 TypeScript / ESM 插件 [`dsh-openpocket`](../dsh-openpocket/README.md) 为核心（运行时零第三方依赖、零桌面 `.node` 扩展），让一个持续的 DeepSeek Harness（DSH）主会话或标准 stdio MCP 客户端独立接入 DJI Osmo Pocket 3 的画面、48 kHz 机身麦、三轴云台、相机控参与 ActiveTrack 6.0，底层由薄原生硬件桥（Apple Swift / Windows WinRT+Python+FFmpeg / Android 契约）处理受限 OS I/O。当前平台验收状态见[当前状态](STATUS.md)。
+OpenPocket 以跨平台纯 TypeScript / ESM 插件 [`dsh-openpocket`](../dsh-openpocket/README.md) 为核心（运行时零第三方依赖、零桌面 `.node` 扩展），让一个持续的 DeepSeek Harness（DSH）主会话或标准 stdio MCP 客户端独立接入 DJI Osmo Pocket 3 的画面、48 kHz 机身麦、三轴云台、相机控参与 ActiveTrack 6.0，底层由薄原生硬件桥（Apple Swift / Windows C++17 / WinRT / Media Foundation / Android 契约）处理受限 OS I/O。当前平台验收状态见[当前状态](STATUS.md)。
 
 ## 职责边界与装配
 
@@ -22,7 +22,7 @@ OpenPocket 以跨平台纯 TypeScript / ESM 插件 [`dsh-openpocket`](../dsh-ope
 | 协议与感知 | [duml.ts](../dsh-openpocket/src/duml.ts)、[commands.ts](../dsh-openpocket/src/commands.ts)、[telemetry.ts](../dsh-openpocket/src/telemetry.ts)、[gimbal.ts](../dsh-openpocket/src/gimbal.ts)、[datalink.ts](../dsh-openpocket/src/datalink.ts)、[livestream.ts](../dsh-openpocket/src/livestream.ts)、[stream-config.ts](../dsh-openpocket/src/stream-config.ts)、[observation.ts](../dsh-openpocket/src/observation.ts)、[vision.ts](../dsh-openpocket/src/vision.ts)、[speech.ts](../dsh-openpocket/src/speech.ts) | DUML 编解码与白名单注册表、遥测与参数回读解析、云台数学与限位证人、STA Datalink、BLE 起停播状态机、纯推流配置校验、16×9 差分、选帧与多路语音管线。 |
 | 控制台与工作台 | [pocket-command.ts](../dsh-openpocket/src/pocket-command.ts)、[console.ts](../dsh-openpocket/src/console.ts)、[sidebar-rpc.ts](../dsh-openpocket/src/sidebar-rpc.ts)、[client.ts](../dsh-openpocket/src/client.ts)、[ui-server.ts](../dsh-openpocket/src/ui-server.ts)、[panel-types.ts](../dsh-openpocket/src/panel-types.ts)、[panel-project.ts](../dsh-openpocket/src/panel-project.ts)、[panel-validate.ts](../dsh-openpocket/src/panel-validate.ts)、[capabilities.ts](../dsh-openpocket/src/capabilities.ts) | `/pocket` 命令与 DSH 侧栏中继、统一发现/连接/清理控制器、HTTP/SSE/MJPEG 工作台服务、字段投影、参数校验与按能力/身份鉴权。 |
 | 硬件端口与桥接 | [bridge.ts](../dsh-openpocket/src/bridge.ts)、[platform.ts](../dsh-openpocket/src/platform.ts)、[platform-config.ts](../dsh-openpocket/src/platform-config.ts)、[native-port.ts](../dsh-openpocket/src/native-port.ts)、[native-wire.ts](../dsh-openpocket/src/native-wire.ts)、[edge-policy.ts](../dsh-openpocket/src/edge-policy.ts)、[desktop-bridge.ts](../dsh-openpocket/src/desktop-bridge.ts)、[remote-bridge.ts](../dsh-openpocket/src/remote-bridge.ts) | 五原语端口契约、OS 适配器选择、原生线协议与二进制编解码、端侧命令白名单、本地/嵌入/WSS 桥接封装。 |
-| 本机 OS 适配 | `native/apple-*.mjs`、`native/windows.mjs`、`native/{interfaces,local-streams,saved-wifi-store,tls-websocket}.mjs` | 动态加载的 Apple/Windows 进程管理、私有管道、局域网接口、只读回环流、系统凭据与 TLS WebSocket。 |
+| 本机 OS 适配 | `native/apple-*.mjs`、`native/windows.mjs`、`native/{binary-resolver,interfaces,local-streams,saved-wifi-store,tls-websocket}.mjs` | 动态加载的 Apple/Windows 进程管理、私有管道、局域网接口、只读回环流、系统凭据与 TLS WebSocket。 |
 
 ## 五个硬件原语
 
@@ -37,7 +37,7 @@ OpenPocket 以跨平台纯 TypeScript / ESM 插件 [`dsh-openpocket`](../dsh-ope
 **平台实现**：
 - **macOS**：[bridges/apple/](../bridges/apple/) + [bridges/apple/macos/](../bridges/apple/macos/) 编译 `openpocket-mac`，通过私有管道连接 CoreBluetooth、VideoToolbox、AudioToolbox、钥匙串与 CoreWLAN（AP 自动切网退出时尝试恢复原网）。
 - **iOS**：Fish Pocket 内嵌 [bridges/apple/](../bridges/apple/) + 静态 N-API 绑定，使用私有 socketpair；详见 [iOS 集成指南](platforms/ios.md)。
-- **Windows**：自包含在 [bridges/windows/](../bridges/windows/)（WinRT GATT C++ + Python/FFmpeg/WinMM worker + `rtmp_receiver.py`），STA 模式，可选保存单条凭据到 Windows 凭据管理器；详见 [Windows 桥说明](../bridges/windows/README.md)。自定义宿主还可通过 `createWindowsHostBridge` 注入 `winrtGatt`/`localRtmp`/`wasapi`。
+- **Windows**：自包含在 [bridges/windows/](../bridges/windows/)，默认使用单个 `openpocket-win.exe`（WinRT GATT、Media Foundation、WIC、Winsock2 和 WinMM），兼容旧版 Python/FFmpeg 桥。支持 STA 模式，可选保存单条凭据到 Windows 凭据管理器。详见 [Windows 桥说明](../bridges/windows/README.md)。自定义宿主还可通过 `createWindowsHostBridge` 注入 `winrtGatt`/`localRtmp`/`wasapi`。
 - **Android**：DSH Go 复用同一 ESM 与 `createDesktopBridge` / `connectEmbeddedBridge`，见 [Android 桥接契约](platforms/android.md)。
 
 ## 原生管道与可选 WSS 远程桥
