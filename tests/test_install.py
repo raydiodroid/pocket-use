@@ -116,12 +116,27 @@ assert.deepEqual(detected.sort(), ['antigravity', 'claude-code', 'codex', 'curso
 
 const paths = mod.hostConfigPaths(home, 'darwin', {})
 for (const target of ['antigravity', 'codex', 'claude-code', 'cursor']) {
-  const entry = mod.buildMcpEntry(target, { mcpScript: '/abs/openpocket-mcp.mjs', platform: 'darwin' })
-  mod.applyMcpTarget(target, paths[target], entry)
+  const consoleStateFile = target === 'antigravity' ? paths.antigravityConsoleState : undefined
+  const entry = mod.buildMcpEntry(target, { mcpScript: '/abs/openpocket-mcp.mjs', consoleStateFile, platform: 'darwin' })
+  mod.applyMcpTarget(target, paths[target], entry, { consoleStateFile })
 }
 
 const agy = JSON.parse(readFileSync(paths.antigravity, 'utf8'))
-assert.deepEqual(agy.mcpServers.openpocket, { command: 'node', args: ['/abs/openpocket-mcp.mjs'] })
+assert.deepEqual(agy.mcpServers.openpocket, {
+  command: 'node',
+  args: ['/abs/openpocket-mcp.mjs', '--console-state-file', paths.antigravityConsoleState],
+})
+const agyManifest = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'plugins', 'openpocket', 'plugin.json'), 'utf8'))
+assert.equal(agyManifest.name, 'openpocket')
+assert.equal(agyManifest.displayName, 'OpenPocket')
+const agySidecar = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'plugins', 'openpocket', 'sidecars', 'console', 'sidecar.json'), 'utf8'))
+assert.equal(agySidecar.has_web_ui, true)
+assert.equal(agySidecar.ui_config.views[0].entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE')
+const agySidecarMain = join(home, '.gemini', 'config', 'plugins', 'openpocket', 'sidecars', 'console', 'main.mjs')
+assert.equal(existsSync(agySidecarMain), true)
+const mainSrc = readFileSync(agySidecarMain, 'utf8')
+assert.match(mainSrc, /validConsoleUrl/)
+assert.match(mainSrc, /new SidecarApp\(\)/)
 
 const claude = JSON.parse(readFileSync(paths['claude-code'], 'utf8'))
 assert.deepEqual(claude.mcpServers.openpocket, { type: 'stdio', command: 'node', args: ['/abs/openpocket-mcp.mjs'] })
@@ -138,6 +153,16 @@ assert.deepEqual(winEntry.args, [
   'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
   '--windows-paths',
   'C:\\Users\\me\\AppData\\Local\\OpenPocket\\windows-paths.json',
+])
+const winNativeEntry = mod.buildMcpEntry('codex', {
+  mcpScript: 'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
+  helperPath: 'C:\\Users\\me\\AppData\\Local\\OpenPocket\\bin\\openpocket-win.exe',
+  platform: 'win32',
+})
+assert.deepEqual(winNativeEntry.args, [
+  'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
+  '--helper',
+  'C:\\Users\\me\\AppData\\Local\\OpenPocket\\bin\\openpocket-win.exe',
 ])
 console.log('OK')
 """

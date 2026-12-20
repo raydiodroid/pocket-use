@@ -272,10 +272,16 @@ test('openpocket-mcp CLI parses flags cleanly and spawns end-to-end over stdio w
     helperPath: '/Applications/OpenPocket.app/Contents/MacOS/openpocket-mac',
     windowsPathsFile: undefined,
     windowsPaths: undefined,
+    consoleStateFile: undefined,
     openBrowser: true,
     noConsole: false,
     help: false,
   })
+  assert.equal(
+    parseMcpCliArgs(['--console-state-file', '/tmp/openpocket-console.json']).consoleStateFile,
+    '/tmp/openpocket-console.json',
+  )
+  assert.throws(() => parseMcpCliArgs(['--console-state-file', 'relative/console.json']))
   assert.throws(() => parseMcpCliArgs(['--helper', 'relative/path']))
 
   const rt = await startOpenPocketMcp({ noConsole: true }, { log: () => {} })

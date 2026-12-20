@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createPocketHost } from '../lib/host.js'
 import { createPocketConsole } from '../lib/console.js'
 import { openSystemBrowser } from '../lib/platform.js'
-import { validateWindowsPaths } from '../lib/platform-config.js'
+import { isWindowsExePath, validateWindowsPaths } from '../lib/platform-config.js'
 import { publicDiagnostic, StartupError } from '../lib/startup-diagnostics.js'
+import { defaultWindowsHelper } from '../native/windows.mjs'
 import {
   createMemoryAttachmentStore,
   createPocketMcpServer,
@@ -20,6 +21,7 @@ export function parseMcpCliArgs(argv) {
     helperPath: undefined,
     windowsPathsFile: undefined,
     windowsPaths: undefined,
+    consoleStateFile: undefined,
     openBrowser: false,
     noConsole: false,
     help: false,
@@ -30,15 +32,25 @@ export function parseMcpCliArgs(argv) {
     if (arg === '--help' || arg === '-h') { opts.help = true; continue }
     if (arg === '--open') { opts.openBrowser = true; continue }
     if (arg === '--no-console') { opts.noConsole = true; continue }
+    if (arg === '--console-state-file') {
+      const next = argv[++i]
+      if (!next || !isAbsolute(next)) throw new Error('Expected absolute file path after --console-state-file')
+      opts.consoleStateFile = next
+      continue
+    }
     if (arg === '--helper') {
       const next = argv[++i]
-      if (!next || !next.startsWith('/')) throw new Error('Expected absolute POSIX path after --helper')
+      if (!next || (!next.startsWith('/') && !isWindowsExePath(next))) {
+        throw new Error('Expected absolute POSIX path or local Windows .exe path after --helper')
+      }
       opts.helperPath = next
       continue
     }
     if (arg === '--windows-paths') {
       const next = argv[++i]
-      if (!next || !isAbsolute(next)) throw new Error('Expected absolute JSON file path after --windows-paths')
+      if (!next || (!isAbsolute(next) && !/^[a-z]:[\\/]/i.test(next))) {
+        throw new Error('Expected absolute JSON file path after --windows-paths')
+      }
       opts.windowsPathsFile = next
       continue
     }
@@ -89,6 +101,28 @@ export function resolveWindowsPathsConfig(parsed, env = process.env, home = home
   }
 }
 
+function writePrivateConsoleState(stateFile, url) {
+  if (!stateFile || !url) return
+  try {
+    mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 })
+    const tmp = `${stateFile}.${process.pid}.tmp`
+    const payload = JSON.stringify({ url, pid: process.pid, startedAt: new Date().toISOString() }) + '\n'
+    writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 })
+    try { chmodSync(tmp, 0o600) } catch {}
+    renameSync(tmp, stateFile)
+  } catch {
+    // Non-fatal: sidecar discovery is optional and must never block MCP startup.
+  }
+}
+
+function clearPrivateConsoleState(stateFile) {
+  if (!stateFile) return
+  try {
+    const raw = JSON.parse(readFileSync(stateFile, 'utf8'))
+    if (raw && raw.pid === process.pid) unlinkSync(stateFile)
+  } catch {}
+}
+
 export async function startOpenPocketMcp(options = {}, deps = {}) {
   const createConsole = deps.createConsole ?? createPocketConsole
   const openBrowser = deps.openBrowser ?? openSystemBrowser
@@ -128,6 +162,9 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
         localConsole: true,
         acceptsImages: () => true,
       })
+      if (options.consoleStateFile && consolePanel.url) {
+        writePrivateConsoleState(options.consoleStateFile, consolePanel.url)
+      }
       if (options.openBrowser && consolePanel.url) {
         void openBrowser(consolePanel.url, AbortSignal.timeout(5000)).catch(() => {
           log('[openpocket-mcp] Browser unavailable. Use pocket_console to open the local console.')
@@ -177,6 +214,7 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
         server.cancelAll()
         attachments.clear()
         offConn?.()
+        clearPrivateConsoleState(options.consoleStateFile)
         try { await consolePanel?.close() }
         finally { await host.dispose() }
       })()
@@ -210,21 +248,27 @@ if (isEntryPoint()) {
   if (parsed?.help) {
     process.stderr.write([
       'Usage: openpocket-mcp [options]',
-      '  --helper /abs/path          macOS helper executable path override',
-      '  --windows-paths /abs/file   Windows JSON with { python, worker, ble, ffmpeg }',
-      '  --python/--worker/--ble/--ffmpeg  Explicit Windows executable/script paths',
+      '  --helper /abs/path          Native helper path override (macOS openpocket-mac or Windows openpocket-win.exe)',
+      '  --windows-paths /abs/file   Legacy Windows JSON with { python, worker, ble, ffmpeg }',
+      '  --python/--worker/--ble/--ffmpeg  Explicit legacy Windows executable/script paths',
+      '  --console-state-file /abs/file  Write 0600 JSON with live console URL for UI sidecars',
       '  --open                      Open the local browser console on macOS',
       '  --no-console                Start MCP stdio without local browser console',
     ].join('\n') + '\n')
   } else if (parsed) {
     try {
       const windowsPaths = resolveWindowsPathsConfig(parsed)
-      if (process.platform === 'win32' && !parsed.noConsole && !windowsPaths) {
-        process.stderr.write('[openpocket-mcp] No unique OpenPocket bridge configuration. Specify --windows-paths.\n')
+      const hasNativeWinHelper = process.platform === 'win32' && (
+        (isWindowsExePath(parsed.helperPath) && existsSync(parsed.helperPath)) ||
+        existsSync(defaultWindowsHelper())
+      )
+      if (process.platform === 'win32' && !parsed.noConsole && !windowsPaths && !hasNativeWinHelper) {
+        process.stderr.write('[openpocket-mcp] No OpenPocket Windows bridge found. Run `node scripts/install.mjs` or pass --helper / --windows-paths.\n')
       }
       const runtime = await startOpenPocketMcp({
         helperPath: parsed.helperPath,
         windowsPaths,
+        consoleStateFile: parsed.consoleStateFile,
         openBrowser: parsed.openBrowser,
         noConsole: parsed.noConsole,
       })
