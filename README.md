@@ -1,10 +1,16 @@
-![OpenPocket](docs/assets/hero.jpg)
+![OpenPocket](docs/assets/hero.png)
 
 <div align="center">
 
 # OpenPocket
 
-**把 DJI Osmo Pocket 3 无线接入 AI Agent（DeepSeek Harness / MCP）或本机控制台，无需 DJI Mimo。**
+**DJI Osmo Pocket 3 的无线具身相机控制层与 DeepSeek Harness / MCP 插件。**
+
+[![GitHub Release](https://img.shields.io/github/v/release/raydiodroid/openpocket?include_prereleases&style=flat-square&label=release&color=4D6BFE)](https://github.com/raydiodroid/openpocket/releases)
+[![Downloads](https://img.shields.io/github/downloads/raydiodroid/openpocket/total?style=flat-square&label=downloads&color=0ea5e9)](https://github.com/raydiodroid/openpocket/releases)
+[![License](https://img.shields.io/github/license/raydiodroid/openpocket?style=flat-square&color=10b981)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-339933?style=flat-square&logo=node.js&logoColor=white)](docs/INSTALL.md)
+[![GitHub Stars](https://img.shields.io/github/stars/raydiodroid/openpocket?style=flat-square)](https://github.com/raydiodroid/openpocket/stargazers)
 
 **简体中文** · [English](README_EN.md)
 
@@ -12,55 +18,69 @@
 
 ---
 
-## 功能
+## 核心能力
 
-- **无线音视频**：BLE 配对入网，局域网 RTMP 实时回传最高 `1080p / 30 fps` 画面与 `48 kHz` 机身麦（可选同步录卡）
-- **三轴云台控制**：STA `UDP:9004` 连续速度控制（`5–120°/s`）、指定角度转向、机位预设、多点巡航与 4 种云台模式
-- **机身原生跟随**：直播不断流下框选或调用工具启用 ActiveTrack 6.0
-- **直播态相机控制**：实时 `1.0×–4.0×` 变焦、对焦、产品展示、曝光、白平衡与抗频闪
-- **低开销视觉与隐私**：`16×9` 画面亮度差分检测、Web 控制台、一键隐私暂停、可选 `127.0.0.1` 只读音视频流
-- **零第三方运行时依赖**：核心插件为纯 TypeScript / 预构建 ESM，原生支持 macOS 与 Windows
+- **AI 相机感知与控制**：面向 DeepSeek Harness 及各类 MCP 客户端提供实时视觉、机身音频与设备控制工具，使 AI 能够自主完成场景观察、视角调整与拍摄调度。
+- **覆盖绝大部分机身原生控制功能**：无线接管 DJI Osmo Pocket 3 的三轴云台运动（连续转向、精确定位、回中、180° 翻转、多点巡航与即时制动）、机身原生 ActiveTrack 6.0 目标跟踪，以及直播态变焦、对焦、曝光、白平衡与同步录卡。
+- **本机 Web 控制台与隐私边界**：内置本机控制台，提供实时预览、360° 云台摇杆操控、工作模式切换与一键隐私暂停，可在 AI 自动控制与人工操控之间即时切换。
+- **本机只读音视频流**：支持按需输出本机只读音视频流，便于接入录屏、推流或外部视觉处理流程。
 
 ## 安装
 
-环境要求：`Node.js 22.13+`（macOS 需 `macOS 14+` + `Swift CLI`；Windows 需 `Python 3.10+` + `FFmpeg` + VS C++17 `cl.exe`）。
+支持 **macOS** 与 **Windows**（需 `Node.js 22.13+`；源码构建时 macOS 需 `Swift CLI`，Windows 仅需 VS C++17 `cl.exe`，无需 Python 或 FFmpeg）。
 
 ```sh
 git clone https://github.com/raydiodroid/openpocket.git
 cd openpocket
-
-# 自动识别并安装到本机已有的宿主（DSH / Antigravity / Codex / Claude / Cursor / Gemini CLI）
 node scripts/install.mjs --target auto
 ```
 
-指定单个或多个宿主：
+指定目标宿主（`dsh` / `antigravity` / `codex` / `claude-code` / `claude-desktop` / `cursor` / `gemini`）：
 
 ```sh
 node scripts/install.mjs --target dsh
-node scripts/install.mjs --target antigravity
-node scripts/install.mjs --target codex
-node scripts/install.mjs --target claude-code,cursor
+node scripts/install.mjs --target antigravity,codex
 ```
 
-仅启动独立本机控制台（macOS / Windows）：
+> 完整配置（DSH 桌面导入、Windows `windowsPaths`、各客户端 CLI / JSON / TOML 配置）见 [docs/INSTALL.md](docs/INSTALL.md)。
 
-```sh
-node scripts/install.mjs
-node dsh-openpocket/bin/openpocket-console.mjs
+## 使用
+
+1. **启动控制面板**：
+   - **DeepSeek Harness**：重启 DSH，在对话中输入 `/pocket` 或打开右侧栏 **OpenPocket** 卡片。
+   - **MCP 客户端（Antigravity / Codex / Claude / Cursor）**：重启客户端，调用 `pocket_console` 获取本机控制台地址并在浏览器中打开。
+   - **独立本机控制台（macOS / Windows）**：执行 `node dsh-openpocket/bin/openpocket-console.mjs`，在浏览器中打开终端输出的地址。
+2. **建立设备连接**：开启 Pocket 3 电源，在控制台点击「扫描附近设备」→ 选择目标设备 → 填写局域网或热点 Wi-Fi 凭据 → 点击「配对并起播」（首次配对需在机身屏幕确认）。
+3. **预览与控制**：起播后实时画面自动呈现在取景窗中；随后可通过对话调用 AI 工具读取画面、驱动云台、启停 ActiveTrack 6.0 目标跟踪或调节光学参数，亦可在控制台使用摇杆人工介入或触发「隐私暂停」。
+
+## 系统架构
+
+![OpenPocket 系统架构](docs/assets/architecture.zh.png)
+
+OpenPocket 将 Pocket 3 的无线协议封装为标准化的 AI 工具、本机 Web 控制台与只读音视频流，内部采用两层无环架构：
+
+- **原生硬件桥层（`bridges/`）**：薄 OS 适配层——macOS 使用单文件 Swift 助手（CoreBluetooth / VideoToolbox / AudioToolbox / Keychain），Windows 使用单文件原生 C++17 助手（WinRT / Media Foundation / WIC / Winsock2 / WinMM）——负责蓝牙配对、局域网实时音视频解码、无线控制通道与音频设备管理。
+- **零依赖纯 ESM 核心（`dsh-openpocket/`）**：纯 TypeScript 预构建 ESM，第三方 npm 运行时依赖为 `0`。统一封装协议编解码与安全白名单、云台运动标定与限位保护、画面变化检测、AI 工具集、标准 MCP Server 与本机 Web 控制台。
+- **隐私与凭据边界**：隐私暂停立即清空并阻断向宿主、AI 与本机流的音视频分发；单条 Wi-Fi 凭据按需保存于系统钥匙串或 Windows 凭据管理器，不进入网页响应与诊断日志。
+
+### 仓库结构
+
+```text
+OpenPocket/
+├── dsh-openpocket/   # 零依赖核心插件（纯 TS / 预构建 ESM / 14 工具 / MCP Server / Web 控制台）
+├── bridges/          # 平台原生硬件桥：apple/（macOS Swift）· windows/（WinRT + Media Foundation C++17）
+├── scripts/          # 跨平台安装（install.mjs）、离线打包（package_openpocket.py）与文档校验
+├── tools/            # DJI 协议参考实现与离线 CLI（DUML / UDP Datalink / RNDIS / Livestream）
+├── tests/            # Python 单测、Swift 冒烟、宿主联测（harness/）与性能基准（bench/）
+└── docs/             # 架构设计、平台指南、实机状态、交付验收与协议参考
 ```
-
-> 完整安装说明（DSH 桌面导入、Windows `windowsPaths`、各客户端 CLI / JSON / TOML 配置）见 [docs/INSTALL.md](docs/INSTALL.md)。
-
-## 架构
-
-![OpenPocket Architecture](docs/assets/architecture.svg)
 
 ## 文档
 
 - **安装与平台**：[完整安装指南](docs/INSTALL.md) · [macOS](docs/platforms/macos.md) · [Windows](bridges/windows/README.md)
-- **核心与工具**：[dsh-openpocket（14 个 AI 工具说明）](dsh-openpocket/README.md) · [系统架构](docs/ARCHITECTURE.md) · [平台状态](docs/STATUS.md) · [打包与交付](docs/DELIVERY.md)
-- **协议研究**：[DUML 命令表](docs/research/DUML_COMMAND_TABLE.md) · [USB 与机身屏显调研](docs/research/USB_AND_DISPLAY_BOUNDARY.md) · [迁入说明](docs/MIGRATION.md)
-- **移动端适配（暂未接入/真机测试）**：[iOS 集成文档](docs/platforms/ios.md)（共享 Swift/N-API 源码已通过编译检查）· [Android 桥接契约](docs/platforms/android.md)（仅协议规范，未实现原生端）
+- **核心与工具**：[14 个 AI 工具说明](dsh-openpocket/README.md) · [详细架构与五原语契约](docs/ARCHITECTURE.md) · [平台状态](docs/STATUS.md) · [打包与交付](docs/DELIVERY.md)
+- **协议参考**：[DUML 命令表](docs/research/DUML_COMMAND_TABLE.md) · [USB 与机身屏显调研](docs/research/USB_AND_DISPLAY_BOUNDARY.md)
+- **移动端适配（暂未接入/真机测试）**：[iOS 集成文档](docs/platforms/ios.md)（共享源码已通过编译检查）· [Android 桥接契约](docs/platforms/android.md)（仅协议规范，未实现原生端）
 
 ## 离线验证
 

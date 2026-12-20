@@ -1,10 +1,16 @@
-![OpenPocket](docs/assets/hero.jpg)
+![OpenPocket](docs/assets/hero.png)
 
 <div align="center">
 
 # OpenPocket
 
-**Connect DJI Osmo Pocket 3 wirelessly to AI agents (DeepSeek Harness / MCP) or a local console — without DJI Mimo.**
+**Wireless embodied camera control layer and DeepSeek Harness / MCP plugin for DJI Osmo Pocket 3.**
+
+[![GitHub Release](https://img.shields.io/github/v/release/raydiodroid/openpocket?include_prereleases&style=flat-square&label=release&color=4D6BFE)](https://github.com/raydiodroid/openpocket/releases)
+[![Downloads](https://img.shields.io/github/downloads/raydiodroid/openpocket/total?style=flat-square&label=downloads&color=0ea5e9)](https://github.com/raydiodroid/openpocket/releases)
+[![License](https://img.shields.io/github/license/raydiodroid/openpocket?style=flat-square&color=10b981)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-339933?style=flat-square&logo=node.js&logoColor=white)](docs/INSTALL.md)
+[![GitHub Stars](https://img.shields.io/github/stars/raydiodroid/openpocket?style=flat-square)](https://github.com/raydiodroid/openpocket/stargazers)
 
 [简体中文](README.md) · **English**
 
@@ -12,55 +18,69 @@
 
 ---
 
-## Features
+## Capabilities
 
-- **Wireless Video & Audio**: BLE pairing and Wi-Fi join with local RTMP streaming up to `1080p / 30 fps` + `48 kHz` built-in mic (optional `copy2SD` recording)
-- **3-Axis Gimbal Control**: Continuous `5–120°/s` velocity control over STA `UDP:9004`, relative/absolute moves, presets, multi-point patrols, and 4 gimbal modes
-- **Onboard ActiveTrack 6.0**: Box-select in the viewfinder or trigger subject tracking via tool calls without dropping the stream
-- **Live Camera Parameters**: `1.0×–4.0×` zoom, autofocus, Product Showcase, exposure, white balance, and anti-flicker while streaming
-- **Vision Diff & Local Streams**: `16×9` luma-grid change detection, web console, one-click privacy pause, and optional `127.0.0.1` read-only video/audio streams
-- **Zero Runtime Dependencies**: Pure TypeScript / prebuilt ESM core with native bridges for macOS and Windows
+- **AI Camera Perception & Control**: Exposes live video, onboard audio, and device control interfaces to DeepSeek Harness and MCP clients, enabling AI agents to observe scenes, adjust framing, and orchestrate capture operations via tool calls.
+- **Comprehensive Native Control Coverage**: Wirelessly supports the vast majority of DJI Osmo Pocket 3's native controls, including 3-axis gimbal motion (continuous steering, positioning, recenter, 180° flip, multi-point patrols, and instant braking), onboard ActiveTrack 6.0 subject tracking, plus live zoom, autofocus, exposure, white balance, and microSD recording.
+- **Local Web Console & Privacy Controls**: Provides a built-in local console featuring live preview, a 360° gimbal pad, mode switching, and one-click Privacy Pause for immediate switching between automated AI control and manual operation.
+- **Local Read-Only Media Streams**: Optionally publishes local read-only video and audio streams for external recording, broadcasting, or vision processing pipelines.
 
-## Install
+## Installation
 
-Requirements: `Node.js 22.13+` (macOS: `macOS 14+` + `Swift CLI`; Windows: `Python 3.10+` + `FFmpeg` + VS C++17 `cl.exe`).
+Supports **macOS** and **Windows** (`Node.js 22.13+`; building from source requires `Swift CLI` on macOS, or VS C++17 `cl.exe` on Windows — no Python or FFmpeg required).
 
 ```sh
 git clone https://github.com/raydiodroid/openpocket.git
 cd openpocket
-
-# Auto-detect installed hosts (DSH / Antigravity / Codex / Claude / Cursor / Gemini CLI)
 node scripts/install.mjs --target auto
 ```
 
-Or target specific hosts:
+Target specific hosts (`dsh` / `antigravity` / `codex` / `claude-code` / `claude-desktop` / `cursor` / `gemini`):
 
 ```sh
 node scripts/install.mjs --target dsh
-node scripts/install.mjs --target antigravity
-node scripts/install.mjs --target codex
-node scripts/install.mjs --target claude-code,cursor
+node scripts/install.mjs --target antigravity,codex
 ```
 
-Standalone local console (macOS / Windows):
+> Complete configuration (DSH Desktop import, Windows `windowsPaths`, manual CLI / JSON / TOML setup): [docs/INSTALL.md](docs/INSTALL.md) *(CN)*.
 
-```sh
-node scripts/install.mjs
-node dsh-openpocket/bin/openpocket-console.mjs
-```
+## Usage
 
-> Full setup guide (DSH Desktop import, Windows `windowsPaths`, host CLI / JSON / TOML configs): [docs/INSTALL.md](docs/INSTALL.md) *(CN)*.
+1. **Launch the Console**:
+   - **DeepSeek Harness**: Restart DSH, then enter `/pocket` in chat or open the **OpenPocket** card in the right sidebar.
+   - **MCP Clients (Antigravity / Codex / Claude / Cursor)**: Restart your client, invoke `pocket_console`, and open the returned local URL in a browser.
+   - **Standalone Console (macOS / Windows)**: Run `node dsh-openpocket/bin/openpocket-console.mjs` and open the printed local URL in a browser.
+2. **Establish Device Connection**: Power on Pocket 3, click **Scan**, select the device, enter LAN or hotspot Wi-Fi credentials, and click **Pair & Start** (approve on the camera screen on initial pairing).
+3. **Preview & Control**: Live video appears in the viewfinder automatically. Invoke AI tools in conversation for scene capture, gimbal steering, ActiveTrack 6.0 tracking, or live optical controls, or intervene manually via the console joystick and **Privacy Pause**.
 
 ## Architecture
 
-![OpenPocket Architecture](docs/assets/architecture.svg)
+![OpenPocket Architecture](docs/assets/architecture.en.png)
+
+OpenPocket wraps Pocket 3's wireless protocol into standardized AI tools, a local Web Console, and read-only media streams through a two-layer acyclic architecture:
+
+- **Native Hardware Bridges (`bridges/`)**: Thin OS adapters — single-binary Swift helper on macOS (CoreBluetooth / VideoToolbox / AudioToolbox / Keychain) and single-binary native C++17 helper on Windows (WinRT / Media Foundation / WIC / Winsock2 / WinMM) — handling BLE pairing, local live A/V decoding, wireless control transport, and audio devices.
+- **Zero-Dependency ESM Core (`dsh-openpocket/`)**: Written in pure TypeScript and prebuilt as ESM with `0` third-party npm runtime dependencies. Implements protocol framing and command safety allowlists, calibrated gimbal motion with limit protection, visual change detection, AI tools, a standard MCP server, and the local Web Console.
+- **Privacy & Credential Boundaries**: Privacy pause immediately halts and flushes media delivery to hosts, AI sessions, and local streams; optional single-network Wi-Fi credentials are stored strictly in Apple Keychain or Windows Credential Manager and excluded from web responses and diagnostics.
+
+### Repository Layout
+
+```text
+OpenPocket/
+├── dsh-openpocket/   # Zero-dep core plugin (Pure TS / prebuilt ESM / 14 tools / MCP / Web Console)
+├── bridges/          # Native hardware bridges: apple/ (macOS Swift) · windows/ (WinRT + Media Foundation C++17)
+├── scripts/          # Cross-platform installer (install.mjs), packager (package_openpocket.py) & doc checker
+├── tools/            # DJI protocol reference & offline CLIs (DUML / UDP Datalink / RNDIS / Livestream)
+├── tests/            # Python unit tests, Swift smoke, host harnesses (harness/) & benchmarks (bench/)
+└── docs/             # Architecture, platform guides, status, delivery & protocol reference
+```
 
 ## Documentation
 
 - **Setup & Platforms**: [Install Guide](docs/INSTALL.md) · [macOS](docs/platforms/macos.md) · [Windows](bridges/windows/README.md)
-- **Core & Tools**: [dsh-openpocket (14 AI Tools)](dsh-openpocket/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Status](docs/STATUS.md) · [Delivery](docs/DELIVERY.md)
-- **Protocol Research**: [DUML Command Table](docs/research/DUML_COMMAND_TABLE.md) · [USB & Display Audit](docs/research/USB_AND_DISPLAY_BOUNDARY.md) · [Migration](docs/MIGRATION.md)
-- **Mobile (Not Yet Integrated / Untested)**: [iOS Integration](docs/platforms/ios.md) (shared Swift/N-API source typechecks; not tested on device) · [Android Contract](docs/platforms/android.md) (protocol spec only; native bridge unimplemented)
+- **Core & Tools**: [14 AI Tools](dsh-openpocket/README.md) · [Architecture & 5-Primitive Contract](docs/ARCHITECTURE.md) · [Status](docs/STATUS.md) · [Delivery](docs/DELIVERY.md)
+- **Protocol Reference**: [DUML Command Table](docs/research/DUML_COMMAND_TABLE.md) · [USB & Display Audit](docs/research/USB_AND_DISPLAY_BOUNDARY.md)
+- **Mobile (Not Yet Integrated / Untested)**: [iOS Integration](docs/platforms/ios.md) (shared Swift/N-API source typechecks; untested on device) · [Android Contract](docs/platforms/android.md) (protocol spec only; native bridge unimplemented)
 
 ## Verification
 
