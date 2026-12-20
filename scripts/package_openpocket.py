@@ -24,7 +24,19 @@ APPLE = ['bridges/apple/'+p for p in """OpenPocketBridgeProtocol.swift EmbeddedB
 MediaDecoder.swift OpenPocketAudioCore.swift OpenPocketBleCore.swift PocketMedia.swift OpenPocketRtmpCore.swift OpenPocketBinding.c
 OpenPocketIOSLifecycle.swift OpenPocketBridgeSelfTest.swift OpenPocketBinding.h InfoPlist_OpenPocket_Additions.xml
 macos/main.swift macos/Info.plist macos/build-mac-helper.sh""".split()] + ['docs/platforms/ios.md', 'LICENSE']
-WINDOWS = ['bridges/windows/'+p for p in ['ble.cpp','win_media.py','win_audio.py','win_wifi.py','win_saved_wifi.py','worker.py','rtmp_receiver.py','README.md']] + ['LICENSE']
+WINDOWS = ['bridges/windows/'+p for p in [
+    'ble.cpp', 'build-win-helper.cmd', 'win_media.py', 'win_audio.py', 'win_wifi.py', 'win_saved_wifi.py',
+    'worker.py', 'rtmp_receiver.py', 'README.md',
+    'native/win_common.hpp', 'native/win_common.cpp',
+    'native/win_ble.hpp', 'native/win_ble.cpp',
+    'native/win_wifi.hpp', 'native/win_wifi.cpp',
+    'native/win_saved_wifi.hpp', 'native/win_saved_wifi.cpp',
+    'native/win_wic.hpp', 'native/win_wic.cpp',
+    'native/win_audio.hpp', 'native/win_audio.cpp',
+    'native/win_mf_decoder.hpp', 'native/win_mf_decoder.cpp',
+    'native/win_rtmp.hpp', 'native/win_rtmp.cpp',
+    'native/win_main.cpp',
+]] + ['LICENSE']
 SECRET = re.compile(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{24,}|gh[pousr]_[A-Za-z0-9]{32,}|AKIA[A-Z0-9]{16})'
                     rb'|/(?:Users|home)/[a-z0-9_.-]+/|[a-z]:\\+Users\\+[a-z0-9_.-]+\\+'
                     rb'|https?://[^\s/@\'"<>]+:[^\s/@\'"<>]+@[a-zA-Z0-9]'
