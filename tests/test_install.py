@@ -1,0 +1,148 @@
+"""Offline tests for the cross-platform scripts/install.mjs installer."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+INSTALLER = ROOT / 'scripts' / 'install.mjs'
+
+
+@unittest.skipUnless(shutil.which('node'), 'requires Node.js')
+class InstallerTests(unittest.TestCase):
+    def run_node(self, script, *args):
+        res = subprocess.run(
+            ['node', '--input-type=module', '-e', script, INSTALLER.as_uri(), *args],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def test_help_and_dry_run_do_not_write(self):
+        out = subprocess.run(
+            ['node', str(INSTALLER), '--help'],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(out.returncode, 0)
+        self.assertIn('--target', out.stdout)
+
+        dry = subprocess.run(
+            ['node', str(INSTALLER), '--target', 'antigravity,codex,dsh', '--dry-run'],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn('[dry-run] registered antigravity', dry.stdout)
+        self.assertIn('[dry-run] registered codex', dry.stdout)
+        self.assertIn('[dry-run] install into DSH', dry.stdout)
+
+    def test_merge_json_and_codex_toml_preserve_existing_entries(self):
+        script = r"""
+import assert from 'node:assert/strict'
+const mod = await import(process.argv[1])
+
+const jsonOut = mod.mergeMcpJson(
+  JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'npx', args: ['-y', 'foo'] } } }),
+  'openpocket',
+  { command: 'node', args: ['/repo/openpocket-mcp.mjs'] },
+)
+const parsed = JSON.parse(jsonOut)
+assert.equal(parsed.theme, 'dark')
+assert.deepEqual(parsed.mcpServers.other, { command: 'npx', args: ['-y', 'foo'] })
+assert.deepEqual(parsed.mcpServers.openpocket, { command: 'node', args: ['/repo/openpocket-mcp.mjs'] })
+
+const initialToml = [
+  'model = "gpt-5"',
+  '',
+  '[mcp_servers.other]',
+  'command = "npx"',
+  'args = ["-y", "foo"]',
+  '',
+  '[mcp_servers.openpocket]',
+  'command = "old"',
+  'args = ["/old.mjs"]',
+  '',
+  '[profiles.work]',
+  'approval_policy = "on-request"',
+  '',
+].join('\n')
+
+const updatedToml = mod.mergeCodexToml(initialToml, 'openpocket', {
+  command: 'node',
+  args: ['C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs', '--windows-paths', 'C:\\Users\\me\\windows-paths.json'],
+})
+assert.match(updatedToml, /model = "gpt-5"/)
+assert.match(updatedToml, /\[mcp_servers\.other\]/)
+assert.match(updatedToml, /command = "node"/)
+assert.match(updatedToml, /C:\\\\OpenPocket\\\\dsh-openpocket\\\\bin\\\\openpocket-mcp\.mjs/)
+assert.match(updatedToml, /\[profiles\.work\]/)
+assert.doesNotMatch(updatedToml, /command = "old"/)
+
+const appendedToml = mod.mergeCodexToml('model = "gpt-5"\n', 'openpocket', {
+  command: 'node',
+  args: ['/repo/openpocket-mcp.mjs'],
+})
+assert.match(appendedToml, /model = "gpt-5"\n\n\[mcp_servers\.openpocket\]\ncommand = "node"\nargs = \["\/repo\/openpocket-mcp\.mjs"\]\n/)
+console.log('OK')
+"""
+        self.assertEqual(self.run_node(script).strip(), 'OK')
+
+    def test_apply_targets_in_isolated_temp_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = r"""
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+const mod = await import(process.argv[1])
+const home = process.argv[2]
+
+mkdirSync(join(home, '.gemini', 'config'), { recursive: true })
+mkdirSync(join(home, '.codex'), { recursive: true })
+mkdirSync(join(home, '.cursor'), { recursive: true })
+mkdirSync(join(home, '.claude'), { recursive: true })
+
+const detected = mod.detectInstalledHosts({
+  home,
+  platform: 'darwin',
+  env: {},
+  exists: p => p.startsWith(home) && existsSync(p),
+  hasCli: () => false,
+})
+assert.deepEqual(detected.sort(), ['antigravity', 'claude-code', 'codex', 'cursor'])
+
+const paths = mod.hostConfigPaths(home, 'darwin', {})
+for (const target of ['antigravity', 'codex', 'claude-code', 'cursor']) {
+  const entry = mod.buildMcpEntry(target, { mcpScript: '/abs/openpocket-mcp.mjs', platform: 'darwin' })
+  mod.applyMcpTarget(target, paths[target], entry)
+}
+
+const agy = JSON.parse(readFileSync(paths.antigravity, 'utf8'))
+assert.deepEqual(agy.mcpServers.openpocket, { command: 'node', args: ['/abs/openpocket-mcp.mjs'] })
+
+const claude = JSON.parse(readFileSync(paths['claude-code'], 'utf8'))
+assert.deepEqual(claude.mcpServers.openpocket, { type: 'stdio', command: 'node', args: ['/abs/openpocket-mcp.mjs'] })
+
+const codex = readFileSync(paths.codex, 'utf8')
+assert.match(codex, /\[mcp_servers\.openpocket\]/)
+
+const winEntry = mod.buildMcpEntry('antigravity', {
+  mcpScript: 'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
+  windowsPathsFile: 'C:\\Users\\me\\AppData\\Local\\OpenPocket\\windows-paths.json',
+  platform: 'win32',
+})
+assert.deepEqual(winEntry.args, [
+  'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
+  '--windows-paths',
+  'C:\\Users\\me\\AppData\\Local\\OpenPocket\\windows-paths.json',
+])
+console.log('OK')
+"""
+            self.assertEqual(self.run_node(script, tmp).strip(), 'OK')
+
+
+if __name__ == '__main__':
+    unittest.main()

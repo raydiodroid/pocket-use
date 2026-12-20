@@ -163,7 +163,7 @@ def package(out):
             for m in members:
                 if m.uname or m.gname or m.uid or m.gid:
                     raise ValueError('Unexpected package owner metadata')
-                if m.name.startswith('package/bin/') and not m.mode & 0o111:
+                if sys.platform != 'win32' and m.name.startswith('package/bin/') and not m.mode & 0o111:
                     raise ValueError('Non-executable CLI entry')
                 if not m.isfile() or archive.extractfile(m).read()!=checked(pkg,m.name[8:]):
                     raise ValueError('Package member mismatch')
