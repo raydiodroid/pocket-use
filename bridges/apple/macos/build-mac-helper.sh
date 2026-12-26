@@ -14,6 +14,7 @@ trap 'rm -f "$stage/helper"; rmdir "$stage" 2>/dev/null || true' EXIT
 swiftc -swift-version 5 -target "$arch-apple-macos14" -warnings-as-errors \
   "$root"/bridges/apple/*.swift "$root/bridges/apple/macos/main.swift" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$root/bridges/apple/macos/Info.plist" -o "$stage/helper"
+/usr/bin/codesign --force --sign - "$stage/helper"
 mv -f "$stage/helper" "$helper"
 rmdir "$stage"
 if [ "${1:-}" = --build-only ]; then echo "$helper"; exit 0; fi

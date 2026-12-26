@@ -190,7 +190,7 @@ async function smoke() {
       for(let i=0;i<100 && (!ctx.get('pocketUse') || !commands.find(agent,'pocket'));i++) await delay(20)
       assert(ctx.get('pocketUse'))
       const names=tools.getAll(agent).map(t=>t.name).filter(n=>n.startsWith('pocket_'))
-      assert.equal(new Set(names).size,14)
+      assert.equal(new Set(names).size,15)
       assert.equal((await tool('status')).rtmp,'stopped')
       console.log('Native tools registered:',names.length,'/pocket:',!!commands.find(agent,'pocket'))
       return fiber

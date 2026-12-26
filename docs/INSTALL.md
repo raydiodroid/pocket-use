@@ -40,11 +40,19 @@ node scripts/install.mjs --target auto
 
 ## DeepSeek Harness（DSH）
 
-### 通过 CLI 安装
+### 通过 CLI 或插件市场安装
+
+发布至 npm / DSH 插件市场后，可直接按包名一键安装（自动拉取对应平台的预编译原生二进制子包）：
+
+```sh
+dsh plugin --profile desktop add dsh-pocket-use
+```
+
+从本地源码构建并安装：
 
 ```sh
 node scripts/install.mjs --target dsh
-# 或手动指定 profile：
+# 或手动指定本地 .tgz 归档：
 dsh plugin --profile desktop add ./outputs/release/dsh-pocket-use-0.1.0.tgz
 ```
 

@@ -88,7 +88,9 @@ export function stageNpmRelease(opts) {
   const sourceManifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'))
   const version = sourceManifest.version
   const mainName = opts.mainName || sourceManifest.name
-  const repoUrl = 'https://github.com/raydiodroid/pocket-use.git'
+  const repoUrl = 'git+https://github.com/raydiodroid/pocket-use.git'
+  const homepageUrl = 'https://github.com/raydiodroid/pocket-use#readme'
+  const bugsUrl = 'https://github.com/raydiodroid/pocket-use/issues'
 
   mkdirSync(opts.outDir, { recursive: true })
 
@@ -128,10 +130,12 @@ export function stageNpmRelease(opts) {
       version,
       description: `Prebuilt native PocketUse hardware bridge for ${targetKey}`,
       license: sourceManifest.license,
+      homepage: homepageUrl,
+      bugs: { url: bugsUrl },
+      repository: { type: 'git', url: repoUrl },
       os: [info.os],
       cpu: [info.cpu],
       files,
-      repository: { type: 'git', url: repoUrl },
       publishConfig: { access: 'public' },
     }
     writeFileSync(join(pkgDir, 'package.json'), JSON.stringify(binManifest, null, 2) + '\n', 'utf8')
@@ -153,15 +157,34 @@ export function stageNpmRelease(opts) {
   const mainManifest = {
     ...sourceManifest,
     name: mainName,
-    description: 'Wireless DJI Osmo Pocket 3 vision, audio, ActiveTrack 6.0, and 3-axis gimbal plugin for DeepSeek Harness (DSH) and MCP hosts',
-    keywords: ['dsh', 'dsh-plugin', 'mcp', 'dji', 'osmo-pocket-3', 'gimbal', 'camera', 'embodied-ai'],
+    description: 'Wireless Pocket gimbal camera (such as Osmo Pocket 3) vision, audio, ActiveTrack 6.0, and 3-axis gimbal plugin for DeepSeek Harness (DSH) and MCP hosts',
+    keywords: [
+      'deepseek',
+      'deepseek-harness',
+      'dsh',
+      'dsh-plugin',
+      'mcp',
+      'pocket-3',
+      'osmo-pocket-3',
+      'gimbal',
+      'camera',
+      'embodied-ai',
+    ],
+    homepage: homepageUrl,
+    bugs: { url: bugsUrl },
+    repository: { type: 'git', url: repoUrl, directory: 'dsh-pocket-use' },
     engines: { node: '>=22.13.0' },
-    repository: { type: 'git', url: repoUrl },
+    peerDependencies: { '@deepseek-ai/cordis': '*' },
+    peerDependenciesMeta: { '@deepseek-ai/cordis': { optional: true } },
     optionalDependencies,
     publishConfig: { access: 'public' },
   }
   delete mainManifest.private
-  delete mainManifest.scripts?.prepack
+  if (mainManifest.scripts) {
+    for (const hook of ['preinstall', 'install', 'postinstall', 'prepare', 'prepack']) {
+      delete mainManifest.scripts[hook]
+    }
+  }
 
   writeFileSync(join(mainDir, 'package.json'), JSON.stringify(mainManifest, null, 2) + '\n', 'utf8')
   stagedPackages.push({ kind: 'main', targetKey: 'main', name: mainName, dir: mainDir, hasBinary: true })

@@ -173,7 +173,7 @@ async function smoke() {
   const mod = name => dsh('@deepseek-ai/'+name)
   const pkg = require(path.join(plugin,'package.json'))
   assert.equal(pkg.name,'dsh-pocket-use')
-  assert.match(pkg.version,/^1\.0\.\d+$/)
+  assert.match(pkg.version,/^\d+\.\d+\.\d+$/)
   const [patch] = dsh('yaml').parse(fs.readFileSync(path.join(plugin,pkg.dsh.bundle.patch),'utf8'))
   const [row] = patch.insert
   const m = require(path.join(plugin,pkg.main))

@@ -64,6 +64,7 @@ jobs:
           POCKET_USE_HELPER: ${{ github.workspace }}/dist/binaries/${{ matrix.target }}/pocket-use-mac
         run: |
           sh bridges/apple/macos/build-mac-helper.sh --build-only
+          /usr/bin/codesign --verify --verbose "$POCKET_USE_HELPER"
           file "$POCKET_USE_HELPER"
           ls -lh "$POCKET_USE_HELPER"
       - name: Run macOS Swift protocol contract test (arm64 host)

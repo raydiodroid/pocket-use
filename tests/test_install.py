@@ -296,6 +296,23 @@ console.log('OK')
             self.assertEqual(res.returncode, 0, res.stderr)
             main_pkg = json.loads((out_dir / 'pkg-main' / 'package.json').read_text(encoding='utf-8'))
             self.assertNotIn('private', main_pkg)
+            self.assertNotIn('DJI', main_pkg['description'])
+            for kw in ('deepseek', 'deepseek-harness', 'dsh', 'dsh-plugin', 'mcp', 'pocket-3'):
+                self.assertIn(kw, main_pkg['keywords'])
+            self.assertEqual(
+                main_pkg['repository'],
+                {
+                    'type': 'git',
+                    'url': 'git+https://github.com/raydiodroid/pocket-use.git',
+                    'directory': 'dsh-pocket-use',
+                },
+            )
+            self.assertEqual(main_pkg['homepage'], 'https://github.com/raydiodroid/pocket-use#readme')
+            self.assertEqual(main_pkg['bugs'], {'url': 'https://github.com/raydiodroid/pocket-use/issues'})
+            self.assertEqual(main_pkg['peerDependencies'], {'@deepseek-ai/cordis': '*'})
+            self.assertEqual(main_pkg['peerDependenciesMeta'], {'@deepseek-ai/cordis': {'optional': True}})
+            for forbidden_hook in ('preinstall', 'install', 'postinstall', 'prepare', 'prepack'):
+                self.assertNotIn(forbidden_hook, main_pkg.get('scripts', {}))
             self.assertEqual(
                 set(main_pkg['optionalDependencies'].keys()),
                 {
@@ -307,6 +324,8 @@ console.log('OK')
             win_pkg = json.loads((out_dir / 'pkg-win32-x64' / 'package.json').read_text(encoding='utf-8'))
             self.assertEqual(win_pkg['os'], ['win32'])
             self.assertEqual(win_pkg['cpu'], ['x64'])
+            self.assertEqual(win_pkg['homepage'], 'https://github.com/raydiodroid/pocket-use#readme')
+            self.assertEqual(win_pkg['bugs'], {'url': 'https://github.com/raydiodroid/pocket-use/issues'})
             self.assertTrue((out_dir / 'tarballs' / 'SHA256SUMS').is_file())
 
 
