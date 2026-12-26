@@ -658,7 +658,15 @@ test('multiple concurrent MCP conversations share one broker console, isolate ca
     createConsole: async () => ({ url: consoleUrl, async close() { consoleCloseCount++ } }),
     listenIpc: async onSocket => {
       acceptServerSocket = onSocket
-      return { port: 45124, async close() { ipcClosed = true; acceptServerSocket = undefined } }
+      const keepAlive = setInterval(() => {}, 1000)
+      return {
+        port: 45124,
+        async close() {
+          clearInterval(keepAlive)
+          ipcClosed = true
+          acceptServerSocket = undefined
+        },
+      }
     },
   })
   t.after(() => broker.close())
@@ -807,7 +815,17 @@ function memoryBrokerTransport() {
     return [a, b]
   }
   return {
-    listenIpc: async onSocket => { accept = onSocket; return { port: 45200, async close() { accept = undefined } } },
+    listenIpc: async onSocket => {
+      accept = onSocket
+      const keepAlive = setInterval(() => {}, 1000)
+      return {
+        port: 45200,
+        async close() {
+          clearInterval(keepAlive)
+          accept = undefined
+        },
+      }
+    },
     connect() {
       const [client, server] = pair()
       setImmediate(() => {
