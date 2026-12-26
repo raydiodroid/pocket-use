@@ -200,7 +200,9 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
   const openBrowser = deps.openBrowser ?? openSystemBrowser
   const log = deps.log ?? (line => process.stderr.write(line + '\n'))
   const allowReplaceLive = options.sharedOwner === true
-  const attachments = createMemoryAttachmentStore(32)
+  const embedded = Boolean(options.codexSidebar)
+  // Shared by every conversation of one broker. Multi-frame looks can hold several entries each.
+  const attachments = createMemoryAttachmentStore(64)
   const platformCfg = {
     ...(options.helperPath ? { helperPath: options.helperPath } : {}),
     ...(options.windowsPaths ? { windowsPaths: options.windowsPaths } : {}),
@@ -219,26 +221,36 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
   const stateFiles = new Set()
   let consolePanel
   let stage = 'idle'
+  const currentUrl = () => consolePanel?.url || null
   const offConn = host.panel.onConnectionEvent((nextStage, error) => {
     stage = nextStage
     if (nextStage === 'idle' || nextStage === 'error' || nextStage === 'stopping') {
       attachments.clear()
-    } else if (consolePanel?.url) {
+    } else if (currentUrl()) {
       // An instance that transitions into an active scan/connect claims the state file.
-      for (const file of stateFiles) writePrivateConsoleState(file, consolePanel.url, { allowReplaceLive: true })
+      for (const file of stateFiles) writePrivateConsoleState(file, currentUrl(), { allowReplaceLive: true })
     }
     log(error
       ? `[pocket-use-mcp] ${error.stage} ${error.code} ${error.message}`
       : `[pocket-use-mcp] stage=${nextStage}`)
   })
-  function registerConsoleStateFile(file, replace = allowReplaceLive) {
-    if (!file || !isPosixOrWinAbs(file) || !consolePanel?.url) return
-    stateFiles.add(file)
-    writePrivateConsoleState(file, consolePanel.url, { allowReplaceLive: replace || (stage !== 'idle' && stage !== 'error') })
+  /** An embedded (Codex) console opens its loopback listener only when a URL client attaches. */
+  async function ensureConsoleUrl() {
+    if (!consolePanel) return null
+    if (!consolePanel.url && typeof consolePanel.ensureListener === 'function') await consolePanel.ensureListener()
+    return currentUrl()
   }
-  function openConsoleInBrowser() {
-    if (!consolePanel?.url) return
-    void openBrowser(consolePanel.url, AbortSignal.timeout(5000)).catch(() => {
+  async function registerConsoleStateFile(file, replace = allowReplaceLive) {
+    if (!file || !isPosixOrWinAbs(file)) return
+    const url = await ensureConsoleUrl()
+    if (!url) return
+    stateFiles.add(file)
+    writePrivateConsoleState(file, url, { allowReplaceLive: replace || (stage !== 'idle' && stage !== 'error') })
+  }
+  async function openConsoleInBrowser() {
+    const url = await ensureConsoleUrl().catch(() => null)
+    if (!url) return
+    void openBrowser(url, AbortSignal.timeout(5000)).catch(() => {
       log('[pocket-use-mcp] Browser unavailable. Use pocket_console to open the local console.')
     })
   }
@@ -248,39 +260,42 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
         ...platformCfg,
         sessionId: 'mcp',
         localConsole: true,
-        ...(options.codexSidebar ? { embedded: true } : {}),
+        ...(embedded ? { embedded: true } : {}),
         acceptsImages: () => true,
       })
-      if (options.consoleStateFile && consolePanel.url) {
-        registerConsoleStateFile(options.consoleStateFile, allowReplaceLive)
+      if (options.consoleStateFile && currentUrl()) {
+        await registerConsoleStateFile(options.consoleStateFile, allowReplaceLive)
       }
-      if (options.openBrowser && consolePanel.url) {
-        openConsoleInBrowser()
+      if (options.openBrowser && currentUrl()) {
+        void openConsoleInBrowser()
       }
     }
-    const sidebar = options.codexSidebar && consolePanel ? createCodexSidebar(host.panel) : undefined
+    let sidebar
+    const ensureSidebar = () => consolePanel ? (sidebar ??= createCodexSidebar(host.panel)) : undefined
     const clientServers = new Set()
-    function makeServer(scopedSidebar) {
-      const ownedTokens = scopedSidebar && sidebar ? new Set() : null
-      const clientSidebar = ownedTokens && sidebar ? {
-        ...sidebar,
+    function makeServer({ codex = embedded, scoped = false, sessionId = 'mcp' } = {}) {
+      const base = codex ? ensureSidebar() : undefined
+      const ownedTokens = scoped && base ? new Set() : null
+      const clientSidebar = ownedTokens && base ? {
+        ...base,
         open() {
-          const grant = sidebar.open()
+          const grant = base.open()
           ownedTokens.add(grant.token)
           return grant
         },
         close() {
-          for (const token of ownedTokens) sidebar.releaseToken?.(token)
+          for (const token of ownedTokens) base.releaseToken?.(token)
           ownedTokens.clear()
         },
-      } : sidebar
+      } : base
       const srv = createPocketMcpServer({
         sidebar: clientSidebar,
         session: id => host.session(id),
         attachments,
-        sessionId: 'mcp',
+        // Each conversation is a separate requester, e.g. for releasing its own AI privacy pause.
+        sessionId,
         getConsoleInfo: () => ({
-          url: consolePanel?.url ?? null,
+          url: currentUrl(),
           stage,
           sessionScope: host.getSessionScope(),
         }),
@@ -293,7 +308,7 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
               if (!consolePanel) throw new StartupError('RECONNECT_UNAVAILABLE')
               await host.panel.triggerReconnect('agent', signal)
               return {
-                connected: Boolean(host.session('mcp')?.status().rtmp === 'streaming'),
+                connected: Boolean(host.session(sessionId)?.status().rtmp === 'streaming'),
                 stage: 'connected',
                 message: '已通过受控 STA 模式重连上次保存的 Pocket 3（未切换本机网络），可以开始查看画面或操控云台。',
               }
@@ -304,8 +319,8 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
                 connected: false,
                 stage: pub.stage,
                 code: pub.code,
-                message: pub.message + (sidebar ? ' 请打开 PocketUse 侧栏重新配置。'
-                  : consolePanel?.url ? ' 如需连接新设备或切换新 Wi-Fi，请调用 pocket_console 获取控制台链接并在浏览器中重新配置。' : ''),
+                message: pub.message + (base ? ' 请打开 PocketUse 侧栏重新配置。'
+                  : currentUrl() ? ' 如需连接新设备或切换新 Wi-Fi，请调用 pocket_console 获取控制台链接并在浏览器中重新配置。' : ''),
               }
             }
           },
@@ -314,7 +329,8 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
       clientServers.add(srv)
       return srv
     }
-    const server = makeServer(false)
+    const server = makeServer()
+    let clientSerial = 0
     let closing
     function close() {
       if (closing) return closing
@@ -334,9 +350,12 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
     return {
       server,
       host,
-      consoleUrl: consolePanel?.url || null,
+      embedded,
+      get consoleUrl() { return currentUrl() },
       attachments,
-      createClientServer: () => makeServer(true),
+      ensureConsoleUrl,
+      createClientServer: ({ codex = false } = {}) =>
+        makeServer({ codex, scoped: true, sessionId: 'mcp-' + (++clientSerial) }),
       releaseClientServer(srv) {
         if (clientServers.delete(srv)) srv.cancelAll()
       },
@@ -357,10 +376,11 @@ export async function startPocketUseMcp(options = {}, deps = {}) {
 
 function brokerFiles(scriptPath, options) {
   const dir = resolveMcpRuntimeDir()
+  // One broker per user and native configuration. Codex and URL-based hosts share the same
+  // camera session; the presentation mode is negotiated per connection.
   const key = createHash('sha256').update(JSON.stringify({
-    v: 1,
+    v: 2,
     scriptPath,
-    codexSidebar: Boolean(options.codexSidebar),
     helperPath: options.helperPath ?? null,
     windowsPaths: options.windowsPaths ?? null,
   })).digest('hex').slice(0, 16)
@@ -441,6 +461,7 @@ export async function startPocketUseBroker(options = {}, deps = {}) {
   const listenIpc = deps.listenIpc ?? defaultListenIpc
   const currentBuildId = deps.buildId ?? buildId
   const leaseFile = options.leaseFile
+  const lockFile = options.lockFile
   const secret = randomBytes(32).toString('hex')
   const secretBytes = Buffer.from(secret, 'utf8')
   const idleMs = Math.max(50, Number(options.idleMs ?? process.env.POCKET_USE_DAEMON_IDLE_MS) || 15_000)
@@ -504,23 +525,49 @@ export async function startPocketUseBroker(options = {}, deps = {}) {
         socket.destroy()
         return
       }
-      if (hello.requestUpgradeIfIdle === true && hello.buildId !== currentBuildId &&
-          activeClients === 0 && !isBusy() && !runtime.host.panel.hasActiveViewers?.(viewerWindowMs)) {
+      const codex = hello.codexSidebar === true
+      // An idle broker restarts for a new build, or when a URL client finds a Codex-only
+      // (embedded) console that lacks the local stream and debug features.
+      const restart = hello.buildId !== currentBuildId || (!codex && runtime.embedded)
+      if (restart && activeClients === 0 && !isBusy() && !runtime.host.panel.hasActiveViewers?.(viewerWindowMs)) {
         socket.end(JSON.stringify({ type: 'pocket-use-upgrade' }) + '\n')
         void close()
         return
       }
       authed = true
-      if (validStateFileRequest(hello.consoleStateFile)) {
-        runtime.registerConsoleStateFile(hello.consoleStateFile, true)
-      }
-      if (hello.openBrowser === true) {
-        runtime.openConsoleInBrowser()
-      }
-
+      // Reserve the client before awaiting so the idle timer cannot retire the broker.
       activeClients++
       zeroClientsSince = null
-      const clientServer = runtime.createClientServer()
+      socket.pause()
+      void (async () => {
+        try {
+          if (!codex) await runtime.ensureConsoleUrl()
+          if (validStateFileRequest(hello.consoleStateFile)) {
+            await runtime.registerConsoleStateFile(hello.consoleStateFile, true)
+          }
+          if (hello.openBrowser === true) void runtime.openConsoleInBrowser()
+        } catch {
+          activeClients = Math.max(0, activeClients - 1)
+          if (activeClients === 0) zeroClientsSince = performance.now()
+          socket.destroy()
+          return
+        }
+        if (shuttingDown || socket.destroyed) {
+          activeClients = Math.max(0, activeClients - 1)
+          if (activeClients === 0) zeroClientsSince = performance.now()
+          socket.destroy()
+          return
+        }
+        attachClient(socket, leftover, codex)
+      })()
+    }
+
+    socket.on('data', onPreAuthData)
+    socket.on('error', () => { clearTimeout(authTimer) })
+  }
+
+  function attachClient(socket, leftover, codex) {
+      const clientServer = runtime.createClientServer({ codex })
       const clientInput = new PassThrough()
       let released = false
       const releaseClient = () => {
@@ -535,7 +582,7 @@ export async function startPocketUseBroker(options = {}, deps = {}) {
         type: 'pocket-use-ready',
         pid: process.pid,
         buildId: currentBuildId,
-        consoleUrl: runtime.consoleUrl,
+        consoleUrl: codex ? null : runtime.consoleUrl,
       }) + '\n')
 
       const stdio = serveMcpStdio(clientServer, clientInput, socket, log)
@@ -548,10 +595,7 @@ export async function startPocketUseBroker(options = {}, deps = {}) {
         releaseClient()
         if (!socket.destroyed && !socket.writableEnded) socket.end()
       })
-    }
-
-    socket.on('data', onPreAuthData)
-    socket.on('error', () => { clearTimeout(authTimer) })
+      socket.resume()
   }
 
   let ipcListener
@@ -560,6 +604,9 @@ export async function startPocketUseBroker(options = {}, deps = {}) {
     if (closePromise) return closePromise
     shuttingDown = true
     clearInterval(idleTimer)
+    // Hold the spawn lock until the camera is released, so a successor cannot race for
+    // BLE, TCP 1935 or UDP 9004 while this broker is still stopping the stream.
+    const holdsLock = lockFile ? tryHoldShutdownLock(lockFile) : false
     clearOwnedBrokerLease(leaseFile)
     closePromise = (async () => {
       if (ipcListener) await ipcListener.close().catch(() => {})
@@ -568,6 +615,7 @@ export async function startPocketUseBroker(options = {}, deps = {}) {
       try {
         await runtime.close()
       } finally {
+        if (holdsLock) releaseOwnedLock(lockFile)
         doneResolve()
       }
     })()
@@ -613,7 +661,7 @@ export async function startPocketUseBroker(options = {}, deps = {}) {
 }
 
 async function runBrokerDaemon(leaseFile, options) {
-  const broker = await startPocketUseBroker({ ...options, leaseFile })
+  const broker = await startPocketUseBroker({ ...options, leaseFile, lockFile: leaseFile.replace(/\.json$/, '.lock') })
   const onSignal = () => { void broker.close() }
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
@@ -687,6 +735,7 @@ export function tryConnectBrokerSocket(lease, options = {}, connectFn = connectN
         secret: lease.secret,
         buildId: clientBuildId,
         requestUpgradeIfIdle: lease.buildId !== clientBuildId,
+        ...(options.codexSidebar ? { codexSidebar: true } : {}),
         ...(options.consoleStateFile ? { consoleStateFile: options.consoleStateFile } : {}),
         ...(options.openBrowser ? { openBrowser: true } : {}),
       }) + '\n')
@@ -695,7 +744,38 @@ export function tryConnectBrokerSocket(lease, options = {}, connectFn = connectN
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const SPAWN_LOCK_STALE_MS = 10_000
+// Stopping a live stream can need several BLE retries (~7 s), bounded by the 75 s stop deadline.
+const SHUTDOWN_LOCK_STALE_MS = 90_000
 
+function readLock(lockFile) {
+  try { return JSON.parse(readFileSync(lockFile, 'utf8')) } catch { return null }
+}
+
+function tryHoldShutdownLock(lockFile) {
+  try {
+    mkdirSync(dirname(lockFile), { recursive: true, mode: 0o700 })
+    const fd = openSync(lockFile, 'wx', 0o600)
+    try {
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), shutdown: true }) + '\n', 'utf8')
+    } finally {
+      closeSync(fd)
+    }
+    return true
+  } catch {
+    // A client is spawning a successor right now; it waits for this lease to disappear.
+    return false
+  }
+}
+
+function releaseOwnedLock(lockFile) {
+  const holder = readLock(lockFile)
+  if (holder?.pid === process.pid) {
+    try { unlinkSync(lockFile) } catch {}
+  }
+}
+
+/** Returns 'acquired', 'busy' (another client is spawning) or 'shutdown' (a broker is releasing the camera). */
 function tryAcquireSpawnLock(lockFile) {
   mkdirSync(dirname(lockFile), { recursive: true, mode: 0o700 })
   try { chmodSync(dirname(lockFile), 0o700) } catch {}
@@ -706,28 +786,31 @@ function tryAcquireSpawnLock(lockFile) {
     } finally {
       closeSync(fd)
     }
-    return true
+    return 'acquired'
   } catch (err) {
     if (!err || err.code !== 'EEXIST') throw err
-    try {
-      const raw = JSON.parse(readFileSync(lockFile, 'utf8'))
-      const age = Date.now() - (Number(raw?.at) || 0)
-      if (!isProcessAlive(raw?.pid) || age > 10_000) {
-        unlinkSync(lockFile)
+    const raw = readLock(lockFile)
+    if (raw) {
+      const age = Date.now() - (Number(raw.at) || 0)
+      const limit = raw.shutdown === true ? SHUTDOWN_LOCK_STALE_MS : SPAWN_LOCK_STALE_MS
+      if (!isProcessAlive(raw.pid) || age > limit) {
+        try { unlinkSync(lockFile) } catch {}
+        return 'busy'
       }
-    } catch {
-      try {
-        const st = statSync(lockFile)
-        if (Date.now() - st.mtimeMs > 10_000) unlinkSync(lockFile)
-      } catch {}
+      return raw.shutdown === true ? 'shutdown' : 'busy'
     }
-    return false
+    try {
+      const st = statSync(lockFile)
+      if (Date.now() - st.mtimeMs > SPAWN_LOCK_STALE_MS) unlinkSync(lockFile)
+    } catch {}
+    return 'busy'
   }
 }
 
 async function connectOrSpawnBroker(scriptPath, options) {
   const { leaseFile, lockFile } = brokerFiles(scriptPath, options)
-  const deadline = performance.now() + 10_000
+  const started = performance.now()
+  let deadline = started + 10_000
   while (performance.now() < deadline) {
     const lease = readLiveBrokerLease(leaseFile)
     if (lease) {
@@ -748,7 +831,8 @@ async function connectOrSpawnBroker(scriptPath, options) {
       }
     }
 
-    if (tryAcquireSpawnLock(lockFile)) {
+    const lock = tryAcquireSpawnLock(lockFile)
+    if (lock === 'acquired') {
       let spawnedPid = 0
       try {
         const recheck = readLiveBrokerLease(leaseFile)
@@ -787,6 +871,8 @@ async function connectOrSpawnBroker(scriptPath, options) {
         } catch {}
       }
     } else {
+      // Wait for a predecessor that is still releasing the camera, within the host's startup budget.
+      if (lock === 'shutdown') deadline = Math.max(deadline, Math.min(started + 45_000, performance.now() + 1000))
       await sleep(40)
     }
   }

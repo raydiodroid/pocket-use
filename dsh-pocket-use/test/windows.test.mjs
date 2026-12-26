@@ -530,6 +530,41 @@ test('Windows port cancelling an in-flight sta.send rejects only that send witho
   await device.close()
 })
 
+test('Windows port releases only STA when an uncertain sta.open is cancelled, keeping the RTMP worker alive', async t => {
+  const worker = new EventEmitter()
+  worker.stdout = new PassThrough()
+  const emit = data => worker.stdout.write(JSON.stringify(data) + '\n')
+  const ops = []
+  let killed = false, holdOpen = true, heldOpen
+  worker.stdin = new Writable({
+    write(chunk, _enc, done) {
+      const { id, op } = JSON.parse(chunk)
+      ops.push(op)
+      if (op === 'sta.open' && holdOpen) { holdOpen = false; heldOpen?.(); done(); return }
+      queueMicrotask(() => emit({ id, ok: true, value: op === 'clock' ? performance.now() : null }))
+      done()
+    },
+  })
+  worker.kill = () => { killed = true }
+  const port = await openWindowsPort(selected, { media: () => worker }, signal())
+  t.after(() => port.close())
+  const device = createDesktopBridge(port, selected)
+  const listener = await device.bridge.rtmp.listen({ localAddress: selected.localAddress, port: 1935, app: 'live', streamKey: 'pocket' }, signal())
+  const reached = new Promise(r => { heldOpen = r })
+  const ac = new AbortController()
+  const opening = listener.openStaControl(ac.signal)
+  await reached
+  ac.abort()
+  await assert.rejects(opening)
+  await new Promise(r => setImmediate(r))
+  assert.equal(killed, false, 'L1 STA retry must not kill the worker carrying the live RTMP stream')
+  assert.ok(ops.includes('sta.close'), 'an uncertain sta.open releases only the STA socket')
+  const sta = await listener.openStaControl(signal())
+  await sta.close()
+  assert.equal(killed, false)
+  await device.close()
+})
+
 test('Windows port isolates BLE worker loss without terminating active media worker', async t => {
   const media = new EventEmitter(), ble = new EventEmitter()
   media.stdout = new PassThrough(); ble.stdout = new PassThrough()

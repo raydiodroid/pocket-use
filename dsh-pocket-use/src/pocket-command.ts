@@ -51,7 +51,7 @@ function service<K extends 'llm' | 'credentials'>(ctx: ConsoleContext, key: K): 
   return ctx.get ? ctx.get(key) as ConsoleContext[K] : ctx[key]
 }
 
-function sessionOptions(ctx: ConsoleContext, initialAgent: Agent, currentAgent: () => Agent, host: Host, config: PlatformConfig): ConsoleOptions {
+function sessionOptions(ctx: ConsoleContext, initialAgent: Agent, currentAgent: () => Agent | undefined, host: Host, config: PlatformConfig): ConsoleOptions {
   let sessionSignal: AbortSignal | undefined
   let probe: { key: string; images: boolean; retryAt: number } | undefined
   const probeRoute = async (route: Route, signal: AbortSignal) => {
@@ -80,11 +80,12 @@ function sessionOptions(ctx: ConsoleContext, initialAgent: Agent, currentAgent: 
   }
   return {
     ...config, sessionId: initialAgent.id,
+    conversationId: () => currentAgent()?.id ?? '',
     async prepareSession(signal) {
       sessionSignal = signal
       probe = undefined
       signal.throwIfAborted()
-      const route = currentAgent().model?.current()
+      const route = currentAgent()?.model?.current()
       if (!route) {
         const llm = service(ctx, 'llm')
         host.diagnostics?.record('info', 'session', 'model.capabilities', { hasRoute: false, hasLlm: !!llm, acceptsImages: false })
@@ -94,7 +95,7 @@ function sessionOptions(ctx: ConsoleContext, initialAgent: Agent, currentAgent: 
     },
     acceptsImages() {
       try {
-        const current = currentAgent().model?.current()
+        const current = currentAgent()?.model?.current()
         if (!sessionSignal || sessionSignal.aborted) return false
         if (!current) { probe = undefined; return false }
         const key = `${current.provider}\0${current.model}`
@@ -350,7 +351,7 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
             }).catch(() => {})
           }
         })
-        const options = sessionOptions(ctx, agent, () => target.activeAgent, host, config)
+        const options = sessionOptions(ctx, agent, () => target.id ? target.activeAgent : undefined, host, config)
         target.panel = await (deps.listen ?? createPocketConsole)(host, options)
         ensureWebRoute()
       }

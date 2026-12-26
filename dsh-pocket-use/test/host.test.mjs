@@ -148,6 +148,22 @@ for (const resumeImmediately of [false, true]) {
   })
 }
 
+test('a shared-session conversation resolves its target per turn and fails closed while detached',async()=>{
+  const live=conversationFixture()
+  let target='main'
+  const ctx={agents:{get:id=>id===live.agent.id?live.agent:undefined}}
+  const c=createCordisConversation(ctx,()=>target)
+  assert.equal(await collect(c.reply(parts,signal())),'可见回复')
+  assert.equal(live.messages.length,1)
+  target=''
+  await assert.rejects(collect(c.reply(parts,signal())),/unavailable/)
+  target='disposed-session'
+  await assert.rejects(collect(c.reply(parts,signal())),/unavailable/)
+  assert.equal(live.messages.length,1)
+  target='main'
+  assert.equal(await collect(c.reply(parts,signal())),'可见回复')
+  assert.throws(()=>createCordisConversation(ctx,' '))
+})
 test('cancelling while the consumer is paused releases all Cordis subscriptions',async()=>{
   const f=conversationFixture(), c=createCordisConversation(f.ctx,'main')
   const ac=new AbortController(), stream=c.reply(parts,ac.signal)

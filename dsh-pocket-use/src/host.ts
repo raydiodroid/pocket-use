@@ -77,6 +77,8 @@ export interface ConnectionHooks {
   onVideoFrame?(jpeg: Uint8Array): void
   onCameraAudio?(chunk: PcmChunk): void
   onPrivacyPauseChanged?(paused: boolean, teardown?: boolean): void
+  /** The conversation currently holding the panel. Voice replies and observation wakes follow it. */
+  conversationId?(): string
 }
 type Mounted = Awaited<ReturnType<typeof mountPocket>>
 interface DeviceRun {
@@ -187,7 +189,7 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
     const signal = opts.signal ? AbortSignal.any([opts.signal,owner.abort.signal]) : owner.abort.signal
     signal.throwIfAborted()
     const consent = {execute:true,confirmRisk:true}
-    const conversation = createCordisConversation(ctx, owner.id)
+    const conversation = createCordisConversation(ctx, gui?.conversationId ? () => gui.conversationId!() : owner.id)
     run = owner
     owner.ready = (async () => {
       const off: (()=>void)[] = []

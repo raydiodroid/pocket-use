@@ -110,6 +110,27 @@ test('native error replies expose only a registered code and bounded ATT status'
   await assert.rejects(port.request('ble.arm',{},s),{message:'Bridge session unavailable'})
   port.close()
 })
+test('a private local bridge survives a wall-clock step or event-loop stall that ages its envelope deadlines',async()=>{
+  const s=signal(),{pair,gone}=wires(),epoch='synthetic-epoch'
+  pair[1].receive(json=>{
+    const req=JSON.parse(json)
+    const reply=req.kind==='auth' ? {kind:'ready',atMs:100} : {kind:'reply',id:req.id,ok:true,value:'pong'}
+    // The child's clock and Node's disagree by a minute: all deadlines look expired here.
+    pair[1].send(JSON.stringify({...reply,v:1,epoch,expires:Date.now()-60000}))
+  },()=>{})
+  const port=await connectBridgeWire(pair[0],token,s)
+  const events=[]
+  port.onEvent(e=>events.push(e.name))
+  pair[1].send(JSON.stringify({v:1,kind:'event',epoch,seq:1,atMs:150,name:'action',data:{action:'center'},expires:Date.now()-60000}))
+  await new Promise(r=>setImmediate(r))
+  assert.deepEqual(events,['action'])
+  assert.equal(await port.request('ble.arm',{},s),'pong')
+  assert.equal(gone[0],false)
+  // A malformed deadline is still a protocol violation.
+  pair[1].send(JSON.stringify({v:1,kind:'event',epoch,seq:2,atMs:160,name:'action',data:{action:'center'},expires:'later'}))
+  await new Promise(r=>setImmediate(r))
+  assert.equal(gone[0],true)
+})
 test('edge rejects expired, duplicate and wrong-epoch requests plus unregistered DUML writes',async()=>{
   for(const variant of ['expired','replay','epoch','raw','wrong-bind']){
     const f=server(),p=await connectBridgeWire(f.client,token,signal())

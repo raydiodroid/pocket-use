@@ -358,7 +358,8 @@ const SHIM_JS = \`(() => {
               try { fn(ev) } catch {}
             }
           }
-          if (parsed.view?.rtmp === 'streaming' && !parsed.view?.privacyPaused && !document.hidden) {
+          // USB Webcam and camera-AP sessions report rtmp=stopped while still delivering preview frames.
+          if (parsed.hasPreview && parsed.view?.previewVisible !== false && !parsed.view?.privacyPaused && !document.hidden) {
             nextDelay = 100
           }
         }
@@ -487,6 +488,7 @@ for (const [route, rel] of [
   ['/api/scan', 'api/scan'],
   ['/api/connect', 'api/connect'],
   ['/api/reconnect', 'api/reconnect'],
+  ['/api/auto-recover', 'api/auto-recover'],
   ['/api/stop', 'api/stop'],
   ['/api/device-control', 'api/device-control'],
   ['/api/local-stream', 'api/local-stream'],

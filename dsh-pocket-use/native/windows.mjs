@@ -407,17 +407,26 @@ export async function openWindowsPort(selection, factories, signal) {
         clearTimeout(timer);s.removeEventListener('abort',cancel);pending.delete(id)
         if(ok)resolve(value);else reject(failure())
       }
-      function cancel() {
-        finish(false)
+      function abandon() {
         // rtmp.peer is read-only; sta.send is a single UDP datagram whose cancellation
         // is tracked by datalink.ts without revoking the entire bridge lease.
-        if(op==='rtmp.peer'||op==='sta.send')return
+        if(op==='rtmp.peer'||op==='sta.send'||op==='sta.close')return
+        // The media worker also carries the live RTMP publisher. An uncertain STA open
+        // releases only the STA socket so L1 recovery can retry without ending video.
+        if(op==='sta.open'){
+          void invoke('media','sta.close',{},AbortSignal.timeout(3000)).catch(()=>{})
+          return
+        }
         // Playback cancellation releases only the output lane. All other uncertain I/O revokes the lease.
         if(['audio.begin','audio.chunk','audio.end'].includes(op)){
           void invoke('media','audio.stop',{},AbortSignal.timeout(1000)).catch(close)
         }else failKind()
       }
-      const timer=setTimeout(()=>{finish(false);failKind()},op==='ble.connect'?25000:10000)
+      function cancel() {
+        finish(false)
+        abandon()
+      }
+      const timer=setTimeout(()=>{finish(false);(op==='sta.open'||op==='sta.close')?abandon():failKind()},op==='ble.connect'?25000:10000)
       pending.set(id,{kind,finish});s.addEventListener('abort',cancel,{once:true})
       const msg=kind==='ble'?{id,op,...args}:{id,op,args}
       if(child.stdin.writableLength>1048576){finish(false);failKind();return}

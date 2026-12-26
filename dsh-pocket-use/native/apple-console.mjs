@@ -220,7 +220,8 @@ export async function wifiPicker({platform = process.platform, run = readWifi, f
   const unavailable={networks:[],security:'unknown',currentHidden:false}
   if (platform !== 'darwin') return unavailable
   const useCache = run === readWifi
-  if (!fresh && useCache && cachedWifiPicker && Date.now() - cachedWifiPicker.at < 10000) {
+  // Keep the cache short: an operator who just switched networks expects the next refresh to see it.
+  if (!fresh && useCache && cachedWifiPicker && Date.now() - cachedWifiPicker.at < 2000) {
     return cachedWifiPicker.value
   }
   async function read(args) {

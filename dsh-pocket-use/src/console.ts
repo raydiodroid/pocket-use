@@ -26,6 +26,8 @@ export interface ConsoleOptions extends ConsolePlatformOptions {
   acceptsImages?:()=>boolean
   resolveCredential?:HostPlatform['resolveCredential']
   prepareSession?:(signal:AbortSignal)=>Promise<void>
+  /** Shared DSH sessions move the panel between conversations; voice and observation follow it. */
+  conversationId?:()=>string
 }
 
 export async function createPocketConsole(host:Host, options:ConsoleOptions, injected?:InjectedConsoleIO) {
@@ -404,6 +406,7 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
         autoPublisher:networkMode==='sta' && !input.publisher,
         frameDelayMs:effectiveMaxDelayMs,
         staRetryDelaysMs:options.staRetryDelaysMs,
+        ...(options.conversationId ? {conversationId:options.conversationId} : {}),
         onRecovery(state) {
           if (current === owner && !closed) panel.setRecovery(state)
         },
@@ -780,7 +783,22 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
     const listener=options.embedded ? undefined : await io.listen(panel,{enable:true})
     panelListener=listener
     let closing:Promise<void>|undefined
-    return {url:listener?.url ?? '',close(){
+    let listening:Promise<string>|undefined
+    return {
+      get url() { return panelListener?.url ?? '' },
+      /** An embedded panel can later serve a loopback client of the same shared session. */
+      ensureListener():Promise<string> {
+        if (closed) return Promise.reject(Error('Console closed'))
+        if (panelListener) return Promise.resolve(panelListener.url)
+        listening ??= io.listen(panel,{enable:true}).then(async next=>{
+          if (closed) { await next.close().catch(()=>{}); throw Error('Console closed') }
+          panelListener=next
+          return next.url
+        })
+        void listening.catch(()=>{ listening=undefined })
+        return listening
+      },
+      close(){
       if(!closing) {
         closed=true;cancelRecovery();unbind()
         const revoked = revokeDebugAccess('closed')
@@ -791,7 +809,8 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
             offSink?.()
             await diagnosticSink?.flush?.().catch(()=>{})
             await avBridge?.stopStream().catch(()=>{})
-            await listener?.close()
+            await listening?.catch(()=>{})
+            await panelListener?.close()
           }
         })()
       }

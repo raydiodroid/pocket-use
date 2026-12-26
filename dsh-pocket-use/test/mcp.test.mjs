@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { PassThrough, Writable } from 'node:stream'
+import { Duplex, PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { createPocketHost, mockBridge } from '../lib/index.js'
 import {
@@ -786,4 +786,117 @@ test('multiple concurrent MCP conversations share one broker console, isolate ca
     while (existsSync(cliState) && Date.now() < deadline) await new Promise(r => setTimeout(r, 40))
     assert.equal(existsSync(cliState), false)
   }
+})
+
+function memoryBrokerTransport() {
+  let accept
+  function pair() {
+    let a, b
+    const side = peer => {
+      const d = new Duplex({
+        allowHalfOpen: true,
+        read() {},
+        write(chunk, _e, cb) { const p = peer(); if (p && !p.destroyed) p.push(Buffer.from(chunk)); cb() },
+        final(cb) { const p = peer(); if (p && !p.destroyed) p.push(null); cb() },
+        destroy(err, cb) { const p = peer(); if (p && !p.destroyed) setImmediate(() => p.destroy()); cb(err) },
+      })
+      d.setNoDelay = () => {}
+      return d
+    }
+    a = side(() => b); b = side(() => a)
+    return [a, b]
+  }
+  return {
+    listenIpc: async onSocket => { accept = onSocket; return { port: 45200, async close() { accept = undefined } } },
+    connect() {
+      const [client, server] = pair()
+      setImmediate(() => {
+        if (!accept) { client.destroy(new Error('ECONNREFUSED')); return }
+        accept(server)
+        client.emit('connect')
+      })
+      return client
+    },
+  }
+}
+
+test('one broker serves Codex and URL hosts together, isolating privacy requesters and lazily opening the loopback console', async t => {
+  const net = memoryBrokerTransport()
+  const lateUrl = 'http://127.0.0.1:45201/p/' + 'c'.repeat(64) + '/'
+  let listens = 0
+  const embeddedConsole = () => {
+    let url = ''
+    return { get url() { return url }, async ensureListener() { listens++; url = lateUrl; return url }, async close() {} }
+  }
+  const broker = await startPocketUseBroker({ codexSidebar: true, idleMs: 60000 }, {
+    log: () => {}, listenIpc: net.listenIpc, createConsole: async () => embeddedConsole(),
+  })
+  t.after(() => broker.close())
+  assert.equal(broker.runtime.embedded, true)
+  assert.equal(broker.runtime.consoleUrl, null, 'a Codex-first broker opens no HTTP listener')
+
+  async function session(options) {
+    const conn = await tryConnectBrokerSocket(broker.lease, options, net.connect)
+    const input = new PassThrough(), output = new PassThrough()
+    const done = pumpStreamsToBroker(input, output, conn.socket, conn.leftover)
+    return { input, output, done }
+  }
+  const codex = await session({ codexSidebar: true })
+  const codexTools = (await rpcRoundTrip(codex.input, codex.output, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).result.tools
+  assert.ok(codexTools.some(tool => tool.name === 'pocket_panel_request'))
+  assert.equal(listens, 0)
+
+  // A URL host joins while Codex is attached: no restart, the listener opens on demand.
+  const agy = await session({})
+  assert.equal(listens, 1)
+  const agyTools = (await rpcRoundTrip(agy.input, agy.output, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).result.tools
+  assert.equal(agyTools.some(tool => tool.name === 'pocket_panel_request'), false)
+  const info = await rpcRoundTrip(agy.input, agy.output, toolCall(2, 'pocket_console'))
+  assert.equal(JSON.parse(info.result.content[0].text).url, lateUrl)
+  assert.equal(broker.activeClientCount(), 2)
+
+  // Every conversation is its own requester, so one cannot lift another's AI privacy pause.
+  const seen = []
+  broker.runtime.host.session = id => { seen.push(id); return undefined }
+  await rpcRoundTrip(codex.input, codex.output, toolCall(3, 'pocket_status'))
+  await rpcRoundTrip(agy.input, agy.output, toolCall(3, 'pocket_status'))
+  assert.equal(new Set(seen).size, 2)
+  assert.ok(seen.every(id => /^mcp-\d+$/.test(id)))
+
+  codex.input.end(); agy.input.end()
+  await Promise.all([codex.done, agy.done])
+})
+
+test('a stopping broker holds the spawn lock until the camera is released, then frees it', async t => {
+  const { mkdtempSync, readFileSync, existsSync, rmSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync('/tmp/pocket-use-broker-lock-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const leaseFile = join(dir, 'b.json'), lockFile = join(dir, 'b.lock')
+  const release = Promise.withResolvers()
+  const net = memoryBrokerTransport()
+  const broker = await startPocketUseBroker({ leaseFile, lockFile, idleMs: 60000 }, {
+    log: () => {}, listenIpc: net.listenIpc,
+    createConsole: async () => ({ url: 'http://127.0.0.1:45210/p/' + 'd'.repeat(64) + '/', async close() { await release.promise } }),
+  })
+  assert.equal(existsSync(leaseFile), true)
+  const closing = broker.close()
+  assert.equal(existsSync(leaseFile), false, 'new clients stop connecting to a stopping broker')
+  const held = JSON.parse(readFileSync(lockFile, 'utf8'))
+  assert.equal(held.pid, process.pid)
+  assert.equal(held.shutdown, true)
+  release.resolve()
+  await closing
+  assert.equal(existsSync(lockFile), false)
+})
+
+test('an idle Codex-only broker restarts for a URL host instead of serving it without local stream features', async t => {
+  const net = memoryBrokerTransport()
+  const broker = await startPocketUseBroker({ codexSidebar: true, idleMs: 60000 }, {
+    log: () => {}, listenIpc: net.listenIpc,
+    createConsole: async () => ({ url: '', async ensureListener() { throw Error('unexpected') }, async close() {} }),
+  })
+  t.after(() => broker.close())
+  assert.deepEqual(await tryConnectBrokerSocket(broker.lease, {}, net.connect), { upgrade: true })
+  await broker.done
 })

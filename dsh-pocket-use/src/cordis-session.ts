@@ -34,13 +34,18 @@ function message(content: readonly MainPart[]): Message {
   return { id: crypto.randomUUID(), role: 'user', source: {kind: 'pocket-use'}, content }
 }
 
-export function createCordisConversation(ctx: CordisSessionContext, sessionId: string) {
-  if (!sessionId?.trim()) throw new Error('Select a DSH main session.')
+export function createCordisConversation(ctx: CordisSessionContext, target: string | (() => string)) {
+  // In a shared session the operator can move the panel to another conversation. Resolve the
+  // bound conversation on every turn rather than pinning the one that first connected.
+  const current = typeof target === 'function' ? target : () => target
+  if (typeof target !== 'function' && !target?.trim()) throw new Error('Select a DSH main session.')
   let reclaimable: {session: DurableSession; nodes: number[]} | undefined
   let previous: {session: DurableSession; seq: number} | undefined
 
   async function* stream(content: readonly MainPart[], signal: AbortSignal, observation: boolean) {
     signal.throwIfAborted()
+    const sessionId = current()
+    if (!sessionId?.trim()) throw new Error('Selected DSH main session unavailable.')
     const agent = ctx.agents?.get(sessionId) ?? await ctx.typert?.lookups.get('agent')?.resolve?.(sessionId)
     if (agent?.id !== sessionId) throw new Error('Selected DSH main session unavailable.')
     signal.throwIfAborted()

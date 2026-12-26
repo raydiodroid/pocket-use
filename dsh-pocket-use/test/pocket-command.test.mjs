@@ -344,7 +344,7 @@ test('shared sessionScope releases idle previous panel and transfers live camera
 
 test('shared sessionScope preserves in-flight or live camera across tab release, /pocket close, and handed-off agent disposal', async t=>{
   const routes=new Map(), a=agent('session-a'), b=agent('session-b'), c=agent('session-c')
-  let activeId, busy=false, listened=0, closed=0, connListener, command
+  let activeId, busy=false, listened=0, closed=0, connListener, command, opts
   const mac=bindPocketCommands({
     commands:{register(cmd){command=cmd}},
     connection:{fetch:{register(route){routes.set(route.path,route);return async()=>{routes.delete(route.path)}}}},
@@ -363,7 +363,7 @@ test('shared sessionScope preserves in-flight or live camera across tab release,
     },
   },{helperPath:'/example/pocket-use-mac'},{
     support:consoleSupport('darwin'),
-    async listen(){listened++;return {url,async close(){closed++}}},
+    async listen(_host,o){opts=o;listened++;return {url,async close(){closed++}}},
     async open(){},
   })
   t.after(()=>mac.dispose())
@@ -378,19 +378,23 @@ test('shared sessionScope preserves in-flight or live camera across tab release,
   // 1. Pre-session startup window (busy=true, activeId=undefined): opening b transfers panel without aborting/closing!
   const openA=(await request('start',a.id)).value
   assert.equal(openA.action,'open');assert.equal(listened,1);assert.equal(closed,0)
+  assert.equal(opts.conversationId(),a.id)
   busy=true
   const openB=(await request('start',b.id)).value
   assert.equal(openB.action,'open');assert.equal(listened,1);assert.equal(closed,0)
+  assert.equal(opts.conversationId(),b.id,'voice and observation follow the conversation holding the panel')
 
   // 2. Camera is now live: disposing handed-off session b detaches tab b WITHOUT stopping camera!
   activeId=a.id
   b.dispose()
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(closed,0)
+  assert.equal(opts.conversationId(),'','a detached panel has no conversation to wake')
 
   // 3. Opening session c reattaches immediately to the live panel; sidebar release and /pocket close detach without closing!
   const openC=(await request('start',c.id)).value
   assert.equal(openC.action,'open');assert.equal(listened,1);assert.equal(closed,0)
+  assert.equal(opts.conversationId(),c.id)
   await request('release',c.id,openC.revision)
   assert.equal(closed,0)
   const reopenA=await command.handler({agent:a,rawInput:'',signal:signal()})

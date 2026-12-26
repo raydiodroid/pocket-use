@@ -50,6 +50,11 @@ function validDeadline(value:unknown) {
   const now=Date.now()
   return typeof value==='number'&&Number.isSafeInteger(value)&&value>=now&&value<=now+30000
 }
+/** A private child pipe cannot be replayed by another party. A wall-clock step or a long
+ * event-loop stall must not end a live session; stale media is dropped by monotonic age. */
+function wellFormedDeadline(value:unknown) {
+  return typeof value==='number'&&Number.isSafeInteger(value)&&value>0
+}
 function uid(x:unknown):x is string{return typeof x==='string'&&/^[a-zA-Z0-9-]{1,80}$/.test(x)}
 const knownEvents=['notification','datagram','frame','camera','mic','playback','lifecycle','action','scanCandidate']
 function checkToken(x:string){if(typeof x!=='string'||x.length<32||x.length>256)throw fail()}
@@ -202,6 +207,7 @@ export function connectAppleBridgeWire(wire:Wire,token:string,signal:AbortSignal
 
 async function openWire(wire:Wire,token:string,signal:AbortSignal,mode:'local'|'remote'|'apple'):Promise<NativePort>{
   const heartbeat = mode === 'remote'
+  const deadlineOK = heartbeat ? validDeadline : wellFormedDeadline
   checkToken(token)
   let epoch='',lastSeq=0,id=0,closed=false
   let sentAt:number|undefined,probe:string|undefined
@@ -224,7 +230,7 @@ async function openWire(wire:Wire,token:string,signal:AbortSignal,mode:'local'|'
   off=wire.receive(text=>{
     try{
       const p=read(text)
-      if(!validDeadline(p.expires))throw fail()
+      if(!deadlineOK(p.expires))throw fail()
       if(!epoch){
         if(sentAt===undefined||p.kind!=='ready'||!uid(p.epoch)||
             (p.clockProbe!==undefined && typeof p.clockProbe!=='boolean'))throw fail()

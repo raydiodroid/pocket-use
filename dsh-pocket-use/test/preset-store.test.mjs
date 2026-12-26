@@ -18,6 +18,22 @@ async function sandbox(t) {
   return { dir, store: createPresetStore(dir) }
 }
 
+test('named poses carry over once from the pre-rename directory without touching the old file', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pocket-poses-legacy-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const current = join(root, 'pocket-use'), legacy = join(root, 'openpocket')
+  await mkdir(legacy, { recursive: true })
+  const old = JSON.stringify({ v: 1, presets: { B: { ...zero, label: '门口' } } }) + '\n'
+  await writeFile(join(legacy, 'gimbal-presets.json'), old)
+  const store = createPresetStore(current, legacy)
+  assert.deepEqual(await store.load(), { B: { ...zero, label: '门口' } })
+  await store.save({ B: { ...zero, label: '门口' }, C: zero })
+  assert.deepEqual(Object.keys(await store.load()).sort(), ['B', 'C'])
+  assert.equal(await readFile(join(legacy, 'gimbal-presets.json'), 'utf8'), old)
+  // An explicit sandbox directory never looks for legacy data.
+  assert.deepEqual(await createPresetStore(join(root, 'other')).load(), {})
+})
+
 test('preset files are private, atomic, serialized, and contain only pose data', async t => {
   const { dir, store } = await sandbox(t)
   assert.deepEqual(await store.load(), {})
