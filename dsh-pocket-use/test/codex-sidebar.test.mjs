@@ -197,8 +197,39 @@ test('MCP and the sidebar share a mock Webcam, frame identities, privacy and own
   assert.deepEqual(pauses, [true])
   assert.equal((await api(owner, 'preview')).status, 404)
   assert.equal((await state(owner)).view.privacyPaused, true)
+  // Unmounting the initiating thread's sidebar after reaching 'connected' must preserve the shared live session.
   assert.equal((await api(owner, 'sidebar-close', {})).status, 204)
   await tick()
+  assert.equal(stops.length, 0)
+  const nextThread = await open()
+  assert.equal((await state(nextThread)).connection.stage, 'connected')
+  assert.equal((await api(nextThread, 'stop', {})).status, 204)
   assert.equal(stops.length, 1)
-  assert.equal((await state(await open())).connection.stage, 'idle')
+  assert.equal((await state(nextThread)).connection.stage, 'idle')
+})
+
+test('an in-flight sidebar scan survives 16+ guest thread opens and stops only when its owning tab closes mid-scan', async t => {
+  let entered, scanAborted = false
+  const ready = new Promise(resolve => { entered = resolve })
+  const { open, api, state } = await setup(t, {
+    discover: async (_, signal) => {
+      entered()
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      scanAborted = true
+      return []
+    },
+  })
+  const owner = await open()
+  const scan = api(owner, 'scan', { generation: (await state(owner)).connection.generation })
+  await ready
+  // Opening 18 guest thread panels must evict non-owning tabs rather than aborting the active scan owner.
+  const guests = []
+  for (let i = 0; i < 18; i++) guests.push(await open())
+  assert.equal(scanAborted, false)
+  assert.equal((await state(guests.at(-1))).connection.stage, 'scanning')
+  // Closing the owning tab while still scanning aborts the abandoned scan cleanly.
+  assert.equal((await api(owner, 'sidebar-close', {})).status, 204)
+  await scan
+  assert.equal(scanAborted, true)
+  assert.equal((await state(guests.at(-1))).connection.stage, 'idle')
 })

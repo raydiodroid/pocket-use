@@ -101,9 +101,22 @@ export function createCodexSidebar(panel) {
     open() {
       const token = randomBytes(32).toString('base64url')
       // A discarded frame may never have delivered its teardown notification.
-      if (tabs.size >= 16) release(tabs.keys().next().value)
+      // Never evict a tab currently driving an in-flight scan or connection.
+      if (tabs.size >= 16) {
+        let victim = tabs.keys().next().value
+        for (const [candidate, controller] of tabs) {
+          if (!panel.isEmbeddedOwner?.(controller.signal)) {
+            victim = candidate
+            break
+          }
+        }
+        if (victim !== undefined) release(victim)
+      }
       tabs.set(token, new AbortController())
       return { token }
+    },
+    releaseToken(token) {
+      release(token)
     },
     async request(args, signal) {
       const { token, method, path, body } = args
@@ -131,11 +144,19 @@ export function createCodexSidebar(panel) {
         method, body, signal: AbortSignal.any([signal, tab.signal]),
         headers: { origin, 'content-type': 'application/json', 'x-pocket-use-action': '1' },
       })
-      request.signal.throwIfAborted()
-      const reply = await panel.handleEmbedded(request, tab.signal)
+      signal.throwIfAborted()
+      if (tab.signal.aborted) return empty(409)
+      let reply
+      try {
+        reply = await panel.handleEmbedded(request, tab.signal)
+      } catch (err) {
+        signal.throwIfAborted()
+        if (tab.signal.aborted) return empty(409)
+        throw err
+      }
       const result = await encode(path, reply)
-      request.signal.throwIfAborted()
-      return result
+      signal.throwIfAborted()
+      return tab.signal.aborted ? empty(409) : result
     },
     close() {
       for (const token of tabs.keys()) release(token)

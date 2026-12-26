@@ -342,6 +342,69 @@ test('shared sessionScope releases idle previous panel and transfers live camera
   await mac.dispose()
 })
 
+test('shared sessionScope preserves in-flight or live camera across tab release, /pocket close, and handed-off agent disposal', async t=>{
+  const routes=new Map(), a=agent('session-a'), b=agent('session-b'), c=agent('session-c')
+  let activeId, busy=false, listened=0, closed=0, connListener, command
+  const mac=bindPocketCommands({
+    commands:{register(cmd){command=cmd}},
+    connection:{fetch:{register(route){routes.set(route.path,route);return async()=>{routes.delete(route.path)}}}},
+    get:key=>key==='sessionController'?{async resolveAgent(id){
+      return {agent:id===a.id?a:id===b.id?b:id===c.id?c:undefined}
+    }}:undefined,
+  },{
+    getSessionScope:()=>'shared',
+    activeSessionId:()=>activeId,
+    panel:{
+      handlePaired:async()=>new Response(null,{status:404}),
+      isBusy:()=>busy,
+      connectionStatus:()=>({stage:activeId?'connected':busy?'connecting':'idle',panelOpen:true}),
+      onConnectionEvent(fn){connListener=fn;return ()=>{if(connListener===fn)connListener=undefined}},
+      setHandedOff(){},
+    },
+  },{helperPath:'/example/pocket-use-mac'},{
+    support:consoleSupport('darwin'),
+    async listen(){listened++;return {url,async close(){closed++}}},
+    async open(){},
+  })
+  t.after(()=>mac.dispose())
+  async function request(op,id,revision) {
+    const rpcId=crypto.randomUUID(), endpoint='pocket-use/'+op
+    const res=await routes.get('/api/'+endpoint).fetch(new Request('http://localhost/api/'+endpoint,{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({rpcId,type:'client-request',method:endpoint,payload:op==='start'?{sessionId:id}:{sessionId:id,revision}}),
+    }))
+    return (await res.json()).result
+  }
+  // 1. Pre-session startup window (busy=true, activeId=undefined): opening b transfers panel without aborting/closing!
+  const openA=(await request('start',a.id)).value
+  assert.equal(openA.action,'open');assert.equal(listened,1);assert.equal(closed,0)
+  busy=true
+  const openB=(await request('start',b.id)).value
+  assert.equal(openB.action,'open');assert.equal(listened,1);assert.equal(closed,0)
+
+  // 2. Camera is now live: disposing handed-off session b detaches tab b WITHOUT stopping camera!
+  activeId=a.id
+  b.dispose()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(closed,0)
+
+  // 3. Opening session c reattaches immediately to the live panel; sidebar release and /pocket close detach without closing!
+  const openC=(await request('start',c.id)).value
+  assert.equal(openC.action,'open');assert.equal(listened,1);assert.equal(closed,0)
+  await request('release',c.id,openC.revision)
+  assert.equal(closed,0)
+  const reopenA=await command.handler({agent:a,rawInput:'',signal:signal()})
+  assert.equal(reopenA.kind,'success');assert.equal(listened,1);assert.equal(closed,0)
+  const closeUiA=await command.handler({agent:a,rawInput:'close',signal:signal()})
+  assert.equal(closeUiA.kind,'success');assert.equal(closed,0)
+
+  // 4. Once camera stops while panel is detached, the idle panel listener cleans itself up automatically.
+  activeId=undefined;busy=false
+  connListener?.('idle')
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(closed,1)
+})
+
 test('bound sessionScope returns pocket-use/busy error code when another session holds panel', async t=>{
   const routes=new Map(), a=agent('workspace-a'), b=agent('workspace-b')
   const h=setup({connection:{fetch:{register(route){routes.set(route.path,route);return async()=>{routes.delete(route.path)}}}},

@@ -279,8 +279,12 @@ export function createLivestream(link: BleLink, progress?: (state: StreamState) 
           try { await join(0x8c01, 1) }
           catch (error) {
             signal.throwIfAborted()
+            // Fast 0x01 rejections occur while the camera Wi-Fi radio is still waking after 02/E1.
+            // Substatus 0xff is an internal camera scan timeout (common on hidden/5 GHz SSIDs) that
+            // also warrants one second-chance join, whereas late 0x01 0x00 (wrong password) fails fast.
             const willRetry = error instanceof StartupError && error.code === 'WIFI_JOIN' &&
-              error.detail.reason === 'status' && error.detail.status === 1 && firstJoinWasFast
+              error.detail.reason === 'status' && error.detail.status === 1 &&
+              (firstJoinWasFast || error.detail.substatus === 0xff)
             trace?.({level:willRetry ? 'warn' : 'error', category:'wifi', event:'wifi.retry',
               fields:{willRetry, fastWindow:firstJoinWasFast, ssidBytes, pwdBytes,
                 code:error instanceof StartupError ? error.code : 'UNKNOWN',

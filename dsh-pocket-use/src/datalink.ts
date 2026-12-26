@@ -162,6 +162,7 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
   }
   let lastLoggedPeer = -1, lastLoggedNak = -1, lastPeerLogMs = -Infinity, peerLogCount = 0
   let rxReplyLogCount = 0, txErrLogCount = 0, identityReplyCount = 0, lastIdentityPollSeq = -1
+  let identityInFlight = false
   let ackSendFailures = 0
   const close = () => {
     if (!closing) {
@@ -328,7 +329,8 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
     if ((stage !== 'ready' && stage !== 'identity') || signal.aborted || !unacked.size) return
     const now = performance.now()
     for (const [udpSeq, entry] of unacked) {
-      if (entry.retries >= 12) { retire(udpSeq); continue }
+      // Never retire an in-order UDP slot before the 3 s resync threshold, which would leave a sequence gap.
+      if (entry.retries >= 24) { retire(udpSeq); continue }
       const minAge = entry.retries < 3 ? (urgent ? 60 : 180) : entry.retries < 6 ? 150 : 300
       if (now - entry.sentAt < minAge) continue
       entry.retries++
@@ -489,9 +491,19 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
               lastIdentityPollSeq = f.seq
               const rawLag = (lastTx - peer) & 65535
               const lag = rawLag < 32768 ? rawLag : 0
-              // Avoid overflowing Pocket 3's 20-slot receive window with periodic 00/81 polls
-              // while earlier packets are still awaiting ACK.
-              if (lag < 64) {
+              let hasPendingIdentity = identityInFlight
+              if (!hasPendingIdentity) {
+                for (const entry of unacked.values()) {
+                  if (entry.cmdSet === 0 && entry.cmdId === 0x81) {
+                    hasPendingIdentity = true
+                    break
+                  }
+                }
+              }
+              // Keep at most one 00/81 identity reply in flight and skip while uplink lag exceeds 2 slots (16)
+              // so transient Wi-Fi jitter cannot pile up redundant reliable slots and trigger a resync storm.
+              if (!hasPendingIdentity && lag <= 16) {
+                identityInFlight = true
                 identityReplyCount++
                 if (identityReplyCount === 1 || identityReplyCount % 10 === 0) {
                   trace?.({
@@ -499,7 +511,9 @@ export async function openDatalink(socket: StaLink, consent: DeviceConsent, pare
                     fields: { seq: hex16(f.seq), count: identityReplyCount },
                   })
                 }
-                void sendCommand(appIdentityReplyFrame(f.seq), signal, false).catch(() => {})
+                void sendCommand(appIdentityReplyFrame(f.seq), signal, false).catch(() => {}).finally(() => {
+                  identityInFlight = false
+                })
               }
             }
           } else if ((f.flags & 0x80) !== 0 && !(f.cmdSet === 0xee && f.cmdId === 0x03) && rxReplyLogCount < 40) {

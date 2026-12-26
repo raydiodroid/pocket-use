@@ -835,3 +835,62 @@ test('a timeout or an ACK followed by IPC failure cannot cause the next brake to
     assert.deepEqual(packets, acked ? [[24,0x14], [32,0x0c]] : [[24,0x14], [24,1], [32,0x0c]])
   }
 })
+
+test('STA datalink caps unacked 00/81 identity replies to one in-flight slot during Wi-Fi ACK stalls', async t => {
+  let receive, sessionId = 0
+  const idReplySlots = []
+  function statusPkt(peerAck, peerHead, nakBits, piggy = new Uint8Array(0)) {
+    const bmpLen = Math.ceil(nakBits / 4)
+    const out = new Uint8Array(34 + bmpLen + piggy.length)
+    const dv = new DataView(out.buffer)
+    dv.setUint16(0, out.length | 0x8000, true)
+    dv.setUint16(2, sessionId, true)
+    dv.setUint16(4, 0, true)
+    out[6] = 1
+    for (let i = 0; i < 7; i++) out[7] ^= out[i]
+    dv.setUint16(8, 8, true); dv.setUint16(10, 8, true)
+    dv.setUint16(16, 8, true); dv.setUint16(18, 8, true)
+    dv.setUint16(24, peerAck, true); dv.setUint16(26, peerHead, true)
+    dv.setUint16(28, nakBits, true)
+    dv.setUint16(32 + bmpLen, piggy.length, true)
+    out.set(piggy, 34 + bmpLen)
+    return out
+  }
+  const socket = {
+    onDatagram(cb) { receive = cb; return () => { receive = undefined } },
+    async close() {},
+    async send(raw) {
+      const d = parseDatagram(raw)
+      if (d.baseKind === 0) {
+        sessionId = d.session
+        const rsp = raw.slice(0, 9); rsp[0] = 9; rsp[6] = 0x80
+        rsp[7] = rsp.subarray(0, 7).reduce((a, b) => a ^ b); rsp[8] = 1
+        receive(rsp)
+      } else if (d.baseKind === 5) {
+        const f = decodeDuml(d.content)
+        if (f.cmdSet === 0 && f.cmdId === 1) {
+          const payload = new Uint8Array(18); payload.set(new TextEncoder().encode('PP-101'), 2)
+          receive(statusPkt(d.seq, d.seq, 0, encodeDuml({ ...f, sender: 1, receiver: 2, flags: 0xc0, payload })))
+        } else if (f.cmdSet === 0 && f.cmdId === 0x81) {
+          // Simulate Wi-Fi uplink ACK stall: record unique allocated UDP slots without advancing peerAck!
+          if (!idReplySlots.includes(d.seq)) idReplySlots.push(d.seq)
+        }
+      }
+    },
+  }
+  const link = await openDatalink(socket, ok, signal(), () => {}, () => {})
+  t.after(() => link.close())
+  // Camera sends 6 consecutive 1 Hz 00/81 polls while uplink ACKs are stalled at 0x0010.
+  for (let i = 0; i < 6; i++) {
+    const poll = encodeDuml({ sender: 0x48, receiver: 2, seq: 0x3000 + i, flags: 0x40, cmdSet: 0, cmdId: 0x81, payload: new Uint8Array(0) })
+    receive(statusPkt(0x0010, 0x0010, 0, poll))
+    await new Promise(r => setTimeout(r, 15))
+  }
+  assert.deepEqual(idReplySlots, [0x0018], 'only one 00/81 slot may be queued while earlier 00/81 remains unacked')
+  // Once ACK arrives for 0x0018, the next 00/81 poll is answered normally at 0x0020.
+  receive(statusPkt(0x0018, 0x0018, 0))
+  const nextPoll = encodeDuml({ sender: 0x48, receiver: 2, seq: 0x3010, flags: 0x40, cmdSet: 0, cmdId: 0x81, payload: new Uint8Array(0) })
+  receive(statusPkt(0x0018, 0x0018, 0, nextPoll))
+  await new Promise(r => setTimeout(r, 15))
+  assert.deepEqual(idReplySlots, [0x0018, 0x0020])
+})

@@ -7,7 +7,12 @@ import type { SidebarState, SidebarConnection } from './sidebar-rpc.js'
 import { untilAbort } from './transaction.js'
 
 type Host = Parameters<typeof createPocketConsole>[0] & {
-  panel: { handlePaired(request: Request): Promise<Response> }
+  panel: {
+    handlePaired(request: Request): Promise<Response>
+    isBusy?(): boolean
+    connectionStatus?(): { stage: string; panelOpen: boolean }
+    onConnectionEvent?(fn: (stage: string) => void): () => void
+  }
   getSessionScope?(): 'bound' | 'shared'
   activeSessionId?(): string | undefined
 }
@@ -46,7 +51,7 @@ function service<K extends 'llm' | 'credentials'>(ctx: ConsoleContext, key: K): 
   return ctx.get ? ctx.get(key) as ConsoleContext[K] : ctx[key]
 }
 
-function sessionOptions(ctx: ConsoleContext, agent: Agent, host: Host, config: PlatformConfig): ConsoleOptions {
+function sessionOptions(ctx: ConsoleContext, initialAgent: Agent, currentAgent: () => Agent, host: Host, config: PlatformConfig): ConsoleOptions {
   let sessionSignal: AbortSignal | undefined
   let probe: { key: string; images: boolean; retryAt: number } | undefined
   const probeRoute = async (route: Route, signal: AbortSignal) => {
@@ -74,12 +79,12 @@ function sessionOptions(ctx: ConsoleContext, agent: Agent, host: Host, config: P
     }
   }
   return {
-    ...config, sessionId: agent.id,
+    ...config, sessionId: initialAgent.id,
     async prepareSession(signal) {
       sessionSignal = signal
       probe = undefined
       signal.throwIfAborted()
-      const route = agent.model?.current()
+      const route = currentAgent().model?.current()
       if (!route) {
         const llm = service(ctx, 'llm')
         host.diagnostics?.record('info', 'session', 'model.capabilities', { hasRoute: false, hasLlm: !!llm, acceptsImages: false })
@@ -89,7 +94,7 @@ function sessionOptions(ctx: ConsoleContext, agent: Agent, host: Host, config: P
     },
     acceptsImages() {
       try {
-        const current = agent.model?.current()
+        const current = currentAgent().model?.current()
         if (!sessionSignal || sessionSignal.aborted) return false
         if (!current) { probe = undefined; return false }
         const key = `${current.provider}\0${current.model}`
@@ -121,7 +126,16 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
   let disposed = false
   let pending = Promise.resolve()
   const shutdown = new AbortController()
-  type Owner = {id: string; readonly bindingId: string; scope: CommandScope; panel?: Panel; off?: () => void; lifetime: AbortController}
+  type Owner = {
+    id: string
+    readonly bindingId: string
+    activeAgent: Agent
+    scope: CommandScope
+    panel?: Panel
+    off?: () => void
+    offConn?: () => void
+    lifetime: AbortController
+  }
   let owner: Owner | undefined
   const sidebar=createSidebarRelay()
   let removeConnection:(()=>Promise<void>)|undefined
@@ -262,51 +276,81 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
     pending = result.then(() => {}, () => {})
     return result
   }
+  function isSharedActive(): boolean {
+    if (host.getSessionScope?.() !== 'shared') return false
+    if (host.activeSessionId?.()) return true
+    if (host.panel?.isBusy?.()) return true
+    const stage = host.panel?.connectionStatus?.().stage
+    return Boolean(stage && stage !== 'idle' && stage !== 'error')
+  }
   async function release(target: Owner) {
-    if(sidebar.current(target.id)?.action==='open')sidebar.publish(target.id)
+    if(target.id && sidebar.current(target.id)?.action==='open')sidebar.publish(target.id)
     target.lifetime.abort()
     target.off?.()
+    target.off = undefined
+    target.offConn?.()
+    target.offConn = undefined
     try { await target.panel?.close() }
     finally { if (owner === target) owner = undefined }
+  }
+  async function detachOrRelease(target: Owner, sessionId?: string) {
+    if (owner !== target) return
+    if (sessionId !== undefined && target.id !== sessionId) return
+    if (isSharedActive() && target.panel) {
+      if (target.id && sidebar.current(target.id)?.action === 'open') sidebar.publish(target.id)
+      target.off?.()
+      target.off = undefined
+      target.id = ''
+      host.panel?.setHandedOff?.(false)
+      return
+    }
+    await release(target)
+  }
+  function bindOwnerDisposed(target: Owner, agent: Agent, scope: CommandScope) {
+    target.off?.()
+    const attachedId = agent.id
+    // AgentLoop releases agent.ctx before emitting agent/disposed. Register on the plugin scope.
+    const observe = (event: {agent: Agent}) => {
+      if (event.agent !== agent) return
+      if (!isSharedActive()) target.lifetime.abort()
+      void enqueue(async () => { await detachOrRelease(target, attachedId) }).catch(() => {})
+    }
+    target.off = scope.on ? scope.on('agent/disposed', observe) : agent.ctx?.on('agent/disposed', observe)
   }
 
   async function ensurePanel(agent:Agent, signal:AbortSignal, scope:CommandScope, fromGuide=false):Promise<'browser'|'sidebar'> {
     if(disposed || signal.aborted || !agent.id.trim())throw Error('Unavailable session')
     if (owner && owner.id !== agent.id) {
-      if (host.getSessionScope?.() !== 'shared') {
+      if (owner.id && host.getSessionScope?.() !== 'shared') {
         throw Object.assign(Error('Another session is active'), { code: 'pocket-use/busy' })
       }
-      if (host.activeSessionId?.() && owner.panel) {
+      if (isSharedActive() && owner.panel) {
         const sharedOwner = owner
-        if (sidebar.current(sharedOwner.id)?.action === 'open') sidebar.publish(sharedOwner.id)
-        sharedOwner.off?.()
+        if (sharedOwner.id && sidebar.current(sharedOwner.id)?.action === 'open') sidebar.publish(sharedOwner.id)
         sharedOwner.id = agent.id
+        sharedOwner.activeAgent = agent
         sharedOwner.scope = scope
-        const observe = (event: {agent: Agent}) => {
-          if (event.agent !== agent) return
-          sharedOwner.lifetime.abort()
-          void enqueue(async () => { if (owner === sharedOwner) await release(sharedOwner) }).catch(() => {})
-        }
-        sharedOwner.off = scope.on ? scope.on('agent/disposed', observe) : agent.ctx?.on('agent/disposed', observe)
+        bindOwnerDisposed(sharedOwner, agent, scope)
       } else {
         await release(owner)
         signal.throwIfAborted()
       }
     }
     const existing = !!owner
-    const target: Owner = owner ?? {id: agent.id, bindingId: agent.id, scope, lifetime: new AbortController()}
+    const target: Owner = owner ?? {id: agent.id, bindingId: agent.id, activeAgent: agent, scope, lifetime: new AbortController()}
     const active = AbortSignal.any([signal, target.lifetime.signal, shutdown.signal])
     try {
       if (!existing) {
         owner = target
-        // AgentLoop releases agent.ctx before emitting agent/disposed. Register on the plugin scope.
-        const observe = (event: {agent: Agent}) => {
-          if (event.agent !== agent) return
-          target.lifetime.abort()
-          void enqueue(async () => { if (owner === target) await release(target) }).catch(() => {})
-        }
-        target.off = scope.on ? scope.on('agent/disposed', observe) : agent.ctx?.on('agent/disposed', observe)
-        const options = sessionOptions(ctx, agent, host, config)
+        bindOwnerDisposed(target, agent, scope)
+        target.offConn = host.panel?.onConnectionEvent?.(nextStage => {
+          if (owner === target && !target.id && (nextStage === 'idle' || nextStage === 'error') && !isSharedActive()) {
+            void enqueue(async () => {
+              if (owner === target && !target.id && !isSharedActive()) await release(target)
+            }).catch(() => {})
+          }
+        })
+        const options = sessionOptions(ctx, agent, () => target.activeAgent, host, config)
         target.panel = await (deps.listen ?? createPocketConsole)(host, options)
         ensureWebRoute()
       }
@@ -338,12 +382,12 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
     if (action !== '' && action !== 'close') return {kind:'error', text:'用法：/pocket 或 /pocket close。'}
     if (!agent.id.trim() || disposed || signal.aborted) return {kind:'error', text:'当前会话不可用。'}
     if (action === 'close') {
-      if (owner?.id===agent.id) await release(owner)
+      if (owner?.id===agent.id) await detachOrRelease(owner, agent.id)
       else if (sidebar.hasClient(agent.id)) sidebar.publish(agent.id)
-      else if (owner) return {kind:'error',text:'控制台由另一个会话使用。'}
+      else if (owner?.id) return {kind:'error',text:'控制台由另一个会话使用。'}
       return {kind:'success', text:'本会话的 PocketUse 控制台已关闭。'}
     }
-    if (owner && owner.id !== agent.id && host.getSessionScope?.() !== 'shared') return {kind:'error', text:'请先在原会话运行 /pocket close。'}
+    if (owner && owner.id && owner.id !== agent.id && host.getSessionScope?.() !== 'shared') return {kind:'error', text:'请先在原会话运行 /pocket close。'}
     if (!support.externalBrowser && !removeConnection) {
       return {kind:'error', text:'请在 DSH 中启用侧栏连接后重试。'}
     }
@@ -380,7 +424,7 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
     const handler=sidebarHandler(sidebar,lifetime.signal,
       (id,signal)=>enqueue(async()=>{
         signal.throwIfAborted()
-        if(owner && owner.id!==id && host.getSessionScope?.() !== 'shared') {
+        if(owner && owner.id && owner.id!==id && host.getSessionScope?.() !== 'shared') {
           throw Object.assign(Error('Another session is active'), { code: 'pocket-use/busy' })
         }
         const agent = await resolveSessionAgent(id, signal)
@@ -390,7 +434,7 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
       }),
       (id,revision)=>enqueue(async():Promise<SidebarState>=>{
         const state=sidebar.current(id)
-        if(owner?.id===id && state?.action==='open' && state.revision===revision)await release(owner)
+        if(owner?.id===id && state?.action==='open' && state.revision===revision)await detachOrRelease(owner, id)
         return {action:'idle',revision:sidebar.current(id)?.revision ?? 0}
       }))
     const off=registerSidebarRoutes(connection,handler)
@@ -447,11 +491,24 @@ export function bindPocketCommands(ctx: ConsoleContext, host: Host, config: Plat
       return enqueue(async () => {
         if (disposed || signal.aborted) return false
         if (owner?.panel) {
-          if (agentId && owner.id !== agentId && host.getSessionScope?.() !== 'shared') {
+          if (agentId && owner.id && owner.id !== agentId && host.getSessionScope?.() !== 'shared') {
             throw Object.assign(Error('Another session is active'), { code: 'pocket-use/busy' })
           }
-          if (agentId && owner.id === agentId && sidebar.hasClient(agentId) && sidebar.current(agentId)?.action !== 'open') {
-            sidebar.publish(agentId, owner.panel.url)
+          if (agentId?.trim()) {
+            if (owner.id === agentId) {
+              if (sidebar.hasClient(agentId) && sidebar.current(agentId)?.action !== 'open') {
+                sidebar.publish(agentId, owner.panel.url)
+              }
+              return true
+            }
+            if (!owner.id || !isSharedActive()) {
+              const scope = sidebarScope ?? commandScope
+              const agent = scope ? await resolveSessionAgent(agentId, signal) : undefined
+              if (agent && scope) {
+                await ensurePanel(agent, signal, scope, !!removeConnection || sidebar.hasClient(agentId))
+                return !!owner?.panel
+              }
+            }
           }
           return true
         }

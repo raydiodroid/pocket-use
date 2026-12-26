@@ -11,7 +11,13 @@ import {
   parseJpegDimensions,
   serveMcpStdio,
 } from '../lib/mcp.js'
-import { parseMcpCliArgs, startPocketUseMcp } from '../bin/pocket-use-mcp.mjs'
+import {
+  parseMcpCliArgs,
+  pumpStreamsToBroker,
+  startPocketUseBroker,
+  startPocketUseMcp,
+  tryConnectBrokerSocket,
+} from '../bin/pocket-use-mcp.mjs'
 
 function makeSampleJpeg(width = 320, height = 180) {
   // Minimal valid JPEG SOI + SOF0 marker header + EOI so parseJpegDimensions reads real width/height.
@@ -517,7 +523,16 @@ test('MCP discards an oversized line through its newline, then reassembles split
 })
 
 test('MCP waits for drain in order and cancels work even when stdout is blocked', async () => {
-  const input = new PassThrough(), output = new PassThrough({ highWaterMark: 1 })
+  const input = new PassThrough()
+  const written = []
+  let flushNext
+  const output = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, callback) {
+      written.push(String(chunk))
+      flushNext = callback
+    },
+  })
   let signal
   const server = createPocketMcpServer({ session: {
     runGimbalPath: (_, s) => new Promise((_, reject) => {
@@ -530,16 +545,21 @@ test('MCP waits for drain in order and cancels work even when stdout is blocked'
   for (const id of [1, 2, 3]) input.write(line({ jsonrpc: '2.0', method: 'ping', id }))
   await tick()
   assert.equal(output.writableNeedDrain, true)
+  assert.equal(written.length, 1)
   input.write(line({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'motion' } }))
   await tick()
   assert.equal(signal.aborted, true)
+  assert.equal(written.length, 1)
   for (const id of [1, 2, 3]) {
-    assert.equal(JSON.parse(output.read()).id, id)
+    assert.equal(JSON.parse(written[id - 1]).id, id)
+    const release = flushNext
+    flushNext = undefined
+    release()
     await tick()
   }
   input.end()
   await stdio.done
-  assert.equal(output.readableLength, 0)
+  assert.equal(written.length, 3)
 })
 
 test('MCP closes stalled or saturated transports without waiting on an uncooperative caller', async t => {
@@ -571,5 +591,188 @@ test('MCP closes stalled or saturated transports without waiting on an uncoopera
     assert.equal(output.listenerCount('drain'), 0)
     input.destroy()
     output.destroy()
+  }
+})
+
+test('multiple concurrent MCP conversations share one broker console, isolate cancellations, preserve console-state-file across exits, and auto-shutdown when idle', async t => {
+  const { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } = await import('node:fs')
+  const { Duplex } = await import('node:stream')
+  const { join } = await import('node:path')
+  const runtimeDir = mkdtempSync('/tmp/pocket-use-broker-test-')
+  const leaseFile = join(runtimeDir, 'broker-lease.json')
+  const stateFile = join(runtimeDir, 'antigravity-console.json')
+  t.after(() => { try { rmSync(runtimeDir, { recursive: true, force: true }) } catch {} })
+
+  // In-memory half-open duplex socket pair so offline sandboxes without outbound TCP still test the full broker wire protocol.
+  function createMemorySocketPair() {
+    let peerA, peerB
+    function makeSide(getPeer) {
+      const d = new Duplex({
+        allowHalfOpen: true,
+        read() {},
+        write(chunk, _enc, cb) {
+          const peer = getPeer()
+          if (peer && !peer.destroyed) peer.push(Buffer.from(chunk))
+          cb()
+        },
+        final(cb) {
+          const peer = getPeer()
+          if (peer && !peer.destroyed) peer.push(null)
+          cb()
+        },
+        destroy(err, cb) {
+          const peer = getPeer()
+          if (peer && !peer.destroyed) setImmediate(() => peer.destroy())
+          cb(err)
+        },
+      })
+      d.setNoDelay = () => {}
+      return d
+    }
+    peerA = makeSide(() => peerB)
+    peerB = makeSide(() => peerA)
+    return [peerA, peerB]
+  }
+
+  let acceptServerSocket
+  let ipcClosed = false
+  const consoleUrl = 'http://127.0.0.1:45123/p/' + 'b'.repeat(64) + '/'
+  let consoleCloseCount = 0
+
+  const broker = await startPocketUseBroker({
+    leaseFile,
+    idleMs: 120,
+  }, {
+    log: () => {},
+    createConsole: async () => ({ url: consoleUrl, async close() { consoleCloseCount++ } }),
+    listenIpc: async onSocket => {
+      acceptServerSocket = onSocket
+      return { port: 45124, async close() { ipcClosed = true; acceptServerSocket = undefined } }
+    },
+  })
+  t.after(() => broker.close())
+
+  function memoryConnect() {
+    const [clientSock, serverSock] = createMemorySocketPair()
+    setImmediate(() => {
+      if (!acceptServerSocket || ipcClosed) {
+        clientSock.destroy(new Error('ECONNREFUSED'))
+        return
+      }
+      acceptServerSocket(serverSock)
+      clientSock.emit('connect')
+    })
+    return clientSock
+  }
+
+  // Reject unauthenticated connections without touching stateFile.
+  await assert.rejects(
+    tryConnectBrokerSocket({ ...broker.lease, secret: '0'.repeat(64) }, { consoleStateFile: stateFile }, memoryConnect),
+  )
+  assert.equal(existsSync(stateFile), false)
+
+  async function openClientSession() {
+    const conn = await tryConnectBrokerSocket(broker.lease, { consoleStateFile: stateFile }, memoryConnect)
+    const clientIn = new PassThrough()
+    const clientOut = new PassThrough()
+    const done = pumpStreamsToBroker(clientIn, clientOut, conn.socket, conn.leftover)
+    return { clientIn, clientOut, done }
+  }
+
+  // Spawn 3 concurrent conversation sessions against the single broker.
+  const [c1, c2, c3] = await Promise.all([openClientSession(), openClientSession(), openClientSession()])
+  assert.equal(broker.activeClientCount(), 3)
+
+  const [r1, r2, r3] = await Promise.all([c1, c2, c3].map(async (c, idx) => {
+    await rpcRoundTrip(c.clientIn, c.clientOut, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } })
+    const res = await rpcRoundTrip(c.clientIn, c.clientOut, { jsonrpc: '2.0', id: 10 + idx, method: 'tools/call', params: { name: 'pocket_console', arguments: {} } })
+    return JSON.parse(res.result.content[0].text)
+  }))
+
+  assert.equal(r1.url, consoleUrl)
+  assert.equal(r2.url, consoleUrl)
+  assert.equal(r3.url, consoleUrl)
+  assert.equal(existsSync(stateFile), true)
+  const stateBefore = JSON.parse(readFileSync(stateFile, 'utf8'))
+  assert.equal(stateBefore.url, consoleUrl)
+  assert.equal(stateBefore.pid, process.pid)
+
+  // Closing conversations 1 and 2 must NOT delete antigravity-console.json or close the shared console!
+  c1.clientIn.end()
+  c2.clientIn.end()
+  await Promise.all([c1.done, c2.done])
+  assert.equal(broker.activeClientCount(), 1)
+  assert.equal(consoleCloseCount, 0)
+  assert.equal(existsSync(stateFile), true)
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).url, consoleUrl)
+
+  // Conversation 3 continues operating normally with overlapping request IDs.
+  const ping3 = await rpcRoundTrip(c3.clientIn, c3.clientOut, { jsonrpc: '2.0', id: 1, method: 'ping' })
+  assert.deepEqual(ping3.result, {})
+
+  // Closing the final conversation triggers idle auto-shutdown and cleans up both leaseFile and stateFile.
+  c3.clientIn.end()
+  await c3.done
+  await broker.done
+  assert.equal(consoleCloseCount, 1)
+  assert.equal(existsSync(leaseFile), false)
+  assert.equal(existsSync(stateFile), false)
+
+  // Also verify fallback safety: an isolated/fallback idle MCP instance never clobbers a live owner's console-state-file.
+  const protectedState = join(runtimeDir, 'protected-console.json')
+  const foreignUrl = 'http://127.0.0.1:49999/p/' + 'f'.repeat(64) + '/'
+  // Simulate another live PID (parent pid is guaranteed alive and !== our fake or real pid check when using ppid).
+  const liveOtherPid = process.ppid > 1 ? process.ppid : 1
+  writeFileSync(protectedState, JSON.stringify({ url: foreignUrl, pid: liveOtherPid, startedAt: '2026-01-01T00:00:00Z' }) + '\n')
+  const fallbackRt = await startPocketUseMcp({ consoleStateFile: protectedState }, {
+    log: () => {},
+    createConsole: async () => ({ url: 'http://127.0.0.1:48888/p/' + 'e'.repeat(64) + '/', async close() {} }),
+  })
+  try {
+    assert.equal(JSON.parse(readFileSync(protectedState, 'utf8')).url, foreignUrl, 'idle fallback instance must not clobber live console-state-file')
+  } finally {
+    await fallbackRt.close()
+  }
+  assert.equal(existsSync(protectedState), true, 'closing non-owning fallback instance must not delete live owner state file')
+
+  // When OS loopback connect() is permitted (normal desktop / CI outside deny-network Seatbelt),
+  // also verify three real spawned CLI processes share one detached daemon PID and console URL.
+  const canConnectLoopback = await new Promise(resolve => {
+    import('node:net').then(({ createServer, connect }) => {
+      const srv = createServer(s => s.end())
+      srv.on('error', () => resolve(false))
+      srv.listen(0, '127.0.0.1', () => {
+        const port = srv.address().port
+        const cli = connect({ host: '127.0.0.1', port })
+        cli.once('connect', () => { cli.end(); srv.close(() => resolve(true)) })
+        cli.once('error', () => { cli.destroy(); srv.close(() => resolve(false)) })
+      })
+    })
+  })
+  if (canConnectLoopback) {
+    const cliDir = mkdtempSync('/tmp/pocket-use-cli-broker-')
+    const cliState = join(cliDir, 'antigravity-console.json')
+    t.after(() => { try { rmSync(cliDir, { recursive: true, force: true }) } catch {} })
+    const binPath = fileURLToPath(new URL('../bin/pocket-use-mcp.mjs', import.meta.url))
+    const env = { ...process.env, POCKET_USE_RUNTIME_DIR: cliDir, POCKET_USE_DAEMON_IDLE_MS: '250' }
+    const procs = [0, 1, 2].map(() => spawn(process.execPath, [binPath, '--console-state-file', cliState], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    }))
+    t.after(() => { for (const p of procs) { try { p.kill() } catch {} } })
+    const urls = await Promise.all(procs.map(async (p, idx) => {
+      await rpcRoundTrip(p.stdin, p.stdout, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } })
+      const res = await rpcRoundTrip(p.stdin, p.stdout, { jsonrpc: '2.0', id: 20 + idx, method: 'tools/call', params: { name: 'pocket_console', arguments: {} } })
+      return JSON.parse(res.result.content[0].text).url
+    }))
+    assert.ok(typeof urls[0] === 'string' && urls[0].startsWith('http://127.0.0.1:'))
+    assert.equal(urls[1], urls[0])
+    assert.equal(urls[2], urls[0])
+    await Promise.all([procs[0], procs[1]].map(p => new Promise(r => { p.once('close', r); p.stdin.end() })))
+    assert.equal(JSON.parse(readFileSync(cliState, 'utf8')).url, urls[0])
+    await new Promise(r => { procs[2].once('close', r); procs[2].stdin.end() })
+    const deadline = Date.now() + 5000
+    while (existsSync(cliState) && Date.now() < deadline) await new Promise(r => setTimeout(r, 40))
+    assert.equal(existsSync(cliState), false)
   }
 })

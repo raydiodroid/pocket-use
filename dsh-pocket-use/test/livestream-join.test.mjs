@@ -106,6 +106,26 @@ test('late, nontransient, malformed and write failures skip retry; configuration
   }
 })
 
+test('late 0x01 0xff internal scan timeout retries once and succeeds on hidden or congested SSIDs', async t => {
+  let now = 100
+  t.mock.method(performance, 'now', () => now)
+  const c = camera((f, reply) => {
+    if (f.cmdId !== 0x47) return
+    if (f.seq === 0x8c01) {
+      now += 30_900
+      reply([1, 0xff])
+    } else {
+      reply([0, 0])
+    }
+    return true
+  })
+  const stream = createLivestream(c.link, undefined, { pause: c.pause })
+  await stream.start(config, consent, signal())
+  assert.equal(stream.state, 'streaming')
+  assert.deepEqual(joins(c.events), ['join-8c01', 'join-8c04'])
+  await stream.stop(consent, signal())
+})
+
 test('abort during entry settling or retry backoff stops further join writes and permits exit', async t => {
   for (const hold of [300,1500]) {
     let enteredWait

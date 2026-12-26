@@ -782,12 +782,13 @@ export async function createPocketConsole(host:Host, options:ConsoleOptions, inj
     let closing:Promise<void>|undefined
     return {url:listener?.url ?? '',close(){
       if(!closing) {
-        closed=true;cancelRecovery();unbind();offSink?.()
+        closed=true;cancelRecovery();unbind()
         const revoked = revokeDebugAccess('closed')
         closing=(async()=>{
           try{await stop()}
           finally{
             await revoked
+            offSink?.()
             await diagnosticSink?.flush?.().catch(()=>{})
             await avBridge?.stopStream().catch(()=>{})
             await listener?.close()

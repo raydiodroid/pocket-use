@@ -132,8 +132,10 @@ export function createPocketPanel(options: PanelOptions = {}) {
   type ConnectionListener=(stage:PanelProgress,error?:PublicDiagnostic)=>void
   const connectionListeners=new Set<ConnectionListener>()
   let stopping:Promise<void>|undefined
+  let lastViewerTouchMs = -Infinity
   // A viewer can attach to an already running MCP session. Only the tab that
-  // started a scan or connection may stop it implicitly on resource teardown.
+  // started an in-flight scan or connection may stop it implicitly on teardown;
+  // once connected, the shared session outlives individual thread panels.
   let embeddedOwner: AbortSignal | undefined
   function releaseEmbedded() { void stopController().catch(() => {}) }
   function setEmbeddedOwner(next?: AbortSignal) {
@@ -177,7 +179,9 @@ export function createPocketPanel(options: PanelOptions = {}) {
   function progress(next:PanelProgress) {
     if (closed || stage===next) return
     stage=next
+    if (next === 'connected') setEmbeddedOwner()
     if (next==='idle' || next==='stopping' || next==='error') {
+      setEmbeddedOwner()
       publisherSelection=undefined
       resetTelemetry()
     }
@@ -786,9 +790,16 @@ export function createPocketPanel(options: PanelOptions = {}) {
       return response(204)
     }
     if (req.method !== 'GET') return response(405)
-    if (path === '/api/state') return json(clientState(audience))
-    if (path === '/api/events') return events(req.signal,audience)
+    if (path === '/api/state') {
+      lastViewerTouchMs = performance.now()
+      return json(clientState(audience))
+    }
+    if (path === '/api/events') {
+      lastViewerTouchMs = performance.now()
+      return events(req.signal,audience)
+    }
     if (path === '/api/preview') {
+      lastViewerTouchMs = performance.now()
       if (view.privacyPaused || !hasLiveVideo(view) || !preview) return response(404)
       // The query is a cache key. An SSE notification can be older than the
       // latest frame by the time this GET reaches the panel.
@@ -856,6 +867,9 @@ export function createPocketPanel(options: PanelOptions = {}) {
     handleEmbedded: (request:Request, tab:AbortSignal)=>route(request,'main',tab),
     // The paired transport verifies the external origin before adapting the request.
     handlePaired: (request:Request)=>route(request,'paired'),
+    isEmbeddedOwner: (tab: AbortSignal) => embeddedOwner === tab,
+    isBusy: () => Boolean(stopping || connecting || recovery || (stage !== 'idle' && stage !== 'error')),
+    hasActiveViewers: (windowMs = 5000) => viewers.size > 0 || previewStreams.size > 0 || (performance.now() - lastViewerTouchMs < windowMs),
     setSessionScope(next:'bound'|'shared') {
       if (!closed && sessionScope !== next) { sessionScope = next; changed() }
     },

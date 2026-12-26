@@ -611,3 +611,33 @@ test('wizard automatically checks the active STA RTMP publisher before PP-101 an
   assert.equal((await client.state()).connection.detectedPublisher,undefined)
   for(const value of [form.ssid,form.password])assert.equal(lines.some(line=>line.includes(value)),false)
 })
+
+test('console.close keeps diagnosticSink attached throughout active stop teardown before flushing', async t => {
+  const camera = syntheticCamera()
+  const events = []
+  let flushed = false
+  const { io } = injectedIO(camera, {
+    diagnosticSink() {
+      const fn = entry => { events.push(entry.event) }
+      fn.flush = async () => { flushed = true }
+      return fn
+    },
+  })
+  const host = createPocketHost({})
+  t.after(() => host.dispose())
+  const gui = await createPocketConsole(host, { sessionId: 'sink-order', localConsole: true }, io)
+  const client = panelClient(host.panel)
+  const scanned = await (await client.post('scan', { generation: 0 })).json()
+  const pending = client.post('connect', { ...form, generation: scanned.generation })
+  await until(async () => (await client.state()).connection.stage === 'pairing')
+  camera.approve()
+  await until(async () => (await client.state()).connection.stage === 'waiting')
+  camera.video(); camera.audio()
+  assert.equal((await pending).status, 204)
+  events.length = 0
+  await gui.close()
+  assert.equal(flushed, true)
+  assert.ok(events.includes('stop.start'), 'stop.start must reach diagnosticSink during close()')
+  assert.ok(events.includes('stream.stop'), 'BLE stream.stop must reach diagnosticSink during close()')
+  assert.ok(events.includes('stop.done'), 'stop.done must reach diagnosticSink before offSink/flush')
+})
