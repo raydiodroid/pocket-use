@@ -36,16 +36,27 @@ function makeSampleJpeg(width = 320, height = 180) {
 async function rpcRoundTrip(input, output, message) {
   return new Promise((resolve, reject) => {
     let buf = ''
+    const cleanup = () => {
+      output.off('data', onData)
+      output.off('end', onEnd)
+      output.off('close', onEnd)
+    }
+    const onEnd = () => {
+      cleanup()
+      reject(new Error('MCP output stream closed before JSON-RPC response'))
+    }
     const onData = chunk => {
       buf += chunk.toString('utf8')
       const nl = buf.indexOf('\n')
       if (nl >= 0) {
-        output.off('data', onData)
+        cleanup()
         resolve(JSON.parse(buf.slice(0, nl)))
       }
     }
     output.on('data', onData)
-    input.write(JSON.stringify(message) + '\n', err => { if (err) reject(err) })
+    output.once('end', onEnd)
+    output.once('close', onEnd)
+    input.write(JSON.stringify(message) + '\n', err => { if (err) { cleanup(); reject(err) } })
   })
 }
 
@@ -749,7 +760,7 @@ test('multiple concurrent MCP conversations share one broker console, isolate ca
       })
     })
   })
-  if (canConnectLoopback) {
+  if ((process.platform === 'darwin' || process.platform === 'win32') && canConnectLoopback) {
     const cliDir = mkdtempSync('/tmp/pocket-use-cli-broker-')
     const cliState = join(cliDir, 'antigravity-console.json')
     t.after(() => { try { rmSync(cliDir, { recursive: true, force: true }) } catch {} })

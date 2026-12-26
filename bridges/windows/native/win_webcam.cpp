@@ -9,10 +9,8 @@
 #include <ks.h>
 #include <ksmedia.h>
 
-#ifndef _IKsControl_
-#define _IKsControl_
 MIDL_INTERFACE("28F54685-06FD-11D2-B27A-00A0C9223196")
-IKsControl : public IUnknown {
+PocketKsControl : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE KsProperty(
         PKSPROPERTY Property,
         ULONG PropertyLength,
@@ -32,7 +30,6 @@ IKsControl : public IUnknown {
         ULONG DataLength,
         ULONG* BytesReturned) = 0;
 };
-#endif
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -254,7 +251,7 @@ struct CameraAudio {
 // capability query disables only that axis and never causes a test movement.
 struct Controls {
     ComPtr<IAMCameraControl> camera;
-    ComPtr<IKsControl> ks;
+    ComPtr<PocketKsControl> ks;
 
     struct DriverAxis {
         long id;
@@ -273,7 +270,7 @@ struct Controls {
 
     void discover(IMFMediaSource* source) {
         (void)source->QueryInterface(__uuidof(IAMCameraControl), camera.putVoid());
-        (void)source->QueryInterface(__uuidof(IKsControl), ks.putVoid());
+        (void)source->QueryInterface(__uuidof(PocketKsControl), ks.putVoid());
         for (auto* driver : {&pan, &tilt, &roll, &zoom}) {
             long low = 0, high = 0, step = 0, initial = 0, caps = 0;
             if (camera && SUCCEEDED(camera->GetRange(driver->id, &low, &high, &step, &initial, &caps)) &&
