@@ -2,7 +2,7 @@
 
 #include <string_view>
 
-namespace openpocket {
+namespace pocket_use {
 // Portable admission policy, shared with the offline contract vectors.
 inline bool allowedDirectPeer(std::string_view local, std::string_view peer, bool usb) noexcept {
     const std::string_view prefix = usb ? "192.168.42." : "192.168.2.";
@@ -17,7 +17,7 @@ inline bool allowedDirectPeer(std::string_view local, std::string_view peer, boo
     }
     return octet < 255u;
 }
-}  // namespace openpocket
+}  // namespace pocket_use
 
 #ifdef _WIN32
 
@@ -34,7 +34,7 @@ inline bool allowedDirectPeer(std::string_view local, std::string_view peer, boo
 #include <thread>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 
 // Bounded single-publisher RTMP v3 TCP receiver + verified STA UDP:9004 datalink
 // matching bridges/windows/win_media.py and bridges/windows/rtmp_receiver.py.
@@ -97,5 +97,5 @@ private:
     bool closed_ = false;
 };
 
-}  // namespace openpocket
+}  // namespace pocket_use
 #endif

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>org.openpocket.desktop.bridge</string>
-<key>CFBundleName</key><string>OpenPocket Bridge</string>
+<key>CFBundleIdentifier</key><string>org.pocket-use.desktop.bridge</string>
+<key>CFBundleName</key><string>PocketUse Bridge</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>连接你为 DSH 选择的 Pocket 3。</string>
 <key>NSCameraUsageDescription</key><string>在你启动 USB Webcam 模式时接收所连接的 Pocket 3 视频。</string>
 <key>NSMicrophoneUsageDescription</key><string>在你启用本机、耳机或 Pocket 3 USB 麦克风时接收语音。</string>

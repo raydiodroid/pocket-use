@@ -1,6 +1,6 @@
 # Mac 图形控制台快速上手
 
-在已有 Node.js 22.13+ 和 Swift 命令行工具的 Mac 上，从 OpenPocket 仓库根目录即可启动独立控制台或打包安装到 DeepSeek Harness（DSH）。两种入口共用同一套连接向导与工作台界面；要让 AI 模型看画面、控云台或触发智能跟随，请使用 DSH 入口。
+在已有 Node.js 22.13+ 和 Swift 命令行工具的 Mac 上，从 PocketUse 仓库根目录即可启动独立控制台或打包安装到 DeepSeek Harness（DSH）。两种入口共用同一套连接向导与工作台界面；要让 AI 模型看画面、控云台或触发智能跟随，请使用 DSH 入口。
 
 ## 1. 独立打开本机控制台
 
@@ -8,10 +8,10 @@
 sh bridges/apple/macos/build-mac-helper.sh
 ```
 
-脚本会按本机架构编译 Apple 原生助手 `openpocket-mac`（输出至 `~/.local/share/openpocket/bin/openpocket-mac`）、构建 `dsh-openpocket` 并在终端打印本次服务运行期间有效的回环网址（`127.0.0.1` 随机端口 + 64 个十六进制字符的随机路径）。打开**完整网址**即可操作。编译完成后，后续启动只需运行：
+脚本会按本机架构编译 Apple 原生助手 `pocket-use-mac`（输出至 `~/.local/share/pocket-use/bin/pocket-use-mac`）、构建 `dsh-pocket-use` 并在终端打印本次服务运行期间有效的回环网址（`127.0.0.1` 随机端口 + 64 个十六进制字符的随机路径）。打开**完整网址**即可操作。编译完成后，后续启动只需运行：
 
 ```sh
-node dsh-openpocket/bin/openpocket-console.mjs
+node dsh-pocket-use/bin/pocket-use-console.mjs
 ```
 
 结束时先点底部「停止直播」，再用 `Ctrl-C` 退出终端。
@@ -22,25 +22,25 @@ node dsh-openpocket/bin/openpocket-console.mjs
    ```sh
    sh bridges/apple/macos/build-mac-helper.sh --build-only
    ```
-   使用默认路径 `~/.local/share/openpocket/bin/openpocket-mac` 时无需额外配置；自定义位置可用 `OPENPOCKET_HELPER` 指定并填入插件 `helperPath`。
+   使用默认路径 `~/.local/share/pocket-use/bin/pocket-use-mac` 时无需额外配置；自定义位置可用 `POCKET_USE_HELPER` 指定并填入插件 `helperPath`。
 2. 用已有的 npm 和 Python 在仓库根目录生成并核验本地候选包。
    ```sh
-   python3 -B scripts/package_openpocket.py ./outputs/release
+   python3 -B scripts/package_pocket_use.py ./outputs/release
    (cd outputs/release && shasum -a 256 -c SHA256SUMS)
    ```
-   在 DSH 的「设置 → 插件管理 → 添加插件 → 安装第三方插件」中安装生成的 `outputs/release/dsh-openpocket-0.1.0.tgz`，启用并按提示重启 DSH。若已有其他构建，请更换输出目录。详见[复现与校验](../DELIVERY.md#复现与校验)。
-3. 在对话中输入 `/pocket`，或在右侧栏 Guide 点击 **OpenPocket** 卡片打开原生侧栏面板。关闭该标签或执行 `/pocket close` 会自动释放会话与助手。
-4. 展开「脱敏诊断日志与调试」，核对面板上的 `OpenPocket 0.1` 和 20 位构建号。它们对应 `outputs/release/release.json` 中的版本 `0.1.0` 和 `buildId`。核对版本无需扫描或连接相机。更换插件后若仍显示旧构建号，请确认导入了正确的包并重新启动 DSH。
+   在 DSH 的「设置 → 插件管理 → 添加插件 → 安装第三方插件」中安装生成的 `outputs/release/dsh-pocket-use-0.1.0.tgz`，启用并按提示重启 DSH。若已有其他构建，请更换输出目录。详见[复现与校验](../DELIVERY.md#复现与校验)。
+3. 在对话中输入 `/pocket`，或在右侧栏 Guide 点击 **PocketUse** 卡片打开原生侧栏面板。关闭该标签或执行 `/pocket close` 会自动释放会话与助手。
+4. 展开「脱敏诊断日志与调试」，核对面板上的 `PocketUse 0.1` 和 20 位构建号。它们对应 `outputs/release/release.json` 中的版本 `0.1.0` 和 `buildId`。核对版本无需扫描或连接相机。更换插件后若仍显示旧构建号，请确认导入了正确的包并重新启动 DSH。
 5. 在同一对话中可调用 `pocket_status` 查看状态。成功连接后，可使用 `pocket_look`、`pocket_compare_frames`、`pocket_move_gimbal`、`pocket_camera_control`、`pocket_track_subject` 等工具。候选版的实机验收需另行取得操作授权。
 
 ## 3. 连接、起播与画质设置
 
 1. **无线选机**可点击「扫描附近设备」后确认目标。Pocket 4 系列标为实验性，仍需真机验证。使用 USB 时跳过扫描。
 2. **网络模式**：
-   - **热点 / 路由器（STA · 画面 + Mic，推荐）**：选择或手填 SSID 与密码。手动勾选「记住此次 Wi-Fi」且成功起播后，助手把网络名称和密码写入 OpenPocket 专用的系统钥匙串条目（`org.openpocket.dsh.saved-wifi`，仅保留最近一次保存的网络）。**钥匙串确认说明**：如果之前记住过 Wi-Fi、后来更新或重编了本机连接程序（`openpocket-mac`），再次打开面板或重连时系统可能会弹一次钥匙串密码确认——这是 macOS 的正常安全保护，点「始终允许」（或点拒绝后重输一次 Wi-Fi 密码重新保存）即可，平时正常使用和纯插件更新不会再弹。也可单次申请读取 macOS 已知网络密码（每次勾选该项均会由系统确认管理员密码）。旧版文件不会自动导入，请在本机面板清除后重新输入。使用 iPhone 个人热点时，请解锁并停留在「设置 → 个人热点」页面，且开启「最大兼容性」（避免 WPA3 导致入网超时）。
+   - **热点 / 路由器（STA · 画面 + Mic，推荐）**：选择或手填 SSID 与密码。手动勾选「记住此次 Wi-Fi」且成功起播后，助手把网络名称和密码写入 PocketUse 专用的系统钥匙串条目（`org.pocket-use.dsh.saved-wifi`，仅保留最近一次保存的网络）。**钥匙串确认说明**：如果之前记住过 Wi-Fi、后来更新或重编了本机连接程序（`pocket-use-mac`），再次打开面板或重连时系统可能会弹一次钥匙串密码确认——这是 macOS 的正常安全保护，点「始终允许」（或点拒绝后重输一次 Wi-Fi 密码重新保存）即可，平时正常使用和纯插件更新不会再弹。也可单次申请读取 macOS 已知网络密码（每次勾选该项均会由系统确认管理员密码）。旧版文件不会自动导入，请在本机面板清除后重新输入。使用 iPhone 个人热点时，请解锁并停留在「设置 → 个人热点」页面，且开启「最大兼容性」（避免 WPA3 导致入网超时）。
    - **相机直连（AP · 免个人热点）**：直连 UDP:9004 获取画面与云台控制，直连模式不传机身麦。显式选择自动切换时，助手先记录当前接口和网络，使用 CoreWLAN 连接相机。无法核对原网络时，请在系统菜单手动连接。退出、取消或启动失败时仅尝试恢复本次切换前的网络，若已手动切换到第三个网络则保留现状。恢复未确认时按面板提示核对。
    - **USB 有线直连 (RNDIS)** 需在相机选择「文件传输」，在本机刷新网卡后选择匹配的 `192.168.42.x` 地址。控制和只读媒体访问固定使用 `192.168.42.2`，此模式没有音视频预览，不修改网络设置。
-   - **USB 实时取景 (Webcam)** 需在相机选择「网络摄像头」，连接一台 Pocket 3。默认无声，勾选机身麦才请求音频权限。档位、控制限制和隐私操作见[插件说明](../../dsh-openpocket/README.md#usb-实时取景-webcam)。
+   - **USB 实时取景 (Webcam)** 需在相机选择「网络摄像头」，连接一台 Pocket 3。默认无声，勾选机身麦才请求音频权限。档位、控制限制和隐私操作见[插件说明](../../dsh-pocket-use/README.md#usb-实时取景-webcam)。
 3. **无线推流画质与帧率**（主界面直接可选，下次起播生效）：
    - 分辨率：`480p` / `720p`（默认推荐） / `1080p`
    - 帧率：`25 fps` / `30 fps`（默认）
@@ -77,7 +77,7 @@ node dsh-openpocket/bin/openpocket-console.mjs
 
 - `WIFI_JOIN`：相机未能加入热点。检查 SSID 大小写/空格、密码、WPA3「最大兼容性」以及 iPhone 是否停留在「个人热点」页。
 - `WIFI_KEYCHAIN_UNAVAILABLE`：未能从 macOS 钥匙串取得密码。取消勾选钥匙串，改为手填或勾选「记住此次 Wi-Fi」。
-- `WIFI_SAVED_UNAVAILABLE` / 弹出 `org.openpocket.dsh.saved-wifi` 钥匙串确认窗：通常发生在「之前记住过 Wi-Fi、后来又更新或重编了本机连接程序」之后；点「始终允许」，或点「清除已保存的 Wi-Fi」后重输一次密码再保存即可恢复免密。
+- `WIFI_SAVED_UNAVAILABLE` / 弹出 `org.pocket-use.dsh.saved-wifi` 钥匙串确认窗：通常发生在「之前记住过 Wi-Fi、后来又更新或重编了本机连接程序」之后；点「始终允许」，或点「清除已保存的 Wi-Fi」后重输一次密码再保存即可恢复免密。
 - `BLE_UNAUTHORIZED` / `BLE_CONNECT_TIMEOUT`：检查系统蓝牙权限，确认 Pocket 3 已开机并靠近电脑后重扫。
 - `RTMP_BIND_ADDRESS` / `RTMP_BIND_PORT`：重新选择本机私有 IPv4，或检查 1935 端口是否被其他推流服务占用。
 - `MEDIA_WAIT`：起播已确认但 30 秒内未收到完整音视频轨，核对相机与本机是否在同一局域网/热点网段。

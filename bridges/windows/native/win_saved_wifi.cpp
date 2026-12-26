@@ -8,10 +8,10 @@
 #include <string>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 
-constexpr wchar_t kTargetName[] = L"org.openpocket.dsh.saved-wifi:camera-network";
+constexpr wchar_t kTargetName[] = L"org.pocket-use.dsh.saved-wifi:camera-network";
 constexpr wchar_t kUserName[] = L"camera-network";
 constexpr size_t kMaxInput = 4096;
 constexpr size_t kMaxBlob = 2560;
@@ -217,4 +217,4 @@ int runPrivateSavedWifi() {
     return ok ? 0 : 1;
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

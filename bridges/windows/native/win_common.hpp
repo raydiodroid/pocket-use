@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 
 // Minimal COM smart pointer with zero WRL header overhead.
 template <typename T>
@@ -187,4 +187,4 @@ private:
     std::thread writer_;
 };
 
-}  // namespace openpocket
+}  // namespace pocket_use

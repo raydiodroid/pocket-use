@@ -142,11 +142,11 @@ func handleWifiRestore() -> Never {
     emitJSON(["ok":false])
 }
 
-if args.first == "--openpocket-webcam-v1" {
+if args.first == "--pocket-use-webcam-v1" {
     guard privateFD(0), privateFD(1) else { exit(2) }
     PocketWebcam.run(args)
 }
-if args == ["--openpocket-photo"] || args.first == "--crop" {
+if args == ["--pocket-use-photo"] || args.first == "--crop" {
     guard privateFD(0), privateFD(1) else { exit(2) }
     let crop = args.first == "--crop"
     let numbers = args.dropFirst().compactMap { Double($0) }
@@ -168,24 +168,24 @@ if args == ["--openpocket-photo"] || args.first == "--crop" {
         exit(0)
     } catch { exit(1) }
 }
-if args == ["--openpocket-saved-wifi"] {
+if args == ["--pocket-use-saved-wifi"] {
     guard privateFD(0), privateFD(1), let req = readStdinJSON(limit:4096) else { emitJSON(["ok":false]) }
     emitJSON(PocketSavedWifi.perform(req))
 }
-if args == ["--openpocket-wifi-state"] { handleWifiState() }
-if args == ["--openpocket-wifi-join"] { handleWifiJoin() }
-if args == ["--openpocket-wifi-restore"] { handleWifiRestore() }
+if args == ["--pocket-use-wifi-state"] { handleWifiState() }
+if args == ["--pocket-use-wifi-join"] { handleWifiJoin() }
+if args == ["--pocket-use-wifi-restore"] { handleWifiRestore() }
 
 // The no-argument capability check never instantiates a radio or a media session.
-let webcamBleMode = "--openpocket-webcam-ble-v1"
+let webcamBleMode = "--pocket-use-webcam-ble-v1"
 if args == [webcamBleMode] {
     guard privateFD(1) else { exit(2) }
-    print("openpocket-webcam-ble-v1")
+    print("pocket-use-webcam-ble-v1")
     exit(0)
 }
 let passiveBLE = args.count == 2 && args[0] == webcamBleMode
-let discovery = args == ["--openpocket-discover"]
-guard discovery || passiveBLE || ((3...5).contains(args.count) && args[0] == "--openpocket-private-ipc") else {
+let discovery = args == ["--pocket-use-discover"]
+guard discovery || passiveBLE || ((3...5).contains(args.count) && args[0] == "--pocket-use-private-ipc") else {
     print("Offline. Use the DSH panel to scan and select a Pocket 3.")
     exit(0)
 }

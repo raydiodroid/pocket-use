@@ -1,6 +1,0 @@
-# This package-root row activates the host and its manifest-declared web client.
-- insert:
-    - id: dsh-openpocket
-      name: dsh-openpocket
-      config:
-        sessionScope: shared

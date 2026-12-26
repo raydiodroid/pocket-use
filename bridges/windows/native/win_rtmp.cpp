@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 
 constexpr size_t kMaxMessage = 4u * 1024u * 1024u;
@@ -1019,4 +1019,4 @@ void WindowsMedia::close() {
     publisher_.reset();
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

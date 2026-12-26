@@ -1,4 +1,4 @@
-name: Release OpenPocket
+name: Release PocketUse
 
 on:
   push:
@@ -37,11 +37,11 @@ jobs:
           python3 -B -m unittest discover -s tests -v
       - name: Build ESM and run Node unit tests
         run: |
-          cd dsh-openpocket
+          cd dsh-pocket-use
           node build.mjs
           node --test test/*.test.mjs
       - name: Audit repository docs and links
-        run: python3 -B scripts/check_openpocket_docs.py
+        run: python3 -B scripts/check_pocket_use_docs.py
 
   build-macos:
     runs-on: macos-14
@@ -58,25 +58,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build native openpocket-mac (${{ matrix.target }})
+      - name: Build native pocket-use-mac (${{ matrix.target }})
         env:
-          OPENPOCKET_ARCH: ${{ matrix.arch }}
-          OPENPOCKET_HELPER: ${{ github.workspace }}/dist/binaries/${{ matrix.target }}/openpocket-mac
+          POCKET_USE_ARCH: ${{ matrix.arch }}
+          POCKET_USE_HELPER: ${{ github.workspace }}/dist/binaries/${{ matrix.target }}/pocket-use-mac
         run: |
           sh bridges/apple/macos/build-mac-helper.sh --build-only
-          file "$OPENPOCKET_HELPER"
-          ls -lh "$OPENPOCKET_HELPER"
+          file "$POCKET_USE_HELPER"
+          ls -lh "$POCKET_USE_HELPER"
       - name: Run macOS Swift protocol contract test (arm64 host)
         if: matrix.arch == 'arm64'
         run: |
-          "$GITHUB_WORKSPACE/dist/binaries/darwin-arm64/openpocket-mac"
-          cd dsh-openpocket
+          "$GITHUB_WORKSPACE/dist/binaries/darwin-arm64/pocket-use-mac"
+          cd dsh-pocket-use
           node build.mjs
           node --test test/platform-contract.test.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: bridge-${{ matrix.target }}
-          path: dist/binaries/${{ matrix.target }}/openpocket-mac
+          path: dist/binaries/${{ matrix.target }}/pocket-use-mac
           if-no-files-found: error
 
   build-windows:
@@ -86,18 +86,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build native openpocket-win.exe (win32-x64)
+      - name: Build native pocket-use-win.exe (win32-x64)
         shell: cmd
-        run: bridges\windows\build-win-helper.cmd "%GITHUB_WORKSPACE%\dist\binaries\win32-x64\openpocket-win.exe"
-      - name: Smoke test native openpocket-win.exe and Windows Node tests
+        run: bridges\windows\build-win-helper.cmd "%GITHUB_WORKSPACE%\dist\binaries\win32-x64\pocket-use-win.exe"
+      - name: Smoke test native pocket-use-win.exe and Windows Node tests
         shell: pwsh
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'dist\binaries\win32-x64\openpocket-win.exe'
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'dist\binaries\win32-x64\pocket-use-win.exe'
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $exe --wifi-networks | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Push-Location dsh-openpocket
+          Push-Location dsh-pocket-use
           node build.mjs
           node --test test/windows.test.mjs test/console-entry.test.mjs test/capabilities.test.mjs test/release.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -105,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: bridge-win32-x64
-          path: dist/binaries/win32-x64/openpocket-win.exe
+          path: dist/binaries/win32-x64/pocket-use-win.exe
           if-no-files-found: error
 
   release:
@@ -137,19 +137,19 @@ jobs:
           path: dist/binaries/win32-x64
       - name: Make macOS binaries executable and build release deliverables
         run: |
-          chmod +x dist/binaries/darwin-arm64/openpocket-mac dist/binaries/darwin-x64/openpocket-mac
-          python3 -B scripts/package_openpocket.py dist/source-release
+          chmod +x dist/binaries/darwin-arm64/pocket-use-mac dist/binaries/darwin-x64/pocket-use-mac
+          python3 -B scripts/package_pocket_use.py dist/source-release
           node scripts/prepare_npm_release.mjs --binaries dist/binaries --out dist/npm --pack
       - name: Assemble GitHub Release artifacts and checksums
         run: |
           mkdir -p dist/gh-release
-          cp dist/source-release/dsh-openpocket-*.tgz dist/gh-release/
-          cp dist/source-release/AppleOpenPocketBridge-*-src.zip dist/gh-release/
-          cp dist/source-release/WindowsOpenPocketBridge-*-src.zip dist/gh-release/
+          cp dist/source-release/dsh-pocket-use-*.tgz dist/gh-release/
+          cp dist/source-release/ApplePocketUseBridge-*-src.zip dist/gh-release/
+          cp dist/source-release/WindowsPocketUseBridge-*-src.zip dist/gh-release/
           cp dist/source-release/release.json dist/gh-release/
-          cp dist/binaries/darwin-arm64/openpocket-mac dist/gh-release/openpocket-mac-arm64
-          cp dist/binaries/darwin-x64/openpocket-mac dist/gh-release/openpocket-mac-x64
-          cp dist/binaries/win32-x64/openpocket-win.exe dist/gh-release/openpocket-win-x64.exe
+          cp dist/binaries/darwin-arm64/pocket-use-mac dist/gh-release/pocket-use-mac-arm64
+          cp dist/binaries/darwin-x64/pocket-use-mac dist/gh-release/pocket-use-mac-x64
+          cp dist/binaries/win32-x64/pocket-use-win.exe dist/gh-release/pocket-use-win-x64.exe
           (cd dist/gh-release && sha256sum * > SHA256SUMS)
           cat dist/gh-release/SHA256SUMS
       - name: Publish multi-platform npm packages
@@ -171,4 +171,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" dist/gh-release/* --generate-notes --title "OpenPocket $TAG"
+          gh release create "$TAG" dist/gh-release/* --generate-notes --title "PocketUse $TAG"

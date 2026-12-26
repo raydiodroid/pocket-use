@@ -69,7 +69,7 @@ struct PocketJPEGSampler {
 }
 
 final class PocketMedia: @unchecked Sendable {
-    private let q = DispatchQueue(label:"openpocket.media"), emit: NativeEmit
+    private let q = DispatchQueue(label:"pocket-use.media"), emit: NativeEmit
     private let usb: Bool
     private let address: String, maximumDelayMs: Double?, expectedPeer: String?
     private var server: NWListener?, tcp: NWConnection?, udp: NWConnection?, peer: NWEndpoint.Host?

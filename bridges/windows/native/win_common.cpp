@@ -10,7 +10,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace openpocket {
+namespace pocket_use {
 
 double nowMs() {
     LARGE_INTEGER ticks{}, freq{};
@@ -762,4 +762,4 @@ void WorkerOutput::drainLoop() {
     }
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

@@ -173,4 +173,4 @@ TryPlayLogic / TryCallbackDataLogic / PreparePlayData
 
 **最值得先追的是 `02/7B single_playback_select` 与 `53/16 UI 参数设置`**：前者可能直接指定屏幕播放内容，后者可能触及 UI 层。两者都不能绕开「回放态与麦克风互斥」这个已实测的硬约束。
 
-（注：2026-12-07 实机只读复核已确认 `53/00`、`53/05`、`53/15` 及 `02/4D`、`02/51`、`02/53` 在 USB IF4 与 RNDIS UDP:9004 均返回 `0xE0`，OpenPocket 已将自定义屏显需求彻底收敛至宿主侧实现，见 [USB 与机身屏显边界实测](USB_AND_DISPLAY_BOUNDARY.md)。）
+（注：2026-12-07 实机只读复核已确认 `53/00`、`53/05`、`53/15` 及 `02/4D`、`02/51`、`02/53` 在 USB IF4 与 RNDIS UDP:9004 均返回 `0xE0`，PocketUse 已将自定义屏显需求彻底收敛至宿主侧实现，见 [USB 与机身屏显边界实测](USB_AND_DISPLAY_BOUNDARY.md)。）

@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 
 constexpr size_t kMaxInbox = 32u;
@@ -908,4 +908,4 @@ void NativeMediaDecoder::handleDecodedAudioSample(IMFSample* sample) {
     emitCamera_(std::move(line));
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

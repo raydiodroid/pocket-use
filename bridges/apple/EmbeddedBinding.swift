@@ -1,13 +1,13 @@
 import Foundation
 import Darwin
-#if os(iOS) || OPENPOCKET_SELF_TEST
+#if os(iOS) || POCKET_USE_SELF_TEST
 import CoreVideo
 
 /// Zero-copy in-process CVPixelBuffer bus so iOS host UI (e.g. AVSampleBufferDisplayLayer)
 /// displays 30 fps hardware-decoded Pocket 3 video directly without JPEG / Base64 / Node IPC.
 final class PocketNativePreviewBus: @unchecked Sendable {
     static let shared = PocketNativePreviewBus()
-    static let didClearNotification = Notification.Name("OpenPocketNativePreviewDidClear")
+    static let didClearNotification = Notification.Name("PocketUseNativePreviewDidClear")
     // Enqueue frames and clears in order. The sink must enqueue UI work asynchronously.
     private let lock = NSRecursiveLock()
     private var sink: ((CVPixelBuffer, Int) -> Void)?
@@ -111,10 +111,10 @@ final class PocketNativePreviewBus: @unchecked Sendable {
 #endif
 
 /// Owned by the Fish Pocket UI and embedded Node runtime. Supports both native pre-selection and
-/// direct DSH OpenPocket console discovery/connect inside embedded iOS Node Workers.
+/// direct DSH PocketUse console discovery/connect inside embedded iOS Node Workers.
 final class FishPocketSelection: @unchecked Sendable {
     static let shared = FishPocketSelection()
-    static let didChangeNotification = Notification.Name("OpenPocketEmbeddedSessionDidChange")
+    static let didChangeNotification = Notification.Name("PocketUseEmbeddedSessionDidChange")
     private let lock = NSLock()
     private struct Choice {
         let deviceID:String, address:String, expectedPeer:String?, delay:Double?, display:([String:Any])->Void
@@ -253,30 +253,30 @@ final class FishPocketSelection: @unchecked Sendable {
         return result
     }
 }
-@_cdecl("openpocket_take_binding")
-func openpocketTakeBinding()->UnsafeMutablePointer<CChar>? { FishPocketSelection.shared.take() }
+@_cdecl("pocket_use_take_binding")
+func pocketUseTakeBinding()->UnsafeMutablePointer<CChar>? { FishPocketSelection.shared.take() }
 
-@_cdecl("openpocket_open_discovery")
-func openpocketOpenDiscovery()->UnsafeMutablePointer<CChar>? { FishPocketSelection.shared.openDiscovery() }
+@_cdecl("pocket_use_open_discovery")
+func pocketUseOpenDiscovery()->UnsafeMutablePointer<CChar>? { FishPocketSelection.shared.openDiscovery() }
 
-@_cdecl("openpocket_open_device")
-func openpocketOpenDevice(_ spec:UnsafePointer<CChar>?)->UnsafeMutablePointer<CChar>? {
+@_cdecl("pocket_use_open_device")
+func pocketUseOpenDevice(_ spec:UnsafePointer<CChar>?)->UnsafeMutablePointer<CChar>? {
     guard let spec else { return nil }
     return FishPocketSelection.shared.openDevice(String(cString:spec))
 }
 
-@_cdecl("openpocket_release_binding")
-func openpocketReleaseBinding() { FishPocketSelection.shared.release() }
+@_cdecl("pocket_use_release_binding")
+func pocketUseReleaseBinding() { FishPocketSelection.shared.release() }
 
 
 // Private local integration only. This is deliberately not a bridge RPC or
-// a generic keychain API. It owns one non-synchronizing OpenPocket item.
+// a generic keychain API. It owns one non-synchronizing PocketUse item.
 import Security
 
 enum PocketSavedWifi {
     private static var query: [String:Any] {
         [kSecClass as String:kSecClassGenericPassword,
-         kSecAttrService as String:"org.openpocket.dsh.saved-wifi",
+         kSecAttrService as String:"org.pocket-use.dsh.saved-wifi",
          kSecAttrAccount as String:"camera-network"]
     }
     private static func valid(_ ssid:String) -> Bool {
@@ -328,8 +328,8 @@ enum PocketSavedWifi {
     }
 }
 
-@_cdecl("openpocket_saved_wifi")
-func openpocketSavedWifi(_ text:UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+@_cdecl("pocket_use_saved_wifi")
+func pocketUseSavedWifi(_ text:UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
     guard let text, let raw = String(cString:text).data(using:.utf8), raw.count <= 4096,
           let req = try? JSONSerialization.jsonObject(with:raw) as? [String:Any],
           let bytes = try? JSONSerialization.data(withJSONObject:PocketSavedWifi.perform(req)),

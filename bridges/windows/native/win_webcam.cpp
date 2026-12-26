@@ -23,7 +23,7 @@
 #include <cstring>
 #include <limits>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 using webcam::Axis;
 using webcam::Profile;
@@ -713,7 +713,7 @@ struct Capture {
 
 void session(Profile profile) {
     wchar_t flag[2]{};
-    const bool readback = GetEnvironmentVariableW(L"OPENPOCKET_WEBCAM_READBACK", flag, 2) == 1u && flag[0] == L'1';
+    const bool readback = GetEnvironmentVariableW(L"POCKET_USE_WEBCAM_READBACK", flag, 2) == 1u && flag[0] == L'1';
     CameraId camera;
     auto active = std::make_unique<Capture>(profile, camera, 0u);
     const auto ready = active->ready(readback);
@@ -863,4 +863,4 @@ int runWebcamSelfTest() {
     }
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

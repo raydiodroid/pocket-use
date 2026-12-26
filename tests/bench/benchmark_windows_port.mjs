@@ -124,9 +124,9 @@ async function run(args){
     if(!args[1])throw Error('Missing --package directory')
     args=args.slice(1)
   }
-  if(args.length>1 || args[0]?.startsWith('-'))throw Error('Pass a project root or unpacked dsh-openpocket package')
+  if(args.length>1 || args[0]?.startsWith('-'))throw Error('Pass a project root or unpacked dsh-pocket-use package')
   const root=args.length?resolve(args[0]):fileURLToPath(new URL('../',import.meta.url))
-  const dir=existsSync(join(root,'native','windows.mjs'))?root:join(root,'dsh-openpocket')
+  const dir=existsSync(join(root,'native','windows.mjs'))?root:join(root,'dsh-pocket-use')
   const {openWindowsPort}=await import(pathToFileURL(join(dir,'native','windows.mjs')))
   const {createDesktopBridge}=await import(pathToFileURL(join(dir,'lib','desktop-bridge.js')))
   const runs=[]

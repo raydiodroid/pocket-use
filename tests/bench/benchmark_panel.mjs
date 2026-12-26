@@ -45,7 +45,7 @@ panel.bindConnection({capabilities:{bridgeReady:true},async interfaces(){return 
 function post(route,body){
   const origin='http://127.0.0.1:31000'
   return panel.handleLoopback(new Request(origin+'/api/'+route,{method:'POST',
-    headers:{origin,'content-type':'application/json','x-openpocket-action':'1'},body:JSON.stringify(body)}))
+    headers:{origin,'content-type':'application/json','x-pocket-use-action':'1'},body:JSON.stringify(body)}))
 }
 const {generation,scanGeneration}=await (await post('scan',{generation:0})).json()
 assert.equal((await post('connect',{generation,scanGeneration,deviceId,localAddress:'192.168.2.1',
@@ -253,7 +253,7 @@ const server=await listen(async req=>{
   return new Response(await res.text()+'\n;('+measure.toString()+')('+checkPreview.toString()+
     ').catch(()=>fetch("fixture-error"))', {headers:res.headers})
 },0)
-const profile=await mkdtemp(join(tmpdir(),'openpocket-measure-'))
+const profile=await mkdtemp(join(tmpdir(),'pocket-use-measure-'))
 let child,timeout
 try{
   child=spawn(chromium,['--headless','--disable-background-networking','--disable-sync','--no-first-run',

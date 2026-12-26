@@ -9,7 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import duml
 import hg212_livestream as live
-import openpocket_ctrl as ctrl
+import pocket_use_ctrl as ctrl
 import rndis_datalink as rd
 import udp_datalink as ud
 

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 
 class WicEncoder {
 public:
@@ -64,4 +64,4 @@ private:
 // --crop <x> <y> <width> <height>: read raw JPEG on stdin pipe, write cropped JPEG to stdout pipe.
 int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh, bool photo = false);
 
-}  // namespace openpocket
+}  // namespace pocket_use

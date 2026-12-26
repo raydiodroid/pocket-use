@@ -2,9 +2,9 @@
 /**
  * Stage and optionally pack multi-platform npm packages:
  *   - Platform binary subpackages (@<scope>/<prefix>-darwin-arm64, darwin-x64, win32-x64)
- *   - Main plugin package (dsh-openpocket or --main-name override) with matching optionalDependencies
+ *   - Main plugin package (dsh-pocket-use or --main-name override) with matching optionalDependencies
  *
- * Keeps dsh-openpocket/package.json untouched (private: true in git) until ready to publish.
+ * Keeps dsh-pocket-use/package.json untouched (private: true in git) until ready to publish.
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -15,12 +15,12 @@ import {
   BINARY_PACKAGE_PREFIX,
   BINARY_PACKAGE_SCOPE,
   PLATFORM_BINARY_TARGETS,
-} from '../dsh-openpocket/native/binary-resolver.mjs'
+} from '../dsh-pocket-use/native/binary-resolver.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
 const REPO_ROOT = resolve(__dirname, '..')
-const PLUGIN_DIR = join(REPO_ROOT, 'dsh-openpocket')
+const PLUGIN_DIR = join(REPO_ROOT, 'dsh-pocket-use')
 
 export function parseReleaseArgs(argv) {
   const opts = {
@@ -88,7 +88,7 @@ export function stageNpmRelease(opts) {
   const sourceManifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'))
   const version = sourceManifest.version
   const mainName = opts.mainName || sourceManifest.name
-  const repoUrl = 'https://github.com/raydiodroid/openpocket.git'
+  const repoUrl = 'https://github.com/raydiodroid/pocket-use.git'
 
   mkdirSync(opts.outDir, { recursive: true })
 
@@ -126,7 +126,7 @@ export function stageNpmRelease(opts) {
     const binManifest = {
       name: pkgName,
       version,
-      description: `Prebuilt native OpenPocket hardware bridge for ${targetKey}`,
+      description: `Prebuilt native PocketUse hardware bridge for ${targetKey}`,
       license: sourceManifest.license,
       os: [info.os],
       cpu: [info.cpu],
@@ -217,9 +217,9 @@ if (isEntryPoint()) {
         'Usage: node scripts/prepare_npm_release.mjs [options]',
         '  --binaries <dir>          Directory with darwin-arm64/, darwin-x64/, win32-x64/ binaries',
         '  --out <dir>               New or empty staging directory (default: dist/npm)',
-        '  --main-name <name>        Main npm package name override (default: dsh-openpocket)',
+        '  --main-name <name>        Main npm package name override (default: dsh-pocket-use)',
         '  --scope <@scope>          Platform subpackage npm scope (default: @raydiodroid)',
-        '  --prefix <prefix>         Platform subpackage prefix (default: openpocket)',
+        '  --prefix <prefix>         Platform subpackage prefix (default: pocket-use)',
         '  --pack                    Pack staged packages offline into <out>/tarballs + SHA256SUMS',
         '  --allow-missing-binaries  Allow staging without compiled binaries (dry-run / CI testing)',
       ].join('\n') + '\n')

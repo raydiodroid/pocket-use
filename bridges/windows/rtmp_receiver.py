@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded RTMP v3 publishing receiver for OpenPocket.
+"""Bounded RTMP v3 publishing receiver for PocketUse.
 
 Passes AAC/AVC tag bodies directly to an already-built native decoder over
 an anonymous pipe. No listening socket or child process in rehearsal mode.

@@ -2,7 +2,7 @@
 
 日期：2026-12-07。测试机型：DJI Osmo Pocket 3（`HG212`，固件 `01.07.05.01`，实测构建串 `E3T HG212 AC Aug  1 2025|12:58:28`，`export_list.json` 报告 `product_info.type="AC202"`、`drone_type=143`）。
 
-本文记录针对 Pocket 3 两条 USB 模式（文件传输/RNDIS `2ca3:0020` 与 Webcam `2ca3:0023`）以及机身导出 SD 卡日志的**纯只读**实机边界核验，并对照外部公开仓库的能力边界，作为 OpenPocket 不再尝试未越狱机身屏显注入、专注宿主端交互的工程依据。
+本文记录针对 Pocket 3 两条 USB 模式（文件传输/RNDIS `2ca3:0020` 与 Webcam `2ca3:0023`）以及机身导出 SD 卡日志的**纯只读**实机边界核验，并对照外部公开仓库的能力边界，作为 PocketUse 不再尝试未越狱机身屏显注入、专注宿主端交互的工程依据。
 
 > 声明：所有检查均在只读约束下完成，未刷写固件或分区、未向相机或 SD 卡写入任何数据、未在 Webcam 模式下执行 `libusb_claim_interface` / `detach_kernel_driver` 或 UVC `SET_*` 写入控制，也未读取 USB `iSerialNumber` 描述符；本文已对序列号与内网推流地址脱敏。
 
@@ -14,7 +14,7 @@
 2. **未发现隐藏调试 Shell 或未锁死的零售后门**：文件模式仅开放 TCP `21`（FTP）与 TCP `7001`（RNDIS/Datalink 握手），UDP 仅 `7400` 与 `9004` 无 ICMP 拒绝响应；Webcam 模式仅包含标准 UVC Video 与 UAC1 Audio 共 5 个接口，无 HID、Vendor-Specific、CDC/ACM、Mass Storage 或 ADB 接口。
 3. **外部相关仓库为何不能用于 Pocket 3 自定义屏显**：
    - `ggurov/dji-goggles3-display-unit`（`retail_root`、`o3_fileio.py`）：依赖 FPV Goggles 3 / O3 图传侧的显示服务与 DDS 运行时（如 `dji_gui_server`、`disp_config_for_gui.json`、`libddsc.so`）及系统 root 权限；经实机路径存在性校验与 DUML 探测，Pocket 3 上不存在上述服务文件，且 `08/75` 与 `53/*` 命令均返回拒绝（`0xE0`），类 `o3_fileio` 明文读取在 Pocket 3 上也被收窄到仅 `/blackbox/info/export_list.json` 可读。
-   - `YuhuanStudio/Pocket3-Controller`：定位为 BLE/Wi-Fi 无线控制客户端（与 OpenPocket 已实现的无线链路同类），不涉及自定义固件或机身屏显注入。
+   - `YuhuanStudio/Pocket3-Controller`：定位为 BLE/Wi-Fi 无线控制客户端（与 PocketUse 已实现的无线链路同类），不涉及自定义固件或机身屏显注入。
 4. **工程落点**：Pocket 3 机载屏幕继续保留相机原生状态与取景指示；任何自定义表情、文本卡片、字幕与可编程显示交互，统一收敛在宿主侧实现（[DSH 原生控制台 / 远程网页](../platforms/macos.md) 及 [iOS Fish Pocket](../platforms/ios.md) 等前端承载视图）。
 
 ---

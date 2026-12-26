@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 
 constexpr const char* kVersion = "0.1.0";
@@ -411,46 +411,46 @@ int runSelfTestFlv() {
 }
 
 }  // namespace
-}  // namespace openpocket
+}  // namespace pocket_use
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string mode = argv[1];
 
     if (mode == "--version" && argc == 2) {
-        const std::string line = std::string("openpocket-win ") + openpocket::kVersion + "\n";
-        openpocket::writeAllHandle(GetStdHandle(STD_OUTPUT_HANDLE), line.data(), line.size());
+        const std::string line = std::string("pocket-use-win ") + pocket_use::kVersion + "\n";
+        pocket_use::writeAllHandle(GetStdHandle(STD_OUTPUT_HANDLE), line.data(), line.size());
         return 0;
     }
     if (mode == "--select-camera" && argc == 2) {
-        return openpocket::runSelectCamera();
+        return pocket_use::runSelectCamera();
     }
     if (mode == "--private-ble" && argc == 3) {
-        return openpocket::runPrivateBle(argv[2]);
+        return pocket_use::runPrivateBle(argv[2]);
     }
     if (mode == "--wifi-networks" && argc == 2) {
-        return openpocket::runWifiNetworks();
+        return pocket_use::runWifiNetworks();
     }
     if (mode == "--private-saved-wifi" && argc == 2) {
-        return openpocket::runPrivateSavedWifi();
+        return pocket_use::runPrivateSavedWifi();
     }
-    if (mode == "--openpocket-photo" && argc == 2) {
-        return openpocket::runCropCli("0", "0", "1", "1", true);
+    if (mode == "--pocket-use-photo" && argc == 2) {
+        return pocket_use::runCropCli("0", "0", "1", "1", true);
     }
-    if (mode == "--openpocket-webcam-v1" && argc == 5) {
-        return openpocket::runWebcam(argv[2], argv[3], argv[4]);
+    if (mode == "--pocket-use-webcam-v1" && argc == 5) {
+        return pocket_use::runWebcam(argv[2], argv[3], argv[4]);
     }
     if (mode == "--crop" && argc == 6) {
-        return openpocket::runCropCli(argv[2], argv[3], argv[4], argv[5]);
+        return pocket_use::runCropCli(argv[2], argv[3], argv[4], argv[5]);
     }
     if (mode == "--private-media-v2" && argc == 5) {
-        return openpocket::runPrivateMediaV2(argv[2], argv[3], argv[4]);
+        return pocket_use::runPrivateMediaV2(argv[2], argv[3], argv[4]);
     }
     if (mode == "--self-test-flv" && argc == 2) {
-        return openpocket::runSelfTestFlv();
+        return pocket_use::runSelfTestFlv();
     }
     if (mode == "--self-test-webcam" && argc == 2) {
-        return openpocket::runWebcamSelfTest();
+        return pocket_use::runWebcamSelfTest();
     }
     return 2;
 }

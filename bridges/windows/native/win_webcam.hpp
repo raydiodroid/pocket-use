@@ -6,7 +6,7 @@
 
 // These predicates are shared by the capture worker and the offline contract
 // tests. No system headers, permissions or USB devices are needed to run them.
-namespace openpocket::webcam {
+namespace pocket_use::webcam {
 
 struct Profile {
     std::uint32_t shortEdge;
@@ -174,9 +174,9 @@ inline bool policySelfTest() {
            videoStamp(std::nullopt, 140, 2, 100, 150, 110) == 140;
 }
 
-}  // namespace openpocket::webcam
+}  // namespace pocket_use::webcam
 
-namespace openpocket {
+namespace pocket_use {
 int runWebcam(const char* resolution, const char* rate, const char* audio);
 int runWebcamSelfTest();
-}  // namespace openpocket
+}  // namespace pocket_use

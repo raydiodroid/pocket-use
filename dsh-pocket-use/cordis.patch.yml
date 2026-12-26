@@ -1,0 +1,6 @@
+# This package-root row activates the host and its manifest-declared web client.
+- insert:
+    - id: dsh-pocket-use
+      name: dsh-pocket-use
+      config:
+        sessionScope: shared

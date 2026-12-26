@@ -32,9 +32,9 @@ outputs/
 archive/
 /dist/
 node_modules/
-/OpenPocketBLE.exe
+/PocketUseBLE.exe
 /ble.obj
-dsh-openpocket/*.tgz
+dsh-pocket-use/*.tgz
 debug-session.json
 antigravity-console.json
 antigravity-console.json.*.tmp
@@ -42,7 +42,7 @@ saved-wifi.json
 gimbal-presets.json
 .gimbal-presets.*.tmp
 reconnect-profile.json
-openpocket-diag*.jsonl
+pocket-use-diag*.jsonl
 .saved-wifi.key
 .saved-wifi-key.*.tmp
 .saved-wifi.*.tmp

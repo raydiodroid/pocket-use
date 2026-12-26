@@ -1,5 +1,5 @@
 // macOS offline smoke test. Use the official Electron in Node mode, never the GUI.
-// H=$(mktemp -d /private/tmp/openpocket-dsh.XXXXXXXX)
+// H=$(mktemp -d /private/tmp/pocket-use-dsh.XXXXXXXX)
 // env -i HOME="$H" TMPDIR="$H" PATH=/usr/bin:/bin ELECTRON_RUN_AS_NODE=1 \
 //   "$ELECTRON" --expose-internals "$PWD/tests/harness/test_desktop_dsh.cjs" \
 //   "$RESOURCES/app.asar/dsh" "$UNPACKED_PACKAGE" "$TEMP_APPLE_HELPER"
@@ -38,7 +38,7 @@ function isolate(runtime) {
   assert(process.platform === 'darwin' && process.versions.electron && process.env.ELECTRON_RUN_AS_NODE === '1')
   assert.equal(typeof registerHooks, 'function')
   const home = fs.realpathSync(process.env.HOME)
-  assert.match(home, /^\/private\/tmp\/openpocket-dsh\.[a-zA-Z0-9]+$/)
+  assert.match(home, /^\/private\/tmp\/pocket-use-dsh\.[a-zA-Z0-9]+$/)
   assert.equal(fs.realpathSync(os.homedir()),home)
   assert.equal(fs.realpathSync(os.tmpdir()),home)
   const info = fs.statSync(home)
@@ -93,7 +93,7 @@ function installFixtures(plugin) {
   net.Server.prototype.listen = net.Socket.prototype.connect = forbidden
   require('node:dgram').createSocket = os.networkInterfaces = globalThis.fetch = forbidden
   syncBuiltinESMExports()
-  globalThis.__openPocketFixture = {listen,forbidden,async loadMeta(){metadataReads++;return null}}
+  globalThis.__pocketUseFixture = {listen,forbidden,async loadMeta(){metadataReads++;return null}}
   const native = pathToFileURL(path.join(plugin,'native/apple-console.mjs')).href
   const loopback = pathToFileURL(path.join(plugin,'web/loopback.mjs')).href
   // Use the shipped runtimeInfo (stat + executable access on the supplied binary).
@@ -103,10 +103,10 @@ function installFixtures(plugin) {
     const original = JSON.stringify(url+'?fixture-base')
     const source = url === loopback ? `
       import {loopbackHandler} from ${original}
-      export const listen = (...args) => globalThis.__openPocketFixture.listen(loopbackHandler,...args)
+      export const listen = (...args) => globalThis.__pocketUseFixture.listen(loopbackHandler,...args)
     ` : `
       export * from ${original}
-      const {forbidden,loadMeta} = globalThis.__openPocketFixture
+      const {forbidden,loadMeta} = globalThis.__pocketUseFixture
       export const openSystemBrowser=forbidden, wifiPassword=forbidden,
         joinCameraWifi=forbidden, restoreMacWifi=forbidden
       export const privateInterfaces=()=>[], wifiPicker=async()=>[]
@@ -153,7 +153,7 @@ async function checkDisplay(get,state) {
   await delay(0)
   const label = byId('release-version')
   assert.equal(label.hidden,false)
-  assert.equal(label.textContent,'OpenPocket '+state.release.version.replace(/^(\d+\.\d+)\.0$/,'$1')+' · 构建 '+state.release.buildId)
+  assert.equal(label.textContent,'PocketUse '+state.release.version.replace(/^(\d+\.\d+)\.0$/,'$1')+' · 构建 '+state.release.buildId)
   assert.equal(byId('connection-form').hidden,false)
 }
 
@@ -172,7 +172,7 @@ async function smoke() {
   assert.match(dshVersion,/^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/)
   const mod = name => dsh('@deepseek-ai/'+name)
   const pkg = require(path.join(plugin,'package.json'))
-  assert.equal(pkg.name,'dsh-openpocket')
+  assert.equal(pkg.name,'dsh-pocket-use')
   assert.match(pkg.version,/^1\.0\.\d+$/)
   const [patch] = dsh('yaml').parse(fs.readFileSync(path.join(plugin,pkg.dsh.bundle.patch),'utf8'))
   const [row] = patch.insert
@@ -193,7 +193,7 @@ async function smoke() {
       ctx.plugin(service.default ?? service.SessionDataService ?? service)
     }
     ctx.provide('agents',{get:id=>id===agent.id?agent:undefined})
-    ctx.provide('openpocketPlatform',{bridge:m.mockBridge().bridge,acceptsImages:()=>false})
+    ctx.provide('pocketUsePlatform',{bridge:m.mockBridge().bridge,acceptsImages:()=>false})
     ctx.provide('attachments',{imageLimits:{maxMessageImageBytes:8*1024*1024},saveImage:forbidden})
     async function waitFor(test) {
       for(let i=0;i<150 && !test();i++) await delay(20)
@@ -204,7 +204,7 @@ async function smoke() {
     const handler=connection.createSharedFetchHandler('/api')
     peer=connection.createPeer({principal:{kind:'owner'}})
     const request=(op,revision)=>{
-      const method='openpocket/'+op, payload={sessionId:agent.id,revision}
+      const method='pocket-use/'+op, payload={sessionId:agent.id,revision}
       return handler.fetch(new Request('http://localhost/api/'+method,{method:'POST',signal,
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({type:'client-request',method,rpcId:randomUUID(),payload})}),peer)
@@ -224,7 +224,7 @@ async function smoke() {
 
     phase = 'registration'
     const fiber=ctx.plugin(m,{...row.config,helperPath})
-    await waitFor(()=>ctx.get('openpocket') && commands.find(agent,'pocket'))
+    await waitFor(()=>ctx.get('pocketUse') && commands.find(agent,'pocket'))
     const names=()=>tools.getAll(agent).map(tool=>tool.name).filter(name=>name.startsWith('pocket_')).sort()
     const expected=['status','fetch_media','look','zoom','move_gimbal','recenter','gimbal_settings','camera_control',
       'track_subject','compare_frames','privacy_pause','stop_gimbal','gimbal_path','reconnect','diagnostics'].map(name=>'pocket_'+name).sort()
@@ -269,7 +269,7 @@ async function smoke() {
     assert.equal(panels.size,0)
     phase = 'unload'
     await fiber.dispose()
-    assert.equal(ctx.get('openpocket'),undefined)
+    assert.equal(ctx.get('pocketUse'),undefined)
     assert.equal(commands.find(agent,'pocket'),undefined)
     assert.equal(names().length,0)
     assert.equal((await request('start')).status,404)
@@ -279,7 +279,7 @@ async function smoke() {
     }
   }
   assert.equal(forbiddenCalls,0)
-  report('PASS OpenPocket '+m.version+' build '+m.buildId+' / DSH '+dshVersion+' / Electron '+process.versions.electron+
+  report('PASS PocketUse '+m.version+' build '+m.buildId+' / DSH '+dshVersion+' / Electron '+process.versions.electron+
     ' / 15 tools, sidebar, in-memory display, release and unload\n')
 }
 

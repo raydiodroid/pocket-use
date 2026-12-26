@@ -8,11 +8,11 @@
 #include <string>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 
 // Minimal WLAN API declarations loaded dynamically from System32\wlanapi.dll so hosts
-// without the WLAN AutoConfig service still launch openpocket-win.exe cleanly.
+// without the WLAN AutoConfig service still launch pocket-use-win.exe cleanly.
 constexpr DWORD kWlanStateConnected = 1;
 constexpr DWORD kWlanIntfOpcodeCurrentConnection = 7;
 
@@ -376,4 +376,4 @@ int runWifiNetworks() {
     return 0;
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

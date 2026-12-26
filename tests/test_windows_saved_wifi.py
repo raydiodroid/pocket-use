@@ -66,7 +66,7 @@ class WindowsSavedWifiTests(unittest.TestCase):
         self.driver.assert_not_called()
         self.assertIsNone(self.vault.pending)
         for args in self.vault.targets:
-            self.assertEqual(args, ('org.openpocket.dsh.saved-wifi:camera-network', 1, 0))
+            self.assertEqual(args, ('org.pocket-use.dsh.saved-wifi:camera-network', 1, 0))
         for freed in self.vault.freed:
             self.assertEqual(freed, (True, True))
 

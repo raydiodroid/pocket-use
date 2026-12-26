@@ -7,7 +7,7 @@
 #include <optional>
 #include <vector>
 
-namespace openpocket::flv {
+namespace pocket_use::flv {
 
 struct VideoTag {
     bool hevc = false;
@@ -93,7 +93,7 @@ inline std::optional<Parameters> parseHvcc(const uint8_t* data, size_t length) {
     return result;
 }
 
-}  // namespace openpocket::flv
+}  // namespace pocket_use::flv
 
 #ifdef _WIN32
 #include "win_common.hpp"
@@ -115,7 +115,7 @@ inline std::optional<Parameters> parseHvcc(const uint8_t* data, size_t length) {
 #include <unordered_map>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 
 // Native Windows Media Foundation AVC/HEVC + AAC decoder + WIC JPEG/luma pipeline.
 // Runs decoding on a dedicated thread backed by a bounded 32-item inbox queue so
@@ -227,5 +227,5 @@ private:
     std::vector<uint8_t> pcmScratch_;
 };
 
-}  // namespace openpocket
+}  // namespace pocket_use
 #endif  // _WIN32

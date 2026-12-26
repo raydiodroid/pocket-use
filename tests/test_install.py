@@ -46,14 +46,21 @@ import assert from 'node:assert/strict'
 const mod = await import(process.argv[1])
 
 const jsonOut = mod.mergeMcpJson(
-  JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'npx', args: ['-y', 'foo'] } } }),
-  'openpocket',
-  { command: 'node', args: ['/repo/openpocket-mcp.mjs'] },
+  JSON.stringify({
+    theme: 'dark',
+    mcpServers: {
+      other: { command: 'npx', args: ['-y', 'foo'] },
+      openpocket: { command: 'node', args: ['/legacy/openpocket-mcp.mjs'] },
+    },
+  }),
+  'pocket-use',
+  { command: 'node', args: ['/repo/pocket-use-mcp.mjs'] },
 )
 const parsed = JSON.parse(jsonOut)
 assert.equal(parsed.theme, 'dark')
 assert.deepEqual(parsed.mcpServers.other, { command: 'npx', args: ['-y', 'foo'] })
-assert.deepEqual(parsed.mcpServers.openpocket, { command: 'node', args: ['/repo/openpocket-mcp.mjs'] })
+assert.equal(parsed.mcpServers.openpocket, undefined)
+assert.deepEqual(parsed.mcpServers['pocket-use'], { command: 'node', args: ['/repo/pocket-use-mcp.mjs'] })
 
 const initialToml = [
   'model = "gpt-5"',
@@ -62,7 +69,7 @@ const initialToml = [
   'command = "npx"',
   'args = ["-y", "foo"]',
   '',
-  '[mcp_servers.openpocket]',
+  '[mcp_servers.pocket-use]',
   'command = "old"',
   'args = ["/old.mjs"]',
   '',
@@ -71,22 +78,38 @@ const initialToml = [
   '',
 ].join('\n')
 
-const updatedToml = mod.mergeCodexToml(initialToml, 'openpocket', {
+const updatedToml = mod.mergeCodexToml(initialToml, 'pocket-use', {
   command: 'node',
-  args: ['C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs', '--windows-paths', 'C:\\Profiles\\sample\\windows-paths.json'],
+  args: ['C:\\PocketUse\\dsh-pocket-use\\bin\\pocket-use-mcp.mjs', '--windows-paths', 'C:\\Profiles\\sample\\windows-paths.json'],
 })
 assert.match(updatedToml, /model = "gpt-5"/)
 assert.match(updatedToml, /\[mcp_servers\.other\]/)
 assert.match(updatedToml, /command = "node"/)
-assert.match(updatedToml, /C:\\\\OpenPocket\\\\dsh-openpocket\\\\bin\\\\openpocket-mcp\.mjs/)
+assert.match(updatedToml, /C:\\\\PocketUse\\\\dsh-pocket-use\\\\bin\\\\pocket-use-mcp\.mjs/)
 assert.match(updatedToml, /\[profiles\.work\]/)
 assert.doesNotMatch(updatedToml, /command = "old"/)
 
-const appendedToml = mod.mergeCodexToml('model = "gpt-5"\n', 'openpocket', {
+const appendedToml = mod.mergeCodexToml('model = "gpt-5"\n', 'pocket-use', {
   command: 'node',
-  args: ['/repo/openpocket-mcp.mjs'],
+  args: ['/repo/pocket-use-mcp.mjs'],
 })
-assert.match(appendedToml, /model = "gpt-5"\n\n\[mcp_servers\.openpocket\]\ncommand = "node"\nargs = \["\/repo\/openpocket-mcp\.mjs"\]\n/)
+assert.match(appendedToml, /model = "gpt-5"\n\n\[mcp_servers\.pocket-use\]\ncommand = "node"\nargs = \["\/repo\/pocket-use-mcp\.mjs"\]\n/)
+
+const migratedToml = mod.mergeCodexToml([
+  'model = "gpt-5"',
+  '',
+  '[mcp_servers.openpocket]',
+  'command = "old"',
+  'args = ["/legacy/openpocket-mcp.mjs"]',
+  'startup_timeout_sec = 30',
+  '',
+].join('\n'), 'pocket-use', {
+  command: 'node',
+  args: ['/repo/pocket-use-mcp.mjs', '--codex-sidebar'],
+})
+assert.doesNotMatch(migratedToml, /openpocket/)
+assert.match(migratedToml, /\[mcp_servers\.pocket-use\]/)
+assert.match(migratedToml, /startup_timeout_sec = 30/)
 console.log('OK')
 """
         self.assertEqual(self.run_node(script).strip(), 'OK')
@@ -95,12 +118,13 @@ console.log('OK')
         with tempfile.TemporaryDirectory() as tmp:
             script = r"""
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const mod = await import(process.argv[1])
 const home = process.argv[2]
 
-mkdirSync(join(home, '.gemini', 'config'), { recursive: true })
+mkdirSync(join(home, '.gemini', 'config', 'plugins', 'openpocket'), { recursive: true })
+writeFileSync(join(home, '.gemini', 'config', 'plugins', 'openpocket', 'plugin.json'), '{"name":"openpocket"}\n')
 mkdirSync(join(home, '.codex'), { recursive: true })
 mkdirSync(join(home, '.cursor'), { recursive: true })
 mkdirSync(join(home, '.claude'), { recursive: true })
@@ -117,58 +141,59 @@ assert.deepEqual(detected.sort(), ['antigravity', 'claude-code', 'codex', 'curso
 const paths = mod.hostConfigPaths(home, 'darwin', {})
 for (const target of ['antigravity', 'codex', 'claude-code', 'cursor']) {
   const consoleStateFile = target === 'antigravity' ? paths.antigravityConsoleState : undefined
-  const entry = mod.buildMcpEntry(target, { mcpScript: '/abs/openpocket-mcp.mjs', consoleStateFile, platform: 'darwin' })
+  const entry = mod.buildMcpEntry(target, { mcpScript: '/abs/pocket-use-mcp.mjs', consoleStateFile, platform: 'darwin' })
   mod.applyMcpTarget(target, paths[target], entry, { consoleStateFile })
 }
 
+assert.equal(existsSync(join(home, '.gemini', 'config', 'plugins', 'openpocket')), false)
 const agy = JSON.parse(readFileSync(paths.antigravity, 'utf8'))
-assert.deepEqual(agy.mcpServers.openpocket, {
+assert.deepEqual(agy.mcpServers['pocket-use'], {
   command: 'node',
-  args: ['/abs/openpocket-mcp.mjs', '--console-state-file', paths.antigravityConsoleState],
+  args: ['/abs/pocket-use-mcp.mjs', '--console-state-file', paths.antigravityConsoleState],
 })
-const agyManifest = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'plugins', 'openpocket', 'plugin.json'), 'utf8'))
-assert.equal(agyManifest.name, 'openpocket')
-assert.equal(agyManifest.displayName, 'OpenPocket')
-const agySidecar = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'plugins', 'openpocket', 'sidecars', 'console', 'sidecar.json'), 'utf8'))
+const agyManifest = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'plugins', 'pocket-use', 'plugin.json'), 'utf8'))
+assert.equal(agyManifest.name, 'pocket-use')
+assert.equal(agyManifest.displayName, 'PocketUse')
+const agySidecar = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'plugins', 'pocket-use', 'sidecars', 'console', 'sidecar.json'), 'utf8'))
 assert.equal(agySidecar.has_web_ui, true)
 assert.equal(agySidecar.ui_config.views[0].entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE')
-const agySidecarMain = join(home, '.gemini', 'config', 'plugins', 'openpocket', 'sidecars', 'console', 'main.mjs')
+const agySidecarMain = join(home, '.gemini', 'config', 'plugins', 'pocket-use', 'sidecars', 'console', 'main.mjs')
 assert.equal(existsSync(agySidecarMain), true)
 const mainSrc = readFileSync(agySidecarMain, 'utf8')
 assert.match(mainSrc, /validConsoleUrl/)
 assert.match(mainSrc, /new SidecarApp\(\)/)
 
 const claude = JSON.parse(readFileSync(paths['claude-code'], 'utf8'))
-assert.deepEqual(claude.mcpServers.openpocket, { type: 'stdio', command: 'node', args: ['/abs/openpocket-mcp.mjs'] })
+assert.deepEqual(claude.mcpServers['pocket-use'], { type: 'stdio', command: 'node', args: ['/abs/pocket-use-mcp.mjs'] })
 
 const codex = readFileSync(paths.codex, 'utf8')
-assert.match(codex, /\[mcp_servers\.openpocket\]/)
+assert.match(codex, /\[mcp_servers\.pocket-use\]/)
 assert.ok(codex.includes('command = ' + JSON.stringify(process.execPath)))
-assert.ok(codex.includes('args = ["/abs/openpocket-mcp.mjs", "--codex-sidebar"]'))
+assert.ok(codex.includes('args = ["/abs/pocket-use-mcp.mjs", "--codex-sidebar"]'))
 for (const target of mod.ALL_TARGETS) {
-  const { args } = mod.buildMcpEntry(target, { mcpScript: '/abs/openpocket-mcp.mjs' })
+  const { args } = mod.buildMcpEntry(target, { mcpScript: '/abs/pocket-use-mcp.mjs' })
   assert.equal(args.includes('--codex-sidebar'), target === 'codex')
 }
 
 const winEntry = mod.buildMcpEntry('antigravity', {
-  mcpScript: 'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
-  windowsPathsFile: 'C:\\Profiles\\sample\\AppData\\Local\\OpenPocket\\windows-paths.json',
+  mcpScript: 'C:\\PocketUse\\dsh-pocket-use\\bin\\pocket-use-mcp.mjs',
+  windowsPathsFile: 'C:\\Profiles\\sample\\AppData\\Local\\PocketUse\\windows-paths.json',
   platform: 'win32',
 })
 assert.deepEqual(winEntry.args, [
-  'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
+  'C:\\PocketUse\\dsh-pocket-use\\bin\\pocket-use-mcp.mjs',
   '--windows-paths',
-  'C:\\Profiles\\sample\\AppData\\Local\\OpenPocket\\windows-paths.json',
+  'C:\\Profiles\\sample\\AppData\\Local\\PocketUse\\windows-paths.json',
 ])
 const winNativeEntry = mod.buildMcpEntry('codex', {
-  mcpScript: 'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
-  helperPath: 'C:\\Profiles\\sample\\AppData\\Local\\OpenPocket\\bin\\openpocket-win.exe',
+  mcpScript: 'C:\\PocketUse\\dsh-pocket-use\\bin\\pocket-use-mcp.mjs',
+  helperPath: 'C:\\Profiles\\sample\\AppData\\Local\\PocketUse\\bin\\pocket-use-win.exe',
   platform: 'win32',
 })
 assert.deepEqual(winNativeEntry.args, [
-  'C:\\OpenPocket\\dsh-openpocket\\bin\\openpocket-mcp.mjs',
+  'C:\\PocketUse\\dsh-pocket-use\\bin\\pocket-use-mcp.mjs',
   '--helper',
-  'C:\\Profiles\\sample\\AppData\\Local\\OpenPocket\\bin\\openpocket-win.exe',
+  'C:\\Profiles\\sample\\AppData\\Local\\PocketUse\\bin\\pocket-use-win.exe',
   '--codex-sidebar',
 ])
 console.log('OK')
@@ -191,10 +216,10 @@ const entry = mod.runInstall(['--target', 'codex', '--dry-run', '--skip-bridge']
 assert.equal(entry.command, process.execPath)
 assert.equal(entry.args.at(-1), '--codex-sidebar')
 
-const prompt = ["instructions = '''", '[mcp_servers.openpocket]', 'url = "example"', "'''"]
+const prompt = ["instructions = '''", '[mcp_servers.pocket-use]', 'url = "example"', "'''"]
 const source = [
   ...prompt,
-  "[ mcp_servers . 'openpocket' ] # existing",
+  "[ mcp_servers . 'pocket-use' ] # existing",
   'enabled = false',
   'command = "old" # launch',
   'enabled_tools = ["pocket_console"]',
@@ -204,7 +229,7 @@ const source = [
   '] # arguments',
   'disabled_tools = ["pocket_motion"]',
   'startup_timeout_sec = 30',
-  '[mcp_servers.openpocket.env]',
+  '[mcp_servers.pocket-use.env]',
   'command = "unrelated"',
   '[mcp_servers.other]',
   'url = "https://example.invalid/"',
@@ -221,12 +246,12 @@ assert.equal(readFileSync(path, 'utf8'), updated)
 assert.equal(statSync(path).ino, file.ino)
 
 for (const unsafe of [
-  '[mcp_servers."openpocket"]\nurl = "https://example.invalid/"',
-  '[mcp_servers]\nopenpocket = { url = "https://example.invalid/" }',
-  'mcp_servers.openpocket.command = "example"',
-  '[mcp_servers.openpocket]\nargs = [',
-  '[mcp_servers.openpocket]\ncommand = "old"\n"command" = "other"',
-  '[mcp_servers.openpocket]\n[mcp_servers.openpocket]',
+  '[mcp_servers."pocket-use"]\nurl = "https://example.invalid/"',
+  '[mcp_servers]\npocket-use = { url = "https://example.invalid/" }',
+  'mcp_servers.pocket-use.command = "example"',
+  '[mcp_servers.pocket-use]\nargs = [',
+  '[mcp_servers.pocket-use]\ncommand = "old"\n"command" = "other"',
+  '[mcp_servers.pocket-use]\n[mcp_servers.pocket-use]',
 ]) {
   writeFileSync(path, unsafe)
   assert.throws(() => mod.applyMcpTarget('codex', path, entry))
@@ -274,9 +299,9 @@ console.log('OK')
             self.assertEqual(
                 set(main_pkg['optionalDependencies'].keys()),
                 {
-                    '@raydiodroid/openpocket-darwin-arm64',
-                    '@raydiodroid/openpocket-darwin-x64',
-                    '@raydiodroid/openpocket-win32-x64',
+                    '@raydiodroid/pocket-use-darwin-arm64',
+                    '@raydiodroid/pocket-use-darwin-x64',
+                    '@raydiodroid/pocket-use-win32-x64',
                 },
             )
             win_pkg = json.loads((out_dir / 'pkg-win32-x64' / 'package.json').read_text(encoding='utf-8'))

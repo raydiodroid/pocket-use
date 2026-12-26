@@ -21,7 +21,7 @@
 #include <string>
 #include <thread>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 
 using namespace winrt;
@@ -310,4 +310,4 @@ int runPrivateBle(const std::string& macHex) {
     }
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

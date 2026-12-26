@@ -124,13 +124,13 @@ async function smoke() {
       ctx.plugin(service.default ?? service.SessionDataService ?? service)
     }
     ctx.provide('agents', {get:id=>id===agent.id?agent:undefined})
-    ctx.provide('openpocketPlatform',{get bridge(){return mediaLease?.bridge ?? fake.bridge},acceptsImages:()=>true})
+    ctx.provide('pocketUsePlatform',{get bridge(){return mediaLease?.bridge ?? fake.bridge},acceptsImages:()=>true})
     ctx.provide('attachments',{imageLimits:{maxMessageImageBytes:8*1024*1024}, async saveImage({data},{signal}){
       signal.throwIfAborted()
       assert(data[0]===255 && data[1]===216)
       return {attachmentId:'offline-'+(++saved),mediaType:'image/jpeg',width:32,height:32,bytes:data.length}
     }})
-    ctx.on('openpocket/audio-input', chunk=>{if(chunk.sampleRateHz===48000)received++})
+    ctx.on('pocket-use/audio-input', chunk=>{if(chunk.sampleRateHz===48000)received++})
     for(const key of ['tools','commands','connection']) {
       for(let i=0;i<100 && !ctx.get(key);i++) await delay(20)
       assert(ctx.get(key),'Missing DSH service '+key)
@@ -140,7 +140,7 @@ async function smoke() {
     const handler=connection.createSharedFetchHandler('/api')
     const peer=connection.createPeer({principal:{kind:'owner'}})
     const request = async (op,revision) => {
-      const method='openpocket/'+op, rpcId=crypto.randomUUID()
+      const method='pocket-use/'+op, rpcId=crypto.randomUUID()
       const payload={sessionId:agent.id,revision}
       const req=new Request('http://localhost/api/'+method,{method:'POST',signal,
         headers:{'Content-Type':'application/json'},
@@ -187,8 +187,8 @@ async function smoke() {
     }
     const ready=async config=>{
       const fiber=ctx.plugin(m,config)
-      for(let i=0;i<100 && (!ctx.get('openpocket') || !commands.find(agent,'pocket'));i++) await delay(20)
-      assert(ctx.get('openpocket'))
+      for(let i=0;i<100 && (!ctx.get('pocketUse') || !commands.find(agent,'pocket'));i++) await delay(20)
+      assert(ctx.get('pocketUse'))
       const names=tools.getAll(agent).map(t=>t.name).filter(n=>n.startsWith('pocket_'))
       assert.equal(new Set(names).size,14)
       assert.equal((await tool('status')).rtmp,'stopped')
@@ -258,7 +258,7 @@ async function smoke() {
     const media=await mediaLease.bridge.rtmp.listen({localAddress:sel.localAddress,port:1935,app:'live',streamKey:'pocket'},signal)
     console.log('WinRT idle shutdown, Python QPC, WinMM ABI and synthetic FFmpeg decode OK')
 
-    const host=ctx.get('openpocket')
+    const host=ctx.get('pocketUse')
     host.onVideoFrame(()=>video++)
     await host.attach({sessionId:agent.id,execute:true,confirmRisk:true,
       link:await fake.bridge.ble.connect('fixture',signal),media})
@@ -281,7 +281,7 @@ async function smoke() {
     assert.equal((await tool('status')).rtmp,'stopped')
     assert.equal(fake.writes.length,0)
     await fiber.dispose()
-    assert.equal(ctx.get('openpocket'),undefined)
+    assert.equal(ctx.get('pocketUse'),undefined)
     assert.equal(tools.getAll(agent).filter(t=>t.name.startsWith('pocket_')).length,0)
     await peer.dispose()
     console.log('Worker pipe to DSH: video, audio, in-memory attachment, privacy pause, resume, disconnect and unload OK')

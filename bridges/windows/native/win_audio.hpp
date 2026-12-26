@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace openpocket {
+namespace pocket_use {
 
 // Private Windows default-endpoint S16LE audio backed by dynamically loaded winmm.dll.
 // Matches bridges/windows/win_audio.py semantics and wire events.
@@ -53,4 +53,4 @@ private:
     bool closed_ = false;
 };
 
-}  // namespace openpocket
+}  // namespace pocket_use

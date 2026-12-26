@@ -5,10 +5,10 @@ set "SCRIPT_DIR=%~dp0"
 set "NATIVE_DIR=%SCRIPT_DIR%native"
 set "OUT_EXE=%~1"
 if "%OUT_EXE%"=="" (
-    if not "%OPENPOCKET_WIN_HELPER%"=="" (
-        set "OUT_EXE=%OPENPOCKET_WIN_HELPER%"
+    if not "%POCKET_USE_WIN_HELPER%"=="" (
+        set "OUT_EXE=%POCKET_USE_WIN_HELPER%"
     ) else (
-        set "OUT_EXE=%LOCALAPPDATA%\OpenPocket\bin\openpocket-win.exe"
+        set "OUT_EXE=%LOCALAPPDATA%\PocketUse\bin\pocket-use-win.exe"
     )
 )
 
@@ -19,23 +19,23 @@ where cl >nul 2>nul
 if errorlevel 1 (
     set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
     if not exist "!VSWHERE!" (
-        echo [openpocket] cl.exe not found and vswhere.exe missing. Install Visual Studio C++ x64 Build Tools. >&2
+        echo [pocket-use] cl.exe not found and vswhere.exe missing. Install Visual Studio C++ x64 Build Tools. >&2
         exit /b 1
     )
     for /f "usebackq delims=" %%P in (`"!VSWHERE!" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_INSTALL=%%P"
     if "!VS_INSTALL!"=="" (
-        echo [openpocket] Visual Studio C++ x64 Build Tools not found. >&2
+        echo [pocket-use] Visual Studio C++ x64 Build Tools not found. >&2
         exit /b 1
     )
     set "VCVARS=!VS_INSTALL!\VC\Auxiliary\Build\vcvars64.bat"
     if not exist "!VCVARS!" (
-        echo [openpocket] vcvars64.bat not found at !VCVARS!. >&2
+        echo [pocket-use] vcvars64.bat not found at !VCVARS!. >&2
         exit /b 1
     )
     call "!VCVARS!" >nul || exit /b 1
 )
 
-set "OBJ_DIR=%TEMP%\openpocket-win-build-%RANDOM%-%RANDOM%"
+set "OBJ_DIR=%TEMP%\pocket-use-win-build-%RANDOM%-%RANDOM%"
 mkdir "%OBJ_DIR%" || exit /b 1
 
 cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /W4 /external:anglebrackets /external:W0 ^

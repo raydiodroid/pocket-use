@@ -4,10 +4,10 @@ import {readFileSync} from 'node:fs'
 import {Duplex} from 'node:stream'
 import {EventEmitter} from 'node:events'
 import {randomUUID} from 'node:crypto'
-import {desktop} from '../../dsh-openpocket/native/apple-bridge.mjs'
-import {desktopReceiver} from '../../dsh-openpocket/native/apple-rtmp.mjs'
-import {createDesktopBridge} from '../../dsh-openpocket/lib/index.js'
-import {connectAppleBridgeWire} from '../../dsh-openpocket/lib/remote-bridge.js'
+import {desktop} from '../../dsh-pocket-use/native/apple-bridge.mjs'
+import {desktopReceiver} from '../../dsh-pocket-use/native/apple-rtmp.mjs'
+import {createDesktopBridge} from '../../dsh-pocket-use/lib/index.js'
+import {connectAppleBridgeWire} from '../../dsh-pocket-use/lib/remote-bridge.js'
 
 const source=readFileSync(0)
 assert.ok(source.length>0 && source.length<8192)

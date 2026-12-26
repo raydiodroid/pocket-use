@@ -6,9 +6,9 @@ import {once} from 'node:events'
 import https from 'node:https'
 import tls from 'node:tls'
 import {randomBytes,createHash,generateKeyPairSync} from 'node:crypto'
-import {mountRemoteBridge,connectBridgeWire} from '../../dsh-openpocket/lib/index.js'
+import {mountRemoteBridge,connectBridgeWire} from '../../dsh-pocket-use/lib/index.js'
 
-import {remoteEnvelopeWire} from '../../dsh-openpocket/lib/remote-bridge.js'
+import {remoteEnvelopeWire} from '../../dsh-pocket-use/lib/remote-bridge.js'
 
 const key=generateKeyPairSync('ec',{namedCurve:'prime256v1',
   privateKeyEncoding:{type:'pkcs8',format:'pem'}}).privateKey

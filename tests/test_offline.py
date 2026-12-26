@@ -18,7 +18,7 @@ class OfflineTests(unittest.TestCase):
 
     def test_reference_tools_import_without_hardware_or_third_party_deps(self):
         subprocess.run([sys.executable, '-I', '-S', '-B', '-c',
-                        'import sys; sys.path.insert(0, sys.argv[1]); import duml, udp_datalink, rndis_datalink, hg212_livestream, openpocket_ctrl',
+                        'import sys; sys.path.insert(0, sys.argv[1]); import duml, udp_datalink, rndis_datalink, hg212_livestream, pocket_use_ctrl',
                         str(ROOT/'tools')], cwd=ROOT, check=True)
     def test_published_frame_vector(self):
         # Non-credential vector from Osmosis MEDIA_PROTOCOL.md, commit

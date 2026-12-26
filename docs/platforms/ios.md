@@ -1,8 +1,8 @@
-# 将 OpenPocket 接入单个 Fish Pocket App
+# 将 PocketUse 接入单个 Fish Pocket App
 
 将[原生源码](../../bridges/apple/)与插件安装包接入宿主。Apple 共享代码在 macOS 上进行离线自测和 iPhoneOS SDK 类型检查。签名、真实应用链接、热点收流与真机验证需在具备对应条件的设备上完成，并另行取得授权。
 
-当前 **0.1.0 本地候选版** 配套使用 `AppleOpenPocketBridge-0.1.0-src.zip` 和 `dsh-openpocket-0.1.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
+当前 **0.1.0 本地候选版** 配套使用 `ApplePocketUseBridge-0.1.0-src.zip` 和 `dsh-pocket-use-0.1.0.tgz`。先在发行件目录运行 `shasum -a 256 -c SHA256SUMS`，核对两包与 `release.json`。解压后，源码包根目录的 `VERSION` 应与清单的 `version` 相同。插件的 `buildId` 只标记插件内容，原生源码以 ZIP 的完整 SHA-256 为准。
 
 DSH 会话、工具、起停播流程与隐私规则由共用插件处理。iOS 侧负责静态绑定、蓝牙与媒体收发、音频路由、原生取景、钥匙串和前后台生命周期。宿主负责展示系统授权、接收用户操作并释放所选设备。
 
@@ -12,20 +12,20 @@ Apple 本机控制通道在 `ready` 消息中声明 `motionPolicy=2`。该版使
 
 先在具备上游访问权限的开发机从 imsai-sh/fish-pocket 建立自己的 Fork，记录选用的上游提交，在本地检出该提交的工作分支。按项目 MIT 许可保留 LICENSE、版权与许可声明；嵌入框架遵循各自许可证。个人侧载可使用自己的签名团队。[Fish Pocket 上游](https://github.com/imsai-sh/fish-pocket)
 
-1. 在本地已准备的 Fish Pocket checkout 中打开实际的 Xcode workspace 或 project，将 `bridges/apple/` 根目录中所有 Swift 文件（不含 `macos/` 子目录）和 `OpenPocketBinding.c` 加入主 app target 的 Compile Sources。依赖系统 Foundation、Network、CoreBluetooth、CoreMedia、CoreVideo、VideoToolbox、AudioToolbox、AVFoundation、CoreImage、CoreText、ImageIO、Security 与 UIKit。开发基线为 Swift 5 语言模式、iOS 17+。保留 Fish Pocket 现有的 nodejs-mobile 与架构/签名设置。
+1. 在本地已准备的 Fish Pocket checkout 中打开实际的 Xcode workspace 或 project，将 `bridges/apple/` 根目录中所有 Swift 文件（不含 `macos/` 子目录）和 `PocketUseBinding.c` 加入主 app target 的 Compile Sources。依赖系统 Foundation、Network、CoreBluetooth、CoreMedia、CoreVideo、VideoToolbox、AudioToolbox、AVFoundation、CoreImage、CoreText、ImageIO、Security 与 UIKit。开发基线为 Swift 5 语言模式、iOS 17+。保留 Fish Pocket 现有的 nodejs-mobile 与架构/签名设置。
 2. 让 C 文件使用嵌入的 Node 24 自带的 node_api.h。向 Fish Pocket **现有、静态链接**的 Apple N-API 模块初始化函数加入以下注册。模块的实际导入名取自该 checkout 原有的 JS 调用点。注册只提供领取设备连接的函数，加载时没有扫描或监听副作用。
 
 ~~~c
-#include "OpenPocketBinding.h"
+#include "PocketUseBinding.h"
 /* 在现有初始化器中，env 与 exports 为原模块传入的值。 */
-if (openpocket_register(env, exports) != napi_ok) return NULL;
+if (pocket_use_register(env, exports) != napi_ok) return NULL;
 ~~~
 
-3. 将[权限片段](../../bridges/apple/InfoPlist_OpenPocket_Additions.xml)的三个键合入主 target 的 Info.plist；保留现有条目。首次蓝牙连接、局域网接收以及选择本机/耳机麦时分别触发相应系统权限。该链路采用私有 socketpair 和定向 RTMP 接收，不需要额外配置公网监听或 Bonjour 浏览。
-4. 通过 Fish Pocket 的本地插件导入流程或现有 DSH bundle 打包流程将已核验的 tgz 纳入同一 App。确认内嵌 Node 能从包名导入 ESM 并加载 `cordis.patch.yml`。从 `dsh-openpocket/release` 导入的 `version` 和 `buildId` 应与 `release.json` 一致。如需重建，请在完整仓库根目录用已有的 Node.js 22.13+、npm 和 Python 执行以下命令。若目录已有其他构建，请换用新目录。
+3. 将[权限片段](../../bridges/apple/InfoPlist_PocketUse_Additions.xml)的三个键合入主 target 的 Info.plist；保留现有条目。首次蓝牙连接、局域网接收以及选择本机/耳机麦时分别触发相应系统权限。该链路采用私有 socketpair 和定向 RTMP 接收，不需要额外配置公网监听或 Bonjour 浏览。
+4. 通过 Fish Pocket 的本地插件导入流程或现有 DSH bundle 打包流程将已核验的 tgz 纳入同一 App。确认内嵌 Node 能从包名导入 ESM 并加载 `cordis.patch.yml`。从 `dsh-pocket-use/release` 导入的 `version` 和 `buildId` 应与 `release.json` 一致。如需重建，请在完整仓库根目录用已有的 Node.js 22.13+、npm 和 Python 执行以下命令。若目录已有其他构建，请换用新目录。
 
 ~~~sh
-python3 -B scripts/package_openpocket.py ./outputs/release
+python3 -B scripts/package_pocket_use.py ./outputs/release
 ~~~
 
 ## 2. 传递本次设备选择
@@ -44,36 +44,36 @@ try FishPocketSelection.shared.select(
 
 selectedPocketID 和地址来自设置页，updatePocketView 是应用自己的主线程显示回调。首次未标定时 calibratedUpperBound 传 nil。无人能仅凭 RTMP 到达时刻证明某张照片是在云台转稳后拍摄的；标定应覆盖编码、网络、队列及本机解码的完整延迟上界。转后的图像工具在缺少下界时会等待并最终超时。
 
-Swift 在选择时仅保存本次选项。用户点击应用内“开启 OpenPocket”后，内嵌 Node 从静态模块领取本次连接，此时 Swift 才创建 AF_UNIX socketpair 并在内存中交付另一端的 fd 与一次性令牌。该操作应在同一进程内调用；FD 在其他进程中没有同样的含义。下面为宿主 Cordis 接入回调，apple、ctx、platformServices 与用户选择由现有宿主传入。
+Swift 在选择时仅保存本次选项。用户点击应用内“开启 PocketUse”后，内嵌 Node 从静态模块领取本次连接，此时 Swift 才创建 AF_UNIX socketpair 并在内存中交付另一端的 fd 与一次性令牌。该操作应在同一进程内调用；FD 在其他进程中没有同样的含义。下面为宿主 Cordis 接入回调，apple、ctx、platformServices 与用户选择由现有宿主传入。
 
 ~~~js
-import { connectEmbeddedBridge, listenPocketPanel } from 'dsh-openpocket'
+import { connectEmbeddedBridge, listenPocketPanel } from 'dsh-pocket-use'
 
 async function activatePocket({ apple, ctx, platformServices, chosenSession,
                                 wifi, consent, signal }) {
-  const record = apple.takeOpenPocketBinding()
+  const record = apple.takePocketUseBinding()
   if (!record) throw Error('请先在 Fish Pocket 设置中选择相机。')
   const { fd, token, deviceId, localAddress } = JSON.parse(record)
   const device = await connectEmbeddedBridge(fd, token,
     { enable: true, deviceId, localAddress }, signal)
   let listener
   try {
-    ctx.provide('openpocketPlatform', { ...platformServices, bridge: device.bridge })
-    await ctx.openpocket.start({ sessionId: chosenSession, deviceId, receiver: localAddress,
+    ctx.provide('pocketUsePlatform', { ...platformServices, bridge: device.bridge })
+    await ctx.pocketUse.start({ sessionId: chosenSession, deviceId, receiver: localAddress,
       ssid: wifi.ssid, password: wifi.password, ...consent, signal })
-    listener = await listenPocketPanel(ctx.openpocket.panel, { enable: true })
+    listener = await listenPocketPanel(ctx.pocketUse.panel, { enable: true })
     return { url: listener.url, async close() {
-      try { await ctx.openpocket.stop() }
+      try { await ctx.pocketUse.stop() }
       finally { try { await listener.close() } finally { await device.close() } }
     } }
   } catch (error) {
-    try { await ctx.openpocket.stop() } finally { await device.close() }
+    try { await ctx.pocketUse.stop() } finally { await device.close() }
     throw error
   }
 }
 ~~~
 
-宿主在可释放的 Cordis 作用域安装 openpocketPlatform，断开时释放该作用域，再为重连提供新实例。platformServices 提供主会话图像能力、短期凭据解析和可选的语音服务，Apple 桥内置 ImageIO 时间戳拼图。宿主可接入表情图片读取与模型链路状态。consent 来自本次起播确认，包含 execute 与 confirmRisk。Wi-Fi 密码、fd 和短期令牌只在内存传递，不放入 URL、配置、命令行、调试日志或 ViewState。每次领取只成功一次。用户停止后先 await 宿主 close，再调用 FishPocketSelection.shared.release()；关闭未领取选择时也调用 release()。Node 端意外退出时，原生桥按会话标识清理本代选择，旧连接的关闭回调不会撤销重连后的选择。
+宿主在可释放的 Cordis 作用域安装 pocketUsePlatform，断开时释放该作用域，再为重连提供新实例。platformServices 提供主会话图像能力、短期凭据解析和可选的语音服务，Apple 桥内置 ImageIO 时间戳拼图。宿主可接入表情图片读取与模型链路状态。consent 来自本次起播确认，包含 execute 与 confirmRisk。Wi-Fi 密码、fd 和短期令牌只在内存传递，不放入 URL、配置、命令行、调试日志或 ViewState。每次领取只成功一次。用户停止后先 await 宿主 close，再调用 FishPocketSelection.shared.release()；关闭未领取选择时也调用 release()。Node 端意外退出时，原生桥按会话标识清理本代选择，旧连接的关闭回调不会撤销重连后的选择。
 
 ### 原生取景与本机凭据
 
@@ -89,7 +89,7 @@ PocketNativePreviewBus.shared.attach({ buffer, pts in
 
 暂停、隐藏、停播和切换发布者时桥会停止旧帧并通知清空。旧接口的宿主要监听 `PocketNativePreviewBus.didClearNotification` 清空已显示图像。退出时调用 `attach(nil)`。音频中断后会收到 `micInvalidated`，界面应移除失效输入并允许重选同一音源。
 
-「记住此次 Wi-Fi」默认关闭。用户选择后由静态 Apple 绑定的 `openPocketSavedWifi` 访问设备本地钥匙串，旧版文件需手动清除后重新输入。不要将该本地接口暴露给网页或远程桥。
+「记住此次 Wi-Fi」默认关闭。用户选择后由静态 Apple 绑定的 `pocketUseSavedWifi` 访问设备本地钥匙串，旧版文件需手动清除后重新输入。不要将该本地接口暴露给网页或远程桥。
 
 ## 3. 前台显示和链路
 
@@ -107,9 +107,9 @@ PocketNativePreviewBus.shared.attach({ buffer, pts in
 ~~~sh
 xcodebuild -workspace "$FISH_WORKSPACE" -scheme "$FISH_SCHEME" \
   -configuration Release -destination 'generic/platform=iOS' \
-  -archivePath /tmp/FishPocketOpenPocket.xcarchive archive
-xcodebuild -exportArchive -archivePath /tmp/FishPocketOpenPocket.xcarchive \
-  -exportPath /tmp/FishPocketOpenPocket-export -exportOptionsPlist "$FISH_EXPORT_OPTIONS"
+  -archivePath /tmp/FishPocketPocketUse.xcarchive archive
+xcodebuild -exportArchive -archivePath /tmp/FishPocketPocketUse.xcarchive \
+  -exportPath /tmp/FishPocketPocketUse-export -exportOptionsPlist "$FISH_EXPORT_OPTIONS"
 ~~~
 
 Xcode Organizer 也可完成同一开发签名导出。导出选项使用实际团队与设备授权的开发方式。确认签名及嵌入框架有效后，通过 Xcode Devices and Simulators 安装导出的单个 IPA。此步需要设备现场授权。首次启动先验证面板的离线状态，再进行 G0.1、G0.2、G0.3，并单独记录 iPhone 的系统版本、热点/蜂窝并发、音频输入与 20 分钟热基线。逐项判据见下方现场记录。
@@ -120,19 +120,19 @@ Xcode Organizer 也可完成同一开发签名导出。导出选项使用实际�
 在项目根目录，以下检查不调用蓝牙、音频设备或外部服务。独立运行源码包内的自测时，在项目根目录执行以下命令；源包拆开后使用相同的相对路径。App target 使用默认编译条件。
 
 ~~~sh
-swiftc -swift-version 5 -warnings-as-errors -D OPENPOCKET_SELF_TEST \
-  bridges/apple/*.swift -o /tmp/openpocket-apple-selftest
-/tmp/openpocket-apple-selftest --self-test
-swiftc -parse bridges/apple/OpenPocketIOSLifecycle.swift
+swiftc -swift-version 5 -warnings-as-errors -D POCKET_USE_SELF_TEST \
+  bridges/apple/*.swift -o /tmp/pocket-use-apple-selftest
+/tmp/pocket-use-apple-selftest --self-test
+swiftc -parse bridges/apple/PocketUseIOSLifecycle.swift
 ~~~
 
 在完整仓库中，另一组合成用例让 Python 参考实现生成握手后的 RTMP 字节，在 Swift 内存中分片送入接收器，同时对私有 socketpair 发起认证、越权设备拒绝和关闭。
 
 ~~~sh
 swiftc -swift-version 5 -target arm64-apple-macos14 -warnings-as-errors \
-  bridges/apple/*.swift tests/swift/BridgeSmoke.swift -o /tmp/openpocket-swift-smoke
-python3 -B tests/swift/swift_rtmp_fixture.py | /tmp/openpocket-swift-smoke
-python3 -B tests/swift/swift_rtmp_fixture.py | /tmp/openpocket-swift-smoke --codec
+  bridges/apple/*.swift tests/swift/BridgeSmoke.swift -o /tmp/pocket-use-swift-smoke
+python3 -B tests/swift/swift_rtmp_fixture.py | /tmp/pocket-use-swift-smoke
+python3 -B tests/swift/swift_rtmp_fixture.py | /tmp/pocket-use-swift-smoke --codec
 ~~~
 
 --codec 使用本机 VideoToolbox 和 AudioToolbox 验证合成黑白图和双声道 48 kHz AAC。受限环境返回 AVC -12911 时应记录系统服务不可用。在装有 Catalyst 框架的 macOS SDK 上可以进一步检查共用的 iOS 条件编译分支。

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Cross-platform OpenPocket builder & host installer (macOS / Windows).
+ * Cross-platform PocketUse builder & host installer (macOS / Windows).
  * Zero third-party dependencies — uses Node.js built-ins only.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -85,10 +85,10 @@ export function usageText() {
     '  --dry-run             Show planned actions without writing files or building',
     '  --skip-bridge         Skip compiling the native hardware bridge',
     '  --dsh-profile <name>  DSH profile for `dsh plugin add` (default: desktop)',
-    '  --helper <abs-path>   Native helper output path (macOS openpocket-mac / Windows openpocket-win.exe)',
+    '  --helper <abs-path>   Native helper output path (macOS pocket-use-mac / Windows pocket-use-win.exe)',
     '  --python <abs-path>   Legacy Windows Python executable path (enables legacy 4-path mode)',
     '  --ffmpeg <abs-path>   Legacy Windows FFmpeg executable path (enables legacy 4-path mode)',
-    '  --ble <abs-path>      Legacy Windows OpenPocketBLE.exe path (enables legacy 4-path mode)',
+    '  --ble <abs-path>      Legacy Windows PocketUseBLE.exe path (enables legacy 4-path mode)',
     '  -h, --help            Print this help',
   ].join('\n')
 }
@@ -97,11 +97,11 @@ export function hostConfigPaths(home = homedir(), platform = process.platform, e
   const appData = env.APPDATA || join(home, 'AppData', 'Roaming')
   const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local')
   return {
-    antigravity: join(home, '.gemini', 'config', 'plugins', 'openpocket', 'mcp_config.json'),
+    antigravity: join(home, '.gemini', 'config', 'plugins', 'pocket-use', 'mcp_config.json'),
     antigravityLegacyMcp: join(home, '.gemini', 'config', 'mcp_config.json'),
     antigravityConsoleState: platform === 'win32'
-      ? join(localAppData, 'OpenPocket', 'antigravity-console.json')
-      : join(home, '.local', 'share', 'openpocket', 'antigravity-console.json'),
+      ? join(localAppData, 'PocketUse', 'antigravity-console.json')
+      : join(home, '.local', 'share', 'pocket-use', 'antigravity-console.json'),
     codex: join(home, '.codex', 'config.toml'),
     'claude-code': join(home, '.claude.json'),
     'claude-desktop': platform === 'win32'
@@ -173,13 +173,13 @@ export function buildMcpEntry(target, { mcpScript, helperPath, windowsPathsFile,
 
 export function buildAntigravityPluginManifest(version = '0.1.0') {
   return JSON.stringify({
-    name: 'openpocket',
-    displayName: 'OpenPocket',
+    name: 'pocket-use',
+    displayName: 'PocketUse',
     version,
-    description: 'Wireless DJI Osmo Pocket 3 vision, audio, ActiveTrack 6.0, and 3-axis gimbal control MCP plugin with side-pane console.',
-    repository: 'https://github.com/raydiodroid/openpocket',
+    description: 'Wireless Pocket camera vision, audio, ActiveTrack 6.0, and 3-axis gimbal perception & control MCP plugin with side-pane console.',
+    repository: 'https://github.com/raydiodroid/pocket-use',
     suggestedPrompts: [
-      'Open the OpenPocket console and connect my DJI Osmo Pocket 3',
+      'Open the PocketUse console and connect my Pocket 3',
       'Look through Pocket 3 and describe what is in front of the camera',
       'Turn Pocket 3 to face me and enable ActiveTrack subject tracking',
     ],
@@ -191,35 +191,35 @@ export function buildAntigravitySidecarFiles({ consoleStateFile }) {
     command: 'node',
     args: ['main.mjs'],
     env: {
-      OPENPOCKET_CONSOLE_STATE_FILE: consoleStateFile,
+      POCKET_USE_CONSOLE_STATE_FILE: consoleStateFile,
     },
     restart_policy: 'always',
-    display_name: 'OpenPocket',
-    description: 'Live DJI Osmo Pocket 3 viewfinder, ActiveTrack 6.0, 360° gimbal control, and privacy pause console.',
+    display_name: 'PocketUse',
+    description: 'Live Pocket 3 viewfinder, ActiveTrack 6.0, 360° gimbal control, and privacy pause console.',
     has_web_ui: true,
     ui_config: {
-      display_name: 'OpenPocket',
+      display_name: 'PocketUse',
       views: [
         {
           path: '/',
           entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
-          title: 'OpenPocket',
+          title: 'PocketUse',
         },
       ],
     },
   }, null, 2) + '\n'
 
   const packageJson = JSON.stringify({
-    name: 'openpocket_console',
+    name: 'pocket_use_console',
     version: '0.1.0',
     type: 'module',
-    description: 'OpenPocket side-pane console bridge for Antigravity',
+    description: 'PocketUse side-pane console bridge for Antigravity',
   }, null, 2) + '\n'
 
   const mainMjs = `import { readFileSync } from 'node:fs'
 import { SidecarApp, Response } from 'sidecar_sdk'
 
-const STATE_FILE = process.env.OPENPOCKET_CONSOLE_STATE_FILE || ''
+const STATE_FILE = process.env.POCKET_USE_CONSOLE_STATE_FILE || ''
 
 function validConsoleUrl(u) {
   if (typeof u !== 'string') return false
@@ -254,7 +254,7 @@ const WAIT_HTML = \`<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="refresh" content="2">
-  <title>OpenPocket</title>
+  <title>PocketUse</title>
   <script src="/preload.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -266,8 +266,8 @@ const WAIT_HTML = \`<!doctype html>
 </head>
 <body>
   <div class="dot"></div>
-  <h2>OpenPocket 控制台准备中</h2>
-  <p>正在等待 OpenPocket MCP 服务启动。如尚未激活，请在对话中调用 pocket_status 或 pocket_console。</p>
+  <h2>PocketUse 控制台准备中</h2>
+  <p>正在等待 PocketUse MCP 服务启动。如尚未激活，请在对话中调用 pocket_status 或 pocket_console。</p>
 </body>
 </html>\`
 
@@ -278,10 +278,10 @@ const SHIM_JS = \`(() => {
   function isDirect(init) {
     const h = init && init.headers
     if (!h) return false
-    if (h instanceof Headers) return h.has('x-openpocket-direct') || h.has('x-sidecar-token') || h.has('authorization')
+    if (h instanceof Headers) return h.has('x-pocket-use-direct') || h.has('x-sidecar-token') || h.has('authorization')
     for (const k of Object.keys(h)) {
       const lk = k.toLowerCase()
-      if (lk === 'x-openpocket-direct' || lk === 'x-sidecar-token' || lk === 'authorization') return true
+      if (lk === 'x-pocket-use-direct' || lk === 'x-sidecar-token' || lk === 'authorization') return true
     }
     return false
   }
@@ -297,7 +297,7 @@ const SHIM_JS = \`(() => {
       const src = init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : init.headers
       for (const [k, v] of Object.entries(src)) headers[k] = v
     }
-    headers['X-OpenPocket-Direct'] = '1'
+    headers['X-Pocket-Use-Direct'] = '1'
     const cleanInit = { method, headers }
     if (init && init.body !== undefined) cleanInit.body = init.body
     if (init && init.cache) cleanInit.cache = init.cache
@@ -377,13 +377,13 @@ const SHIM_JS = \`(() => {
 \`
 
 const FORWARD_HEADERS = [
-  'x-openpocket-preview-version',
-  'x-openpocket-preview-epoch',
-  'x-openpocket-preview-generation',
-  'x-openpocket-wifi-security',
-  'x-openpocket-wifi-current-hidden',
-  'x-openpocket-keychain-available',
-  'x-openpocket-auto-wifi-available',
+  'x-pocket-use-preview-version',
+  'x-pocket-use-preview-epoch',
+  'x-pocket-use-preview-generation',
+  'x-pocket-use-wifi-security',
+  'x-pocket-use-wifi-current-hidden',
+  'x-pocket-use-keychain-available',
+  'x-pocket-use-auto-wifi-available',
 ]
 
 const recentHits = []
@@ -396,7 +396,7 @@ async function proxyUpstream(method, relPath, queryObj, bodyObj) {
   const base = liveConsoleUrl()
   if (!base) {
     noteHit(method, relPath, 503)
-    return new Response(JSON.stringify({ message: 'OpenPocket MCP console unavailable.' }), { status: 503, contentType: 'application/json' })
+    return new Response(JSON.stringify({ message: 'PocketUse MCP console unavailable.' }), { status: 503, contentType: 'application/json' })
   }
   const target = new URL(relPath, base)
   if (method === 'GET' && queryObj && typeof queryObj === 'object') {
@@ -411,7 +411,7 @@ async function proxyUpstream(method, relPath, queryObj, bodyObj) {
   let body
   if (method === 'POST') {
     headers['Content-Type'] = 'application/json'
-    headers['X-OpenPocket-Action'] = '1'
+    headers['X-Pocket-Use-Action'] = '1'
     const clean = bodyObj && typeof bodyObj === 'object' ? { ...bodyObj } : {}
     delete clean.conversationId
     body = JSON.stringify(clean)
@@ -429,7 +429,7 @@ async function proxyUpstream(method, relPath, queryObj, bodyObj) {
     return new Response(buf, { status: res.status, contentType, headers: outHeaders })
   } catch {
     noteHit(method, relPath, 503)
-    return new Response(JSON.stringify({ message: 'Upstream OpenPocket console unreachable.' }), { status: 503, contentType: 'application/json' })
+    return new Response(JSON.stringify({ message: 'Upstream PocketUse console unreachable.' }), { status: 503, contentType: 'application/json' })
   }
 }
 
@@ -513,6 +513,7 @@ export function mergeMcpJson(rawText, serverName, entry) {
   const servers = doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)
     ? { ...doc.mcpServers }
     : {}
+  if (serverName === 'pocket-use') delete servers.openpocket
   servers[serverName] = entry
   return JSON.stringify({ ...doc, mcpServers: servers }, null, 2) + '\n'
 }
@@ -543,7 +544,7 @@ function* tomlStatements(source) {
         const key = source.slice(start, equals < 0 ? end : equals).trim()
         const path = [...key.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|[\w-]+/g)].map(([part]) =>
           part.startsWith('"') ? JSON.parse(part) : part.startsWith("'") ? part.slice(1, -1) : part)
-        yield { key, path, equals, end, next: Math.min(i + 1, source.length) }
+        yield { key, path, start, equals, end, next: Math.min(i + 1, source.length) }
       }
       start = i + 1
       equals = -1
@@ -557,11 +558,71 @@ function* tomlStatements(source) {
       end = i + 1
     }
   }
-  if (quote || depth) throw new Error('Incomplete Codex TOML config. Check the file before registering OpenPocket.')
+  if (quote || depth) throw new Error('Incomplete Codex TOML config. Check the file before registering PocketUse.')
+}
+
+function migrateLegacyCodexToml(source, serverName, legacyName = 'openpocket') {
+  if (serverName !== 'pocket-use' || !source) return source
+  const stmts = [...tomlStatements(source)]
+  let section = []
+  let hasTarget = false
+  let legacyHeaders = 0
+  let legacySubtables = 0
+  let legacySafe = true
+  const headerEdits = []
+  const legacySpans = []
+  for (const stmt of stmts) {
+    if (stmt.equals < 0) {
+      section = stmt.path
+      if (section[0] === 'mcp_servers' && section[1] === serverName) hasTarget = true
+      if (section[0] === 'mcp_servers' && section[1] === legacyName) {
+        if (stmt.key.startsWith('[[')) { legacySafe = false; break }
+        if (section.length === 2) legacyHeaders++
+        else legacySubtables++
+        const slice = source.slice(stmt.start, stmt.end)
+        const parts = [...slice.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|[\w-]+/g)]
+        if (parts.length < 2) { legacySafe = false; break }
+        const seg = parts[1]
+        const rawSeg = seg[0]
+        const replacement = rawSeg.startsWith('"') ? JSON.stringify(serverName)
+          : rawSeg.startsWith("'") ? `'${serverName}'`
+          : serverName
+        headerEdits.push({ start: stmt.start + seg.index, end: stmt.start + seg.index + rawSeg.length, text: replacement })
+        legacySpans.push({ start: stmt.start, next: stmt.next })
+      }
+      continue
+    }
+    const full = [...section, ...stmt.path]
+    if (full[0] === 'mcp_servers' && full[1] === serverName) hasTarget = true
+    if (full[0] === 'mcp_servers' && full[1] === legacyName) {
+      if (section.length < 2) { legacySafe = false; break }
+      if (full.length === 3 && (full[2] === 'url' || full[2] === 'bearer_token_env_var')) {
+        legacySafe = false
+        break
+      }
+      legacySpans.push({ start: stmt.start, next: stmt.next })
+    }
+  }
+  if (!legacySafe || legacyHeaders !== 1) return source
+  if (!hasTarget) {
+    let out = source
+    for (const edit of headerEdits.reverse()) {
+      out = out.slice(0, edit.start) + edit.text + out.slice(edit.end)
+    }
+    return out
+  }
+  if (legacySubtables === 0) {
+    let out = source
+    for (const span of legacySpans.reverse()) {
+      out = out.slice(0, span.start) + out.slice(span.next)
+    }
+    return out
+  }
+  return source
 }
 
 export function mergeCodexToml(rawText, serverName, entry) {
-  const source = rawText ?? ''
+  const source = migrateLegacyCodexToml(rawText ?? '', serverName)
   const newline = source.includes('\r\n') ? '\r\n' : '\n'
   const values = new Map([
     ['command', JSON.stringify(entry.command)],
@@ -580,7 +641,7 @@ export function mergeCodexToml(rawText, serverName, entry) {
     }
     const full = [...section, ...path]
     if (full[0] !== 'mcp_servers' || (full.length > 1 && full[1] !== serverName)) continue
-    if (section.length < 2) throw new Error('Use a separate [mcp_servers.openpocket] table before running the installer.')
+    if (section.length < 2) throw new Error(`Use a separate [mcp_servers.${serverName}] table before running the installer.`)
     if (full.length !== 3) continue
     const field = full[2]
     if (field === 'url' || field === 'bearer_token_env_var') throw new Error('Refusing to overwrite a remote Codex MCP server.')
@@ -606,7 +667,7 @@ export function mergeCodexToml(rawText, serverName, entry) {
 
 function writeAtomic(filePath, content, mode) {
   mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.openpocket.${process.pid}.tmp`
+  const tmp = `${filePath}.pocket-use.${process.pid}.tmp`
   try {
     writeFileSync(tmp, content, { encoding: 'utf8', mode, flag: 'wx' })
     if (mode !== undefined && process.platform !== 'win32') chmodSync(tmp, mode)
@@ -638,11 +699,11 @@ function resolveCommandPath(candidates, platform = process.platform) {
 }
 
 function defaultWindowsPaths(home = homedir(), env = process.env) {
-  const base = join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'OpenPocket')
+  const base = join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'PocketUse')
   return {
     base,
-    nativeHelper: join(base, 'bin', 'openpocket-win.exe'),
-    ble: join(base, 'bin', 'OpenPocketBLE.exe'),
+    nativeHelper: join(base, 'bin', 'pocket-use-win.exe'),
+    ble: join(base, 'bin', 'PocketUseBLE.exe'),
     pathsJson: join(base, 'windows-paths.json'),
   }
 }
@@ -664,7 +725,7 @@ function buildWindowsUnifiedHelper(repoRoot, targetExe) {
 function buildWindowsBle(repoRoot, targetBle) {
   mkdirSync(dirname(targetBle), { recursive: true })
   const source = join(repoRoot, 'bridges', 'windows', 'ble.cpp')
-  const tempObj = join(tmpdir(), `openpocket-ble-${process.pid}.obj`)
+  const tempObj = join(tmpdir(), `pocket-use-ble-${process.pid}.obj`)
   const clArgs = ['/nologo', '/std:c++17', '/EHsc', '/utf-8', '/W4', source, `/Fo:${tempObj}`, `/Fe:${targetBle}`, 'windowsapp.lib']
   try {
     if (commandExists('cl', 'win32')) {
@@ -681,7 +742,7 @@ function buildWindowsBle(repoRoot, targetBle) {
       if (installPath) {
         const vcvars = join(installPath, 'VC', 'Auxiliary', 'Build', 'vcvars64.bat')
         if (existsSync(vcvars)) {
-          const tempCmd = join(tmpdir(), `openpocket-build-ble-${process.pid}.cmd`)
+          const tempCmd = join(tmpdir(), `pocket-use-build-ble-${process.pid}.cmd`)
           const script = [
             '@echo off',
             `call "${vcvars}" >nul || exit /b 1`,
@@ -719,7 +780,7 @@ function setupWindowsBridge(repoRoot, opts, home = homedir(), env = process.env)
   const ffmpeg = opts.ffmpeg || resolveCommandPath(['ffmpeg'], 'win32')
   let ble = opts.ble
   if (!ble) {
-    const repoBle = join(repoRoot, 'OpenPocketBLE.exe')
+    const repoBle = join(repoRoot, 'PocketUseBLE.exe')
     if (existsSync(winDefaults.ble)) ble = winDefaults.ble
     else if (existsSync(repoBle)) ble = repoBle
     else ble = winDefaults.ble
@@ -738,10 +799,10 @@ function setupWindowsBridge(repoRoot, opts, home = homedir(), env = process.env)
 }
 
 function selectReleaseDir(repoRoot) {
-  const pkg = JSON.parse(readFileSync(join(repoRoot, 'dsh-openpocket', 'package.json'), 'utf8'))
+  const pkg = JSON.parse(readFileSync(join(repoRoot, 'dsh-pocket-use', 'package.json'), 'utf8'))
   const baseOut = join(repoRoot, 'outputs', 'release')
   const releaseJson = join(baseOut, 'release.json')
-  const releaseJs = join(repoRoot, 'dsh-openpocket', 'lib', 'release.js')
+  const releaseJs = join(repoRoot, 'dsh-pocket-use', 'lib', 'release.js')
   const match = existsSync(releaseJs)
     ? readFileSync(releaseJs, 'utf8').match(/buildId\s*=\s*"([a-f0-9]{20})"/)
     : null
@@ -769,8 +830,8 @@ export function applyMcpTarget(target, configPath, entry, { dryRun = false, vers
   }
   const existing = file ? readFileSync(configPath, 'utf8') : ''
   const next = target === 'codex'
-    ? mergeCodexToml(existing, 'openpocket', entry)
-    : mergeMcpJson(existing, 'openpocket', entry)
+    ? mergeCodexToml(existing, 'pocket-use', entry)
+    : mergeMcpJson(existing, 'pocket-use', entry)
   if (target === 'antigravity') {
     const pluginDir = dirname(configPath)
     writeAtomic(join(pluginDir, 'plugin.json'), buildAntigravityPluginManifest(version))
@@ -781,14 +842,26 @@ export function applyMcpTarget(target, configPath, entry, { dryRun = false, vers
       writeAtomic(join(sidecarDir, 'package.json'), files.packageJson)
       writeAtomic(join(sidecarDir, 'main.mjs'), files.mainMjs)
     }
+    const legacyPluginDir = join(dirname(pluginDir), 'openpocket')
+    if (legacyPluginDir !== pluginDir) {
+      const legacyStat = lstatSync(legacyPluginDir, { throwIfNoEntry: false })
+      if (legacyStat?.isDirectory() && (
+        existsSync(join(legacyPluginDir, 'plugin.json')) ||
+        existsSync(join(legacyPluginDir, 'mcp_config.json'))
+      )) {
+        rmSync(legacyPluginDir, { recursive: true, force: true })
+      }
+    }
     if (legacyAntigravityMcp && existsSync(legacyAntigravityMcp)) {
       try {
         const raw = readFileSync(legacyAntigravityMcp, 'utf8')
         if (raw.trim()) {
           const parsed = JSON.parse(raw)
-          if (parsed?.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers) && Object.hasOwn(parsed.mcpServers, 'openpocket')) {
+          if (parsed?.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers) &&
+              (Object.hasOwn(parsed.mcpServers, 'openpocket') || Object.hasOwn(parsed.mcpServers, 'pocket-use'))) {
             const rest = { ...parsed.mcpServers }
             delete rest.openpocket
+            delete rest['pocket-use']
             const nextLegacy = Object.keys(rest).length > 0
               ? { ...parsed, mcpServers: rest }
               : Object.fromEntries(Object.entries(parsed).filter(([k]) => k !== 'mcpServers'))
@@ -816,16 +889,16 @@ export function runInstall(argv, deps = {}) {
   const platform = deps.platform ?? process.platform
   const home = deps.home ?? homedir()
   const env = deps.env ?? process.env
-  const mcpScript = join(repoRoot, 'dsh-openpocket', 'bin', 'openpocket-mcp.mjs')
+  const mcpScript = join(repoRoot, 'dsh-pocket-use', 'bin', 'pocket-use-mcp.mjs')
   const targets = resolveTargets(opts.targets, () => detectInstalledHosts({ home, platform, env }))
   const paths = hostConfigPaths(home, platform, env)
 
   // 1. Build ESM bundle
   if (opts.dryRun) {
-    log(`[dry-run] build core: node ${join(repoRoot, 'dsh-openpocket', 'build.mjs')}`)
+    log(`[dry-run] build core: node ${join(repoRoot, 'dsh-pocket-use', 'build.mjs')}`)
   } else {
-    execFileSync(process.execPath, [join(repoRoot, 'dsh-openpocket', 'build.mjs')], {
-      cwd: join(repoRoot, 'dsh-openpocket'),
+    execFileSync(process.execPath, [join(repoRoot, 'dsh-pocket-use', 'build.mjs')], {
+      cwd: join(repoRoot, 'dsh-pocket-use'),
       stdio: 'inherit',
       windowsHide: true,
     })
@@ -834,13 +907,13 @@ export function runInstall(argv, deps = {}) {
   // 2. Build platform native bridge
   let windowsBridge
   if (platform === 'darwin' && !opts.skipBridge) {
-    const helper = opts.helper || join(home, '.local', 'share', 'openpocket', 'bin', 'openpocket-mac')
+    const helper = opts.helper || join(home, '.local', 'share', 'pocket-use', 'bin', 'pocket-use-mac')
     if (opts.dryRun) {
       log(`[dry-run] build macOS bridge: sh bridges/apple/macos/build-mac-helper.sh --build-only -> ${helper}`)
     } else {
       execFileSync('sh', [join(repoRoot, 'bridges', 'apple', 'macos', 'build-mac-helper.sh'), '--build-only'], {
         cwd: repoRoot,
-        env: { ...env, OPENPOCKET_HELPER: helper },
+        env: { ...env, POCKET_USE_HELPER: helper },
         stdio: 'inherit',
       })
     }
@@ -879,13 +952,13 @@ export function runInstall(argv, deps = {}) {
   for (const target of targets) {
     if (target === 'dsh') {
       const { version, outDir } = selectReleaseDir(repoRoot)
-      const tgz = join(outDir, `dsh-openpocket-${version}.tgz`)
+      const tgz = join(outDir, `dsh-pocket-use-${version}.tgz`)
       const pyBin = platform === 'win32'
         ? (opts.python || resolveCommandPath(['python', 'python3'], 'win32'))
         : 'python3'
       if (opts.dryRun) {
         if (pyBin) {
-          log(`[dry-run] package DSH plugin: ${pyBin} -B scripts/package_openpocket.py ${outDir}`)
+          log(`[dry-run] package DSH plugin: ${pyBin} -B scripts/package_pocket_use.py ${outDir}`)
         } else {
           log(`[dry-run] package DSH plugin: npm pack --pack-destination ${outDir}`)
         }
@@ -894,7 +967,7 @@ export function runInstall(argv, deps = {}) {
         continue
       }
       if (pyBin) {
-        execFileSync(pyBin, ['-B', join(repoRoot, 'scripts', 'package_openpocket.py'), outDir], {
+        execFileSync(pyBin, ['-B', join(repoRoot, 'scripts', 'package_pocket_use.py'), outDir], {
           cwd: repoRoot,
           stdio: 'inherit',
           windowsHide: true,
@@ -902,7 +975,7 @@ export function runInstall(argv, deps = {}) {
       } else {
         mkdirSync(outDir, { recursive: true })
         execFileSync(platform === 'win32' ? 'npm.cmd' : 'npm', ['pack', '--pack-destination', outDir], {
-          cwd: join(repoRoot, 'dsh-openpocket'),
+          cwd: join(repoRoot, 'dsh-pocket-use'),
           stdio: 'inherit',
           windowsHide: true,
         })
@@ -946,7 +1019,7 @@ export function runInstall(argv, deps = {}) {
       continue
     }
 
-    const pkgVersion = JSON.parse(readFileSync(join(repoRoot, 'dsh-openpocket', 'package.json'), 'utf8')).version
+    const pkgVersion = JSON.parse(readFileSync(join(repoRoot, 'dsh-pocket-use', 'package.json'), 'utf8')).version
     const nodeBin = platform === 'darwin' && (target === 'antigravity' || target === 'claude-desktop')
       ? (resolveCommandPath(['node'], platform) || process.execPath)
       : undefined

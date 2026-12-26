@@ -4,7 +4,7 @@
 #include <cstring>
 #include <thread>
 
-namespace openpocket {
+namespace pocket_use {
 
 namespace {
 // Retains endpoints whose driver failed to release prepared buffers so memory stays pinned.
@@ -401,4 +401,4 @@ void WindowsAudio::close() {
     cv_.wait(lk, [this] { return !output_ && !mic_; });
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

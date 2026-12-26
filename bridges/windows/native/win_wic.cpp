@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace openpocket {
+namespace pocket_use {
 namespace {
 
 constexpr size_t kMaxJpegBytes = 1048576u;
@@ -347,4 +347,4 @@ int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh, b
     return code;
 }
 
-}  // namespace openpocket
+}  // namespace pocket_use

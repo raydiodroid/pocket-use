@@ -1,4 +1,4 @@
-"""One private pipe request for OpenPocket's own per-user Windows credential."""
+"""One private pipe request for PocketUse's own per-user Windows credential."""
 import ctypes as C
 import json
 import os
@@ -8,7 +8,7 @@ import unicodedata
 from datetime import datetime, timezone
 
 
-TARGET = 'org.openpocket.dsh.saved-wifi:camera-network'
+TARGET = 'org.pocket-use.dsh.saved-wifi:camera-network'
 GENERIC = 1
 LOCAL_MACHINE = 2  # Same user's subsequent logons on this computer only.
 NOT_FOUND = 1168

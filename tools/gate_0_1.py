@@ -17,7 +17,7 @@ else:
 # Same mobile registration as wifi_pair_full.py, without its credential queries.
 REGISTER = b"APP" + bytes(5) + b"\x02" + bytes(8) + b"\x02\x08" + bytes(11)
 PAIR_SEQ = 0x8092
-PAIR_ID = "dsh-openpocket"
+PAIR_ID = "dsh-pocket-use"
 APP, WIFI = live.ADDR_APP, live.ADDR_WIFI
 
 

@@ -1,4 +1,4 @@
-# OpenPocket
+# PocketUse
 
 Read README.md, docs/STATUS.md and docs/MIGRATION.md first. Later project records supersede earlier experimental conclusions.
 
