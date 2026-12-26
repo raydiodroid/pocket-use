@@ -38,7 +38,7 @@ if errorlevel 1 (
 set "OBJ_DIR=%TEMP%\pocket-use-win-build-%RANDOM%-%RANDOM%"
 mkdir "%OBJ_DIR%" || exit /b 1
 
-cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /W4 /external:anglebrackets /external:W0 ^
+cl /nologo /std:c++17 /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS /O2 /MT /EHsc /utf-8 /W4 /external:anglebrackets /external:W0 ^
     /I"%NATIVE_DIR%" ^
     "%NATIVE_DIR%\win_common.cpp" ^
     "%NATIVE_DIR%\win_ble.cpp" ^

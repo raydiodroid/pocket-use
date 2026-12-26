@@ -8,7 +8,31 @@
 #include <dshow.h>
 #include <ks.h>
 #include <ksmedia.h>
-#include <ksproxy.h>
+
+#ifndef _IKsControl_
+#define _IKsControl_
+MIDL_INTERFACE("28F54685-06FD-11D2-B27A-00A0C9223196")
+IKsControl : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE KsProperty(
+        PKSPROPERTY Property,
+        ULONG PropertyLength,
+        LPVOID PropertyData,
+        ULONG DataLength,
+        ULONG* BytesReturned) = 0;
+    virtual HRESULT STDMETHODCALLTYPE KsMethod(
+        PKSMETHOD Method,
+        ULONG MethodLength,
+        LPVOID MethodData,
+        ULONG DataLength,
+        ULONG* BytesReturned) = 0;
+    virtual HRESULT STDMETHODCALLTYPE KsEvent(
+        PKSEVENT Event,
+        ULONG EventLength,
+        LPVOID EventData,
+        ULONG DataLength,
+        ULONG* BytesReturned) = 0;
+};
+#endif
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
