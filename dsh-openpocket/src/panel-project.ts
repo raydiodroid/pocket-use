@@ -3,7 +3,8 @@
 import { antiFlickerCodeMap, isoMaxCodeMap, motionLimits, shutterSpeedValueMap } from './commands.js'
 import type { CameraIso, GimbalLimitAxis } from './commands.js'
 import type { DebugAccessStatus, PanelAttitude, PanelDeviceTelemetry, ReconnectProfile, ReconnectProfileSummary, SavedWifiMeta } from './panel-types.js'
-import type { CameraParamsSnapshot, PresetSlot } from './types.js'
+import type { CameraParamsSnapshot } from './types.js'
+import { cleanPresetPoses, isPresetSlot } from './presets.js'
 
 export const allowedIsoValues: readonly CameraIso[] = ['auto', 50, 100, 200, 400, 800, 1600, 3200, 6400]
 
@@ -25,7 +26,7 @@ export function reconnectProfileSummary(profile?: ReconnectProfile | ReconnectPr
   const controlRoute = profile.controlRoute === 'ble' || profile.controlRoute === 'sta' ? profile.controlRoute : null
   const savedAt = typeof profile.savedAt === 'string' ? profile.savedAt.slice(0, 40) : ''
   if (!resolution || !controlRoute || !savedAt) return null
-  return { deviceName: name || 'Pocket 3', resolution, controlRoute, savedAt }
+  return { deviceName: name || 'Pocket', resolution, controlRoute, savedAt }
 }
 
 // Project only values rendered by the panel. Never forward raw parameter bytes or host extensions.
@@ -89,7 +90,8 @@ export function sanitizeDeviceTelemetry(d: PanelDeviceTelemetry | null): PanelDe
     sdPresent: typeof d.sdPresent === 'boolean' ? d.sdPresent : null,
     ...(typeof d.sdFreeMb === 'number' && Number.isFinite(d.sdFreeMb) ? { sdFreeMb: d.sdFreeMb } : {}),
     ...(typeof d.sdTotalMb === 'number' && Number.isFinite(d.sdTotalMb) ? { sdTotalMb: d.sdTotalMb } : {}),
-    presets: Array.isArray(d.presets) ? d.presets.filter((s): s is PresetSlot => s === 'A' || s === 'B' || s === 'C') : [],
+    presets: Array.isArray(d.presets) ? d.presets.filter(isPresetSlot) : [],
+    ...(d.presetPoses ? { presetPoses: cleanPresetPoses(d.presetPoses) } : {}),
     ...(d.tracking && typeof d.tracking.active === 'boolean' &&
         [d.tracking.centerX, d.tracking.centerY, d.tracking.width, d.tracking.height].every(v => typeof v === 'number' && Number.isFinite(v))
       ? {

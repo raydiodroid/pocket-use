@@ -153,10 +153,14 @@ export class ObservationGate {
     this.turns = 0
   }
 
-  motion(active: boolean, atMs: number) {
-    this.moving = active
+  resetScene() {
     this.baseline = undefined
     this.recent = []
+  }
+
+  motion(active: boolean, atMs: number) {
+    this.moving = active
+    this.resetScene()
     if (!active) this.afterSettle = atMs
   }
 

@@ -60,6 +60,16 @@ static bool has(GattCharacteristic const& c, Properties flag) {
     return (uint32_t(c.CharacteristicProperties()) & uint32_t(flag)) != 0;
 }
 
+static bool isPocketCandidate(hstring const& raw) {
+    std::string normalized;
+    for (unsigned char c : to_string(raw)) {
+        if (c < 128 && std::isalnum(c)) normalized += static_cast<char>(std::tolower(c));
+    }
+    return normalized.find("pocket3") != std::string::npos ||
+           normalized.find("pocket4") != std::string::npos ||
+           normalized.find("osmopocket") != std::string::npos;
+}
+
 struct Lease {
     BluetoothLEDevice device{nullptr};
     GattDeviceService service{nullptr};
@@ -95,9 +105,7 @@ struct Lease {
     void connect(uint64_t addr) {
         device=BluetoothLEDevice::FromBluetoothAddressAsync(addr).get();
         require(device && device.BluetoothAddress()==addr);
-        std::string normalized;
-        for(unsigned char c:to_string(device.Name())) if(c<128 && std::isalnum(c)) normalized+=char(std::tolower(c));
-        require(normalized.find("pocket3")!=std::string::npos);
+        require(isPocketCandidate(device.Name()));
         auto result=device.GetGattServicesForUuidAsync(uuid(0xfff0),BluetoothCacheMode::Uncached).get();
         require(result.Status()==GattCommunicationStatus::Success && result.Services().Size()==1);
         service=result.Services().GetAt(0); session=service.Session(); require(bool(session));
@@ -144,9 +152,7 @@ static int listCandidates() {
     auto token=watcher.Received([found](auto const&,BluetoothLEAdvertisementReceivedEventArgs const& e) noexcept {
         try {
             auto name=e.Advertisement().LocalName();
-            std::string normalized;
-            for(unsigned char c:to_string(name)) if(c<128 && std::isalnum(c)) normalized+=char(std::tolower(c));
-            if(normalized.find("pocket3")==std::string::npos) return;
+            if(!isPocketCandidate(name)) return;
             const auto rssi=e.RawSignalStrengthInDBm();
             std::lock_guard lock(found->lock);
             if(found->entries.size()<128 && name.size()<=128) found->entries[e.BluetoothAddress()]={name,rssi};

@@ -1,4 +1,5 @@
 const byId = id => document.getElementById(id)
+const inSidebar = document.documentElement?.hasAttribute?.('data-codex-sidebar') === true
 const main = byId('panel')
 const notice = byId('notice')
 const statusText = { connected: '在线', disconnected: '离线', stopped: '未起播', listening: '监听中', streaming: '推流中',
@@ -12,6 +13,9 @@ let latest, connected = false, previousProfile
 let selected, scannedGeneration, previousStage, shownFailure, scanRequest, submitPending, reconnectPending
 let localStreamBusy = false, deviceCtrlBusy = false, debugAccessBusy = false, savedWifiBusy = false
 let privacyBusy = false, controlSequence = 0, autoPublisher = ''
+let uvcHold
+const uvcStick = byId('uvc-joystick'), uvcSlot = byId('uvc-preset-slot')
+const uvcDirections = [['uvc-pan-minus',-1,0],['uvc-pan-plus',1,0],['uvc-tilt-minus',0,-1],['uvc-tilt-plus',0,1]]
 let savedWifiMeta = null, savedWifiHydrated = false, userEditedSsid = false, reconnectProfile = null
 let access = {}, lookupBlocked = false, switchBlocked = false
 const RATE_MIN = 5, RATE_MAX = 120, RATE_DEFAULT = 60
@@ -25,10 +29,13 @@ const trackOverlay = byId('track-overlay'), trackBoxLive = byId('track-box-live'
 const privacyToggle = byId('privacy-toggle')
 const privacyVeil = byId('privacy-veil'), privacyResumeBtn = byId('privacy-resume-btn')
 const gimbalBrake = byId('gimbal-brake'), cameraAdvanced = byId('camera-advanced')
+const presetSlot = byId('preset-slot'), presetLabel = byId('preset-label')
+let presetEditKey
 const presetPatrol = byId('preset-patrol'), cameraSyncBtn = byId('camera-sync-params')
 const btnAeLock = byId('btn-ae-lock'), btnShowcase = byId('btn-showcase')
 const joystickPad = byId('gimbal-joystick'), joystickThumb = byId('joystick-thumb'), joystickReadout = byId('joystick-readout')
 const bitrate = byId('stream-bitrate'), adaptiveTarget = byId('adaptive-target')
+const recoveryRow = byId('recovery-row'), autoRecover = byId('auto-recover')
 const reconnectBanner = byId('reconnect-banner'), quickReconnect = byId('quick-reconnect')
 const suggestedRate = { '480p':'1500', '720p':'3000', '1080p':'4000' }
 for (const option of bitrate.querySelectorAll('optgroup option')) adaptiveTarget.append(option.cloneNode(true))
@@ -43,7 +50,7 @@ bitrate.addEventListener('change', () => {
   permissions()
 })
 function setCtrlStatus(text, pin = true) {
-  const el = byId('device-ctrl-status')
+  const el = byId(latest?.view?.webcam ? 'webcam-status' : 'device-ctrl-status')
   if (!el) return
   el.textContent = text
   el.title = text
@@ -76,10 +83,16 @@ const publisherInput = byId('publisher'), publisherStatus = byId('publisher-stat
 const wifiSelect = byId('wifi-select'), wifiPrompt = wifiSelect.firstElementChild
 const wifiHint = byId('wifi-hint')
 const wifiPassword = byId('wifi-password'), useKeychain = byId('use-keychain-password')
+if (inSidebar) {
+  byId('connection-form').prepend(networkMode.parentElement)
+  byId('ssid').parentElement.after(wifiHint)
+  byId('wifi-save-warning').textContent = 'Wi-Fi 未保存，请通过系统授权重新读取。'
+  byId('legacy-wifi-note').textContent = '旧版凭据无法直接复用，请在独立本机控制台中更新。'
+}
 const rememberWifi = byId('remember-wifi'), clearSavedWifi = byId('clear-saved-wifi')
 const canLookupWifi = () => access.wifiLookup && !lookupBlocked
 const canSwitchWifi = () => access.wifiAutoSwitch && !switchBlocked
-const usingSavedWifi = () => access.wifiStore && !isApMode() && !useKeychain.checked && !!savedWifiMeta && !savedWifiMeta.legacy &&
+const usingSavedWifi = () => access.wifiStore && !isApMode() && !isUsbMode() && !isWebcamMode() && !useKeychain.checked && !!savedWifiMeta && !savedWifiMeta.legacy &&
   byId('ssid')?.value === savedWifiMeta.ssid && wifiPassword?.value === ''
 const diagDrawer = byId('diagnostics'), diagLog = byId('diagnostics-log'), diagCount = byId('diagnostics-count')
 const runtimeBadge = byId('runtime-badge'), diagStatus = byId('diagnostics-status')
@@ -90,12 +103,26 @@ const streamPort = byId('local-stream-port'), streamToggle = byId('local-stream-
 const streamUrls = byId('local-stream-urls'), streamStatus = byId('local-stream-status')
 let wifiLoaded = false, wifiPending = false, diagLoadedRevision = -1, diagPending = false, diagText = ''
 const isApMode = () => access.cameraAp && networkMode?.value === 'ap'
+const isUsbMode = () => access.usbRndis && networkMode?.value === 'usb_rndis'
+const isWebcamMode = () => access.usbWebcam && networkMode?.value === 'usb_webcam'
+const webcamTelemetry = byId('webcam-telemetry')
+webcamTelemetry.checked = false
+const wantsTelemetry = () => isWebcamMode() && access.webcamTelemetry && webcamTelemetry.checked
+let telemetryChoice
+function clearTelemetrySelection() {
+  telemetryChoice = selected = scannedGeneration = undefined
+  byId('candidates').replaceChildren()
+  byId('scan-result').hidden = true
+}
+let usbAddresses = new Set()
+const wiredSession = () => latest?.view?.networkMode === 'usb_rndis' && latest.view.sta === 'connected'
+const canPauseMedia = () => livePreviewSession() || wiredSession()
 
 const stages = {
-  idle: '准备连接', scanning: '正在扫描附近 Pocket 3…', keychain: '请在系统弹窗中授权读取 Wi-Fi 密码…',
-  'ap-prepare': '正在通过蓝牙读取 Pocket 3 热点信息…', 'wifi-switch': '正在将本机 Wi-Fi 切换至相机热点…',
+  idle: '准备连接', scanning: '正在扫描附近相机…', keychain: '请在系统弹窗中授权读取 Wi-Fi 密码…',
+  'ap-prepare': '正在通过蓝牙读取相机热点信息…', 'wifi-switch': '正在将本机 Wi-Fi 切换至相机热点…',
   connecting: '正在连接蓝牙…', arming: '正在启用 FFF4 通知通道…', 'pair-request': '正在唤醒相机并申请配对…',
-  entering: '正在进入直播模式…', starting: '正在发送起播指令…', pairing: '请在 Pocket 3 屏幕上点确认配对',
+  entering: '正在进入直播模式…', starting: '正在发送起播指令…', pairing: '请在相机屏幕上点确认配对',
   wifi: '正在写入热点凭据…', rtmp: '正在配置 RTMP…', waiting: '等待相机画面与 Mic 音频…',
   connected: '已连接', stopping: '正在断开…', error: '操作未确认，请检查机身状态',
 }
@@ -119,7 +146,7 @@ function showFailure(error, generation) {
 }
 
 function livePreviewSession() {
-  return latest?.view?.rtmp === 'streaming' && !latest.view.streamOutcome && latest.connection?.stage !== 'stopping'
+  return (latest?.view?.rtmp === 'streaming' || !!latest?.view?.webcam) && !latest.view.streamOutcome && latest.connection?.stage !== 'stopping'
 }
 function streamStatusText() {
   const {streamOutcome, directPreview, rtmp} = latest.view
@@ -128,7 +155,9 @@ function streamStatusText() {
   if (streamOutcome === 'unconfirmed') return directPreview ? '断开未确认' : '停播未确认'
   if (streamOutcome === 'interrupted') return '连接中断'
   if (streamOutcome === 'stopped') return directPreview ? '已断开直连' : '已停播'
-  if (rtmp === 'streaming' && latest.view.privacyPaused) return '隐私暂停中'
+  if (canPauseMedia() && latest.view.privacyPaused) return '隐私暂停中'
+  if (latest.view.webcam) return '实时取景'
+  if (wiredSession()) return '有线控制 · 无实时视频'
   return ''
 }
 
@@ -137,75 +166,171 @@ function wizardPermissions(connection) {
   const canConnectDuringScan = connection?.stage === 'scanning' && !!selected && scannedGeneration === connection?.scanGeneration
   const mayConfigure = connected && access.ready && (inactive(connection.stage) || canConnectDuringScan)
   const fieldsLocked = !mayConfigure || !!submitPending || !!reconnectPending
-  byId('scan').disabled = !connected || !access.ready || !inactive(connection.stage) || scanPending || !!submitPending || !!reconnectPending
-  byId('pair').disabled = fieldsLocked || !selected || scannedGeneration !== connection?.scanGeneration
+  if ((!access.cameraAp && networkMode.value === 'ap') || (!access.usbRndis && networkMode.value === 'usb_rndis') ||
+      (!access.usbWebcam && networkMode.value === 'usb_webcam')) networkMode.value = 'sta'
+  const webcam = isWebcamMode(), usb = isUsbMode() || webcam
+  const telemetry = wantsTelemetry()
+  byId('webcam-telemetry-row').hidden = !webcam || !access.webcamTelemetry
+  byId('webcam-telemetry-hint').hidden = !telemetry
+  byId('ble-selection').hidden = usb && !telemetry
+  byId('ble-selection-title').textContent = telemetry ? '确认同一台 Pocket 3' : '1. 选择相机'
+  if (inSidebar) main.dataset.webcamSetup = String(webcam && !latest?.interactive && !latest?.view?.webcam)
+  byId('webcam-fields').hidden = !webcam
+  byId('local-address-field').hidden = webcam
+  byId('usb-refresh-row').hidden = !access.local || webcam
+  byId('usb-refresh').disabled = fieldsLocked
+  byId('usb-mode-hint').hidden = !isUsbMode()
+  byId('network-title').textContent = usb ? 'USB 有线连接' : '2. 网络与画质'
+  for (const id of ['stream-quality','advanced-connect','delay-hint']) byId(id).hidden = usb
+  byId('auto-recover-row').hidden = usb || !access.local || typeof latest?.autoRecover !== 'boolean'
+  byId('scan').disabled = (usb && !telemetry) || !connected || !access.ready || !inactive(connection.stage) || scanPending || !!submitPending || !!reconnectPending
+  const telemetryReady = telemetryChoice && telemetryChoice === selected && scannedGeneration === connection?.scanGeneration
+  byId('pair').disabled = fieldsLocked || (webcam ? !!telemetry && !telemetryReady : usb ? !usbAddresses.has(byId('local-address').value.trim()) :
+    !selected || scannedGeneration !== connection?.scanGeneration)
+  byId('pair').textContent = webcam ? '开启 USB 实时取景' : usb ? '连接 USB 相机' : isApMode() ? '连接相机热点' : '配对并起播'
+  byId('pair').setAttribute('aria-describedby',webcam ? 'webcam-hint' : usb ? 'usb-mode-hint' : isApMode() ? 'ap-mode-hint' : 'iphone-hotspot-hint')
   if (quickReconnect) {
-    const showQuick = access.local && access.wifiStore && !!reconnectProfile
+    const showQuick = !usb && access.local && access.wifiStore && !!reconnectProfile
     quickReconnect.hidden = !showQuick
     quickReconnect.disabled = !showQuick || !connected || !access.ready || !inactive(connection.stage) || scanPending || !!submitPending || !!reconnectPending
   }
   for (const field of wizard.querySelectorAll('input,select')) field.disabled = fieldsLocked
-  networkMode.disabled = fieldsLocked || !access.cameraAp
-  if (!access.cameraAp) networkMode.value = 'sta'
+  webcamTelemetry.disabled = fieldsLocked || !webcam || !access.webcamTelemetry
+  networkMode.disabled = fieldsLocked || (!access.cameraAp && !access.usbRndis && !access.usbWebcam)
+  if (!access.cameraAp && !access.usbRndis && !access.usbWebcam) networkMode.value = 'sta'
   autoSwitchWifi.disabled = fieldsLocked || !canSwitchWifi()
   if (!canSwitchWifi()) autoSwitchWifi.checked = false
   wifiSelect.disabled = fieldsLocked || !access.wifiPicker
   if (!access.wifiStore) rememberWifi.checked = false
-  const ap = isApMode()
+  const ap = isApMode(), direct = ap || usb
   const apAuto = ap && !!autoSwitchWifi?.checked
-  if (staWifiFields) staWifiFields.hidden = ap
+  if (staWifiFields) staWifiFields.hidden = direct
   if (apModeFields) apModeFields.hidden = !ap
   const ssidField = byId('ssid')
   if (ssidField) {
-    if (ap) ssidField.removeAttribute('required')
+    if (direct) ssidField.removeAttribute('required')
     else ssidField.setAttribute('required', '')
   }
   const localAddrField = byId('local-address')
   if (localAddrField) {
-    if (apAuto) {
+    if (apAuto || webcam) {
       localAddrField.removeAttribute('required')
       localAddrField.disabled = true
       localAddrField.placeholder = '切换相机热点后自动获取 192.168.2.x'
     } else {
       localAddrField.setAttribute('required', '')
-      localAddrField.placeholder = '选择或输入私有 IPv4'
+      localAddrField.placeholder = usb ? '选择本机 192.168.42.x 网卡' : '选择或输入私有 IPv4'
     }
   }
   const controlRouteField = byId('control-route')
-  if (controlRouteField && ap) {
+  if (controlRouteField && direct) {
     controlRouteField.value = 'sta'
     controlRouteField.disabled = true
   }
-  const adaptive = !ap && bitrate.value === 'auto'
-  bitrate.disabled = fieldsLocked || ap
-  byId('stream-fps').disabled = fieldsLocked || ap
+  const adaptive = !direct && bitrate.value === 'auto'
+  bitrate.disabled = fieldsLocked || direct
+  byId('stream-fps').disabled = fieldsLocked || direct
   byId('adaptive-target-field').hidden = !adaptive
   adaptiveTarget.disabled = fieldsLocked || !adaptive
   const copy2SdEl = byId('stream-copy2sd')
-  if (copy2SdEl) { if (ap) copy2SdEl.checked = false; copy2SdEl.disabled = fieldsLocked || ap }
-  if (ap || !canLookupWifi()) useKeychain.checked = false
-  if (ap) wifiPassword.value = ''
-  useKeychain.disabled = fieldsLocked || ap || !canLookupWifi()
-  rememberWifi.disabled = fieldsLocked || ap || !access.wifiStore || savedWifiBusy || savedWifiMeta?.legacy === true
-  clearSavedWifi.disabled = !connected || !access.wifiStore || (fieldsLocked && connection?.stage !== 'connected') || ap || savedWifiBusy || !savedWifiMeta
-  wifiPassword.disabled = fieldsLocked || ap || useKeychain.checked
+  if (copy2SdEl) { if (direct) copy2SdEl.checked = false; copy2SdEl.disabled = fieldsLocked || direct }
+  if (direct || !canLookupWifi()) useKeychain.checked = false
+  if (direct) wifiPassword.value = ''
+  useKeychain.disabled = fieldsLocked || direct || !canLookupWifi()
+  rememberWifi.disabled = fieldsLocked || direct || !access.wifiStore || savedWifiBusy || savedWifiMeta?.legacy === true
+  clearSavedWifi.disabled = !connected || !access.wifiStore || (fieldsLocked && connection?.stage !== 'connected') || direct || savedWifiBusy || !savedWifiMeta
+  wifiPassword.disabled = inSidebar || fieldsLocked || direct || useKeychain.checked
   wifiPassword.placeholder = useKeychain.checked
     ? '起播时向系统申请读取密码'
     : usingSavedWifi()
       ? (savedWifiMeta.hasPassword ? '已保存，留空使用原密码' : '已保存开放网络（留空直接使用）')
       : ''
   if (useKeychain.checked) wifiPassword.value = ''
+  byId('maximum-delay').disabled = fieldsLocked || usb
+  byId('require-new-pairing').disabled = fieldsLocked || usb
+  publisherInput.disabled = fieldsLocked || usb
   const stopButton = byId('stream-stop')
   stopButton.disabled = !access.ready || ['idle', 'stopping'].includes(connection.stage)
-  const direct = latest?.view?.directPreview
+  const directSession = latest?.view?.directPreview || (inSidebar && usb && inactive(connection?.stage))
   const cancelling = connection && !inactive(connection.stage) && !['connected','stopping'].includes(connection.stage)
   const stage = connection?.stage
   stopButton.textContent = stage === 'scanning' ? '取消扫描' : cancelling ? '取消连接'
     : stage === 'error' ? '清理连接'
     : stage === 'stopping' || (stage === 'idle' && latest?.view?.streamOutcome) ? streamStatusText()
-    : direct ? '断开直连' : '停止直播'
+    : directSession ? '断开直连' : '停止直播'
   stopButton.title = stopButton.textContent === '停止直播' ? '正常停止相机推流并断开连接' : stopButton.textContent
-  byId('emergency-label').textContent = direct || cancelling ? '紧急断开' : '紧急停播'
+  byId('emergency-label').textContent = directSession || cancelling ? '紧急断开' : '紧急停播'
+}
+
+function uvcEnabled() {
+  return connected && access.usbWebcam && latest?.interactive && latest.view.webcam &&
+    latest.connection?.stage === 'connected' && !latest.view.privacyPaused && !privacyBusy &&
+    livePreviewSession() && !pageHidden && !document.hidden
+}
+
+function renderWebcamTelemetry() {
+  const status = byId('webcam-telemetry-status')
+  const data = access.webcamTelemetry && uvcEnabled() && latest.view.webcamTelemetry
+  const parts = []
+  if (data) {
+    const labels = {waiting:'等待读数',live:'已连接',lost:'连接已中断',mismatch:'姿态不匹配，请刷新 USB 读数并核对选机'}
+    if (!latest.view.webcamState?.position && data.state === 'waiting')
+      labels.waiting = '等待读数，请刷新 USB 位置'
+    parts.push('蓝牙只读遥测', labels[data.state] || '状态未知')
+    if (data.state === 'live') {
+      for (const [key,label] of [['yawDeg','航向'],['pitchDeg','俯仰'],['rollDeg','横滚']]) {
+        if (Number.isFinite(data[key])) parts.push(label + ' ' + data[key].toFixed(1) + '°')
+      }
+      if (Number.isFinite(data.batteryPercent)) parts.push('电量 ' + data.batteryPercent + '%')
+      if (data.charging === true) parts.push('充电中')
+    }
+    parts.push('独立读数，不能确认 USB 动作')
+  }
+  const text = parts.join(' · ')
+  if (status.textContent === text && status.hidden === !text) return
+  status.textContent = text
+  status.hidden = !text
+  status.dataset.warning = String(data?.state === 'lost' || data?.state === 'mismatch')
+}
+
+function renderWebcam(webcam) {
+  renderWebcamTelemetry()
+  const enabled = uvcEnabled()
+  const readback = access.usbWebcam && webcam?.readback === true && webcam.controls.length > 0
+  const steering = readback && webcam.controls.includes('panTilt')
+  if (uvcHold && (!enabled || !steering || uvcHold.epoch !== latest.epoch ||
+      uvcHold.generation !== latest.previewGeneration)) endUvcHold()
+  const locked = !enabled || deviceCtrlBusy || !!uvcHold
+  for (const axis of ['panTilt','roll','zoom']) {
+    const allowed = access.usbWebcam && webcam?.controls.includes(axis)
+    byId('uvc-'+axis).hidden = !allowed
+    byId('set-'+axis).disabled = !allowed || locked
+  }
+  byId('uvc-zoom-reset').disabled = locked || !webcam?.controls.includes('zoom')
+  byId('uvc-readback').hidden = !readback
+  byId('uvc-read').disabled = !readback || locked
+  byId('uvc-steering').hidden = !steering
+  for (const [id] of uvcDirections) {
+    const button = byId(id)
+    // The held button must keep its pointer capture until release.
+    button.disabled = !steering || (locked && uvcHold?.target !== button)
+  }
+  uvcStick.dataset.disabled = String(!steering || (locked && uvcHold?.target !== uvcStick))
+  byId('uvc-center').disabled = byId('uvc-step-size').disabled = uvcSlot.disabled = !steering || locked
+  const state = enabled && readback ? latest.view.webcamState : undefined
+  const pose = state?.presets?.[uvcSlot.value]
+  byId('uvc-preset-save').disabled = !steering || locked
+  byId('uvc-preset-goto').disabled = byId('uvc-preset-clear').disabled = !steering || locked || !pose
+  const saved = pose ? `水平 ${pose.pan}° · 俯仰 ${pose.tilt}°` : '空'
+  byId('uvc-preset-info').textContent = steering && enabled ? `${uvcSlot.value} · ${saved} · 断开后清除` : ''
+  const pos = state?.position
+  const values = []
+  for (const [key,label] of [['pan','水平'],['tilt','俯仰'],['roll','横滚']]) {
+    if (Number.isFinite(pos?.[key])) values.push(label + ' ' + Number(pos[key].toFixed(2)) + '°')
+  }
+  if (Number.isFinite(pos?.zoom)) values.push('变焦 ' + (pos.zoom / 100).toFixed(2) + '×')
+  const time = Number.isFinite(pos?.atMs) ? ' ' + new Date(pos.atMs).toTimeString().slice(0,8) : ''
+  byId('uvc-position').textContent = values.length ? '上次读取' + time + ' · ' + values.join(' · ') : '尚无读数'
 }
 
 function controlPermissions() {
@@ -213,32 +338,60 @@ function controlPermissions() {
   if (streamPort) streamPort.disabled = !connected || !access.local || !latest?.localStream || localStreamBusy || latest.localStream.enabled === true
   if (debugAccessToggle) debugAccessToggle.disabled = !connected || !access.debugAccess || !latest?.debugAccess || debugAccessBusy
   const canInterrupt = connected && !!latest?.interactive
-  const canDevCtrl = canInterrupt && !deviceCtrlBusy
+  const webcam = latest?.view?.webcam
+  const canDevCtrl = canInterrupt && !deviceCtrlBusy && !webcam
+  byId('video-link').textContent = webcam ? 'USB' : 'RTMP'
+  byId('duml-block').hidden = byId('camera-controls').hidden = !!webcam
+  byId('webcam-block').hidden = !webcam
+  if (webcam) {
+    const audio = webcam.audio ? '机身麦' : '无声'
+    const help = webcam.controls.includes('roll')
+      ? '输入绝对目标值。横滚可能改变俯仰，请核对画面。'
+      : webcam.controls.length ? '输入绝对目标值，实际位置请核对画面。' : '当前仅可取景。'
+    byId('webcam-summary').textContent = `${webcam.width} × ${webcam.height} · ${webcam.fps} fps · ${audio}。${help}`
+  }
+  renderWebcam(webcam)
   const savedPresets = new Set(latest?.telemetry?.device?.presets || [])
+  const poses = latest?.telemetry?.device?.presetPoses || {}
+  const selectedPose = poses[presetSlot?.value]
+  const editKey = JSON.stringify([latest?.epoch, presetSlot?.value, selectedPose])
+  if (presetSlot && presetLabel) {
+    presetSlot.disabled = presetLabel.disabled = !canDevCtrl
+    if (presetEditKey !== editKey) {
+      presetEditKey = editKey
+      presetLabel.value = selectedPose?.label || ''
+    }
+  }
   for (const el of document.querySelectorAll('button[data-dev-scope], button[data-preset-action], #camera-controls button, #camera-controls select, #ctrl-follow-speed') || []) {
     if (el.dataset?.presetAction === 'goto') {
-      const has = savedPresets.has(el.dataset.presetSlot)
+      const slot = el.dataset.presetSlot
+      const has = savedPresets.has(slot)
+      const label = poses[slot]?.label
+      el.textContent = slot + ' · ' + (has ? label || '回到机位' : '空')
+      el.title = has ? '转到机位 ' + slot + (label ? ' · ' + label : '') : '机位 ' + slot + ' 尚未保存'
       el.disabled = !canDevCtrl || !has
       el.classList?.toggle('saved', has)
+    } else if (el.dataset?.presetAction === 'clear') {
+      el.disabled = !canDevCtrl || !savedPresets.has(presetSlot?.value)
     } else {
       el.disabled = !canDevCtrl
     }
   }
-  if (gimbalBrake) gimbalBrake.disabled = !canInterrupt
+  if (gimbalBrake) gimbalBrake.disabled = !canInterrupt || !!webcam
   if (presetPatrol) presetPatrol.disabled = !canDevCtrl || savedPresets.size < 2
   if (cameraSyncBtn) cameraSyncBtn.disabled = !canDevCtrl
   if (btnShowcase) btnShowcase.disabled = !canDevCtrl
   if (btnAeLock) btnAeLock.disabled = !canDevCtrl
   if (byId('ctrl-follow-speed')) byId('ctrl-follow-speed').disabled = !canDevCtrl
-  if (joystickPad?.dataset) joystickPad.dataset.disabled = String(!connected || !latest?.interactive)
-  const canPause = canInterrupt && livePreviewSession() && !privacyBusy
-  const paused = livePreviewSession() && latest.view.privacyPaused === true
-  const canResume = canPause && latest?.audience !== 'debug'
+  if (joystickPad?.dataset) joystickPad.dataset.disabled = String(!connected || !latest?.interactive || !!webcam)
+  const canPause = canInterrupt && canPauseMedia() && !privacyBusy
+  const paused = canPauseMedia() && latest.view.privacyPaused === true
+  const canResume = canPause && latest?.audience !== 'debug' && (!webcam || access.local)
   if (privacyToggle) {
     privacyToggle.disabled = paused ? !canResume : !canPause
     privacyToggle.setAttribute('aria-pressed', String(paused))
-    privacyToggle.textContent = paused ? '恢复音视频' : '隐私暂停'
-    privacyToggle.title = paused ? '恢复向 DSH、AI 和本机流提供画面与声音' : '暂停共享画面与声音，保持连接，不影响机身录卡'
+    privacyToggle.textContent = paused ? (wiredSession() ? '恢复媒体读取' : '恢复音视频') : '隐私暂停'
+    privacyToggle.title = wiredSession() ? '暂停或恢复相机媒体读取，保持有线控制' : paused ? '恢复向 DSH、AI 和本机流提供画面与声音' : '暂停共享画面与声音，保持连接，不影响机身录卡'
   }
   if (privacyResumeBtn) privacyResumeBtn.disabled = !canResume
   const rateBar = byId('gimbal-speed-bar')
@@ -251,7 +404,8 @@ function controlPermissions() {
 }
 
 function trackingPermissions(paused) {
-  const canTrack = connected && !!latest?.interactive && livePreviewSession() && !paused && !!latest.hasPreview && latest.view.previewVisible !== false && !deviceCtrlBusy
+  if (trackToggle) trackToggle.hidden = !!latest?.view?.webcam
+  const canTrack = !latest?.view?.webcam && connected && !!latest?.interactive && livePreviewSession() && !paused && !!latest.hasPreview && latest.view.previewVisible !== false && !deviceCtrlBusy
   if (!canTrack && trackArmed) {
     trackArmed = false
     trackDrag = null
@@ -273,7 +427,7 @@ function trackingPermissions(paused) {
 function permissions() {
   for (const button of document.querySelectorAll('[data-action]')) {
     const localView = button.dataset.action === 'togglePreview'
-    button.disabled = !latest || (button.dataset.action === 'emergencyStop'
+    button.disabled = !latest || (wiredSession() && (localView || button.dataset.action === 'startWatch')) || (button.dataset.action === 'emergencyStop'
       ? !(latest.interactive || latest.connection?.available && latest.connection.stage !== 'idle')
       : !connected || !localView && !latest.interactive)
   }
@@ -441,8 +595,8 @@ let loading, previewStreamJob, streamRetryTimer, streamFailures = 0, activeObjec
 let requested = -1, previewEpoch = -1, previewGeneration = -1, pageHidden = false
 let useObjectUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' &&
   typeof URL.revokeObjectURL === 'function' && typeof AbortController === 'function'
-let previewStreamUnsupported = false
-let usePreviewStream = useObjectUrl && typeof TextDecoder === 'function'
+let previewStreamUnsupported = inSidebar
+let usePreviewStream = !previewStreamUnsupported && useObjectUrl && typeof TextDecoder === 'function'
 const streamHeaderDecoder = typeof TextDecoder === 'function' ? new TextDecoder('ascii') : null
 
 function revokeActiveUrl() {
@@ -714,7 +868,7 @@ async function runPreviewStream(job, path) {
 }
 
 function refreshPreview() {
-  const paused = livePreviewSession() && latest.view.privacyPaused === true
+  const paused = canPauseMedia() && latest.view.privacyPaused === true
   const hideVeil = !paused || !latest.view.previewVisible
   if (privacyVeil && privacyVeil.hidden !== hideVeil) privacyVeil.hidden = hideVeil
   const available = connected && !pageHidden && !document.hidden && !previewFrame.hidden && livePreviewSession() &&
@@ -745,6 +899,11 @@ function refreshPreview() {
     return
   }
   if (loading || requested >= latest.previewVersion) return
+  if (inSidebar && !useObjectUrl) {
+    previewMessage.hidden = false
+    previewMessage.textContent = '当前侧栏无法显示本地预览。'
+    return
+  }
   requested = latest.previewVersion
   const path = 'api/preview?v=' + requested
   const job = loading = {}
@@ -790,13 +949,23 @@ function render(state, force = false) {
   if (latest && state.revision < latest.revision) return
   const previous = latest
   latest = state
+  if (previous?.epoch !== state.epoch && (previous?.view.webcam || state.view.webcam)) {
+    const status = byId('webcam-status')
+    status.textContent = status.title = ''
+    status.dataset.pinned = '0'
+    for (const name of ['pan','tilt','roll-value','zoom-value']) byId('uvc-'+name).value = ''
+    uvcSlot.value = 'A'
+    byId('uvc-step-size').value = '2'
+  }
   const { revision, previewVersion, telemetry, diagnostics, ...panel } = state
+  if (panel.view.webcamTelemetry) panel.view = {...panel.view,webcamTelemetry:undefined}
   // Attitude, current and voltage can change every frame. They must not make
   // the controls look dirty while the operator is dragging or editing a field.
   const { tracking, yawRelativeDeg, currentMa, voltageMv, limitAxes, softLimitAxes, sdTotalMb, sdPresent, ...device } = telemetry.device ?? {}
   const controls = JSON.stringify([panel, device, tracking?.active, connected, deviceCtrlBusy, rateDragging])
   renderReadings(telemetry, force ? undefined : previous?.telemetry)
   if (!force && controls === renderedControls) {
+    renderWebcamTelemetry()
     if (previewVersion !== previous.previewVersion) refreshPreview()
     if (tracking?.active && ['centerX', 'centerY', 'width', 'height'].some(key =>
       tracking[key] !== previous.telemetry.device?.tracking?.[key])) renderTrackingOverlay()
@@ -824,7 +993,7 @@ function render(state, force = false) {
       : ''
   }
   const view = state.view
-  const paused = livePreviewSession() && view.privacyPaused === true
+  const paused = canPauseMedia() && view.privacyPaused === true
   main.dataset.collapsed = String(!view.previewVisible)
   main.dataset.privacyPaused = String(paused)
   byId('collapse').textContent = view.previewVisible ? '收起' : '展开'
@@ -842,7 +1011,7 @@ function render(state, force = false) {
     else if (key === 'model') pill.dataset.state = val === 'available' || val === 'image' ? 'ok' : val === 'unavailable' ? 'warn' : 'off'
     else pill.dataset.state = val === 'connected' ? 'ok' : 'off'
   }
-  if (latest.interactive && view.profile !== previousProfile && byId('resolution').value !== view.profile) {
+  if (!wiredSession() && !view.webcam && latest.interactive && view.profile !== previousProfile && byId('resolution').value !== view.profile) {
     byId('resolution').value = view.profile
     selectQuality(view.profile)
   }
@@ -852,35 +1021,52 @@ function render(state, force = false) {
   permissions()
 }
 
-function renderCandidateList(candidates, scanGen, stillScanning = false) {
+function modelLabel(profile) {
+  return profile ? profile.displayName + (profile.verified ? '' : ' · 实验性，待实机验证') : ''
+}
+function renderCandidateList(candidates, scanGen, stillScanning = false, profiles = {}) {
   const group = byId('candidates')
   if (!group) return
+  const telemetry = wantsTelemetry()
+  if (isWebcamMode() && !telemetry) return
+  if (telemetry) {
+    candidates = candidates.filter(({id})=>profiles[id]?.id==='pocket3' && profiles[id]?.verified===true)
+    if (scanGen !== scannedGeneration || !candidates.some(c=>c.id === telemetryChoice)) telemetryChoice = undefined
+    selected = telemetryChoice
+  } else if (!candidates.some(c => c.id === selected)) selected = candidates.length === 1 ? candidates[0].id : undefined
   scannedGeneration = scanGen
-  if (!selected && candidates.length === 1) selected = candidates[0].id
-  else if (selected && !candidates.some(c => c.id === selected)) selected = candidates.length === 1 ? candidates[0].id : undefined
   group.replaceChildren()
   for (const { name, id, rssi } of candidates) {
     const label = document.createElement('label'), radio = document.createElement('input')
     const title = document.createElement('strong'), description = document.createElement('small')
     label.className = 'candidate'; radio.type = 'radio'; radio.name = 'camera-choice'
     radio.checked = selected === id
-    radio.addEventListener('change', () => { if (radio.checked) { selected = id; permissions() } })
-    title.textContent = name || 'Pocket 3'
-    description.textContent = rssi === null ? id : rssi + ' dBm · ' + id
+    radio.addEventListener('change', () => {
+      if (!radio.checked || scanGen !== scannedGeneration || !!telemetry !== !!wantsTelemetry()) return
+      selected = id
+      if (telemetry) telemetryChoice = id
+      permissions()
+    })
+    title.textContent = name || 'Pocket'
+    description.textContent = [modelLabel(profiles[id]), rssi === null ? '' : rssi + ' dBm', id].filter(Boolean).join(' · ')
     label.append(radio, title, description); group.append(label)
   }
   const statusEl = byId('scan-result')
   if (!statusEl) return
-  if (stillScanning) {
+  if (telemetry) {
+    statusEl.hidden = false
+    statusEl.textContent = candidates.length ? '请确认所选设备与 USB 相机为同一台。'
+      : stillScanning ? '正在扫描 Pocket 3…' : '未发现 Pocket 3，可关闭蓝牙遥测继续 USB 取景。'
+  } else if (stillScanning) {
     statusEl.hidden = false
     statusEl.textContent = candidates.length
-      ? `已发现 ${candidates.length} 台 Pocket 3，可直接配对起播`
+      ? `已发现 ${candidates.length} 台候选相机，请确认设备后配对`
       : '正在扫描…'
   } else {
     statusEl.hidden = false
     statusEl.textContent = candidates.length
-      ? (candidates.length === 1 ? '已选中 Pocket 3' : '请选择要连接的相机')
-      : '未发现相机，请确认 Pocket 3 已开机并靠近本机'
+      ? (candidates.length === 1 ? '已选中候选相机' : '请选择要连接的相机')
+      : '未发现相机，请确认相机已开机并靠近本机'
   }
 }
 
@@ -940,9 +1126,15 @@ function renderWifiHelp(currentHidden = false) {
   byId('wifi-lookup-row').hidden = !canLookupWifi()
   byId('auto-switch-row').hidden = !canSwitchWifi()
   byId('ap-mode-hint').textContent = (canSwitchWifi()
-    ? '若未授权自动切换或切换失败，请手动连接 Pocket 3 热点。'
-    : '请先在宿主设备的系统设置中手动连接 Pocket 3 热点，再返回面板配对。') +
+    ? '若未授权自动切换或切换失败，请手动连接相机热点。'
+    : '请先在宿主设备的系统设置中手动连接相机热点，再返回面板配对。') +
     '直连相机可预览画面和控制云台，无 Mic 音频。'
+  if (inSidebar) {
+    wifiHint.textContent = (access.wifiPicker ? '点「已知 Wi-Fi」加载本机记录。' : '') + (canLookupWifi()
+      ? '加密网络可使用已保存的密码，或勾选下方的系统授权。'
+      : '手动输入密码请使用独立本机控制台。')
+    return
+  }
   wifiHint.textContent = latest.audience === 'paired'
     ? '配对面板仅支持手动输入 Wi-Fi 名称和密码，不会读取宿主保存的网络。'
     : [
@@ -964,7 +1156,8 @@ function updateAccess(state) {
   const local = ready && state.audience === 'main'
   const cameraAp = ready && caps.cameraAp === true
   const next = {
-    ready, local, cameraAp,
+    ready, local, cameraAp, usbRndis:local && caps.usbRndis === true, usbWebcam:local && caps.usbWebcam === true,
+    webcamTelemetry:local && caps.usbWebcam === true && caps.webcamTelemetry === true,
     wifiAutoSwitch: local && cameraAp && caps.wifiAutoSwitch === true,
     wifiPicker: local && caps.wifiPicker === true,
     wifiLookup: local && caps.wifiLookup === true,
@@ -979,16 +1172,22 @@ function updateAccess(state) {
   } else if (!next.wifiStore && !userEditedSsid && byId('ssid').value === savedWifiMeta?.ssid) {
     byId('ssid').value = ''
   }
+  if (!next.webcamTelemetry && webcamTelemetry.checked) {
+    webcamTelemetry.checked = false
+    clearTelemetrySelection()
+  }
   access = next
   lookupBlocked = switchBlocked = wifiLoaded = wifiPending = false
   savedWifiHydrated = false
   wifiSelect.replaceChildren(...(wifiPrompt ? [wifiPrompt] : []))
   wifiSelect.value = ''
   byId('wifi-security-warning').hidden = true
+  byId('webcam-option').hidden = byId('webcam-option').disabled = !access.usbWebcam
+  byId('usb-mode-option').hidden = byId('usb-mode-option').disabled = !access.usbRndis
   byId('ap-mode-option').hidden = byId('ap-mode-option').disabled = !cameraAp
   renderWifiHelp()
   if (ready) void loadInterfaces()
-  if (access.wifiPicker) void loadWifiNetworks()
+  if (access.wifiPicker && !inSidebar) void loadWifiNetworks()
 }
 
 function renderRelease(state) {
@@ -1083,6 +1282,10 @@ function renderReadings({dbfs, attitude, device}, previous) {
 
 function renderConnection(state) {
   const { stage, generation, scanGeneration, error, candidates: liveCandidates } = state.connection
+  if (webcamTelemetry.checked && stage !== previousStage && ['connected','stopping','error'].includes(stage)) {
+    webcamTelemetry.checked = false
+    clearTelemetrySelection()
+  }
   if (scanRequest && generation > scanRequest.generation && (inactive(stage) || stage === 'connecting')) scanRequest.waiting = false
   if (scannedGeneration !== undefined && scanGeneration > scannedGeneration) {
     selected = undefined; scannedGeneration = undefined
@@ -1091,7 +1294,7 @@ function renderConnection(state) {
     if (sr) { sr.hidden = false; sr.textContent = '扫描已更新，请重新选择相机。' }
   }
   if (stage === 'scanning' && Array.isArray(liveCandidates) && liveCandidates.length) {
-    renderCandidateList(liveCandidates, scanGeneration, true)
+    renderCandidateList(liveCandidates, scanGeneration, true, state.connection.candidateProfiles)
   }
   // SSE can confirm completion even when the original POST response was lost.
   if (submitPending && generation > submitPending.generation && (inactive(stage) || stage === 'connected')) submitPending = false
@@ -1115,7 +1318,9 @@ function renderConnection(state) {
   }
   if (setupRequired) byId('connection-progress').textContent = '硬件桥未就绪'
   else if (error) showFailure(error, generation)
-  else if (!shownFailure) byId('connection-progress').textContent = stages[stage] || stages.error
+  else if (!shownFailure) byId('connection-progress').textContent = wiredSession() ? 'USB 有线控制已连接'
+    : isWebcamMode() && ['connecting','starting','waiting'].includes(stage) ? '正在等待 USB 相机送出所选媒体…'
+    : isUsbMode() && ['connecting','starting'].includes(stage) ? '正在验证有线相机…' : stages[stage] || stages.error
   if (stage !== previousStage) {
     if (stage === 'connected') { wizard.open = false; wifiPassword.value = '' }
     else if (inactive(stage) || stage === 'pairing') wizard.open = true
@@ -1124,6 +1329,20 @@ function renderConnection(state) {
   renderLocalStream(state.localStream, access.local)
   renderSavedWifi(state.savedWifi)
   reconnectProfile = access.local && access.wifiStore && state.reconnectProfile ? state.reconnectProfile : null
+  const model = modelLabel(state.connection.deviceProfile)
+  byId('device-model').hidden = !model
+  byId('device-model').textContent = model
+  const canRecover = access.local && typeof state.autoRecover === 'boolean'
+  byId('auto-recover-row').hidden = !canRecover
+  autoRecover.checked = canRecover && state.autoRecover
+  autoRecover.disabled = !connected || !canRecover
+  const recovery = access.local && state.recovery
+  recoveryRow.hidden = !recovery
+  if (recovery) {
+    const phase = recovery.stage === 'sta_control' ? '恢复云台控制，视频继续接收' : '重连已保存的相机'
+    const pending = recovery.nextRetryAtMs ? '等待重试' : '正在尝试'
+    byId('recovery-progress').textContent = phase + ' · ' + pending + ' ' + recovery.attempt + '/' + recovery.maxAttempts
+  }
   if (reconnectBanner) {
     const noticeText = access.local && typeof state.reconnectNotice === 'string' ? state.reconnectNotice : ''
     reconnectBanner.hidden = !noticeText
@@ -1154,7 +1373,7 @@ function renderConnection(state) {
       if (hasPct) parts.push(charging ? `充电中 (${dev.batteryPercent}%)` : `电池供电 (${dev.batteryPercent}%)`)
       if (typeof dev?.voltageMv === 'number') parts.push((dev.voltageMv / 1000).toFixed(2) + ' V')
       if (typeof dev?.currentMa === 'number') parts.push((dev.currentMa > 0 ? '+' : '') + dev.currentMa + ' mA')
-      batChip.title = parts.length ? 'Pocket 3 电池：' + parts.join(' · ') : 'Pocket 3 当前电池剩余电量与充电状态（≤15% 且未充电时标红提醒）'
+      batChip.title = parts.length ? '相机电池：' + parts.join(' · ') : '相机当前电池剩余电量与充电状态（≤15% 且未充电时标红提醒）'
     }
   }
   if (tempEl) {
@@ -1182,7 +1401,7 @@ function renderConnection(state) {
     if (hasSd) sdFreeEl.textContent = (dev.sdFreeMb / 1024).toFixed(1) + 'G'
   }
   if (!deviceCtrlBusy) renderParameters(dev?.cameraParams ?? {})
-  const ctrlStatus = byId('device-ctrl-status')
+  const ctrlStatus = byId(latest?.view?.webcam ? 'webcam-status' : 'device-ctrl-status')
   if (ctrlStatus && !deviceCtrlBusy && ctrlStatus.dataset?.pinned !== '1') {
     setCtrlStatus(latest?.interactive ? '已就绪' : '待连接', false)
   }
@@ -1339,6 +1558,7 @@ function renderSavedWifi(meta) {
   status.hidden = !access.wifiStore || savedWifiMeta?.legacy === true
   status.textContent = status.hidden
     ? ''
+    : inSidebar ? '仅在本机保存最近一次使用的网络。'
     : '仅保留最近一次使用的网络信息。\n更新插件后，系统可能会重新请求密码授权。输入密码并点击「始终允许」，或者清除现存 Wi-Fi 密码并重新输入即可。'
   if (byId('legacy-wifi-note')) byId('legacy-wifi-note').hidden = !savedWifiMeta?.legacy
   if (savedWifiMeta?.legacy) {
@@ -1502,13 +1722,16 @@ byId('clear-diagnostics')?.addEventListener('click', async () => {
 })
 
 async function loadInterfaces() {
-  if (!access.ready) return
+  if (!access.ready || isWebcamMode()) return
   const owner = access
   try {
     const reply = await fetch('api/interfaces', { cache: 'no-store' })
     if (!reply.ok) throw Error()
-    const rows = await reply.json()
-    if (access !== owner) return
+    const all = await reply.json()
+    if (access !== owner || isWebcamMode()) return
+    const wired = all.filter(r => r.usbRndis === true)
+    usbAddresses = new Set(wired.map(row => row.address))
+    const rows = isUsbMode() ? wired : all
     const list = byId('private-interfaces')
     list.replaceChildren()
     for (const { name, address } of rows) {
@@ -1517,7 +1740,8 @@ async function loadInterfaces() {
     }
     const localInput = byId('local-address')
     if (rows.length && (!localInput.value || !rows.some(r => r.address === localInput.value))) localInput.value = rows[0].address
-    if (!rows.length && !shownFailure) wizardNotice.textContent = '未找到私有 IPv4，请输入本机接收地址。'
+    if (!rows.length && !shownFailure) wizardNotice.textContent = isUsbMode() ? '请检查接线和相机文件传输模式。' : '未找到私有 IPv4，请输入本机接收地址。'
+    permissions()
   } catch { if (access === owner && !shownFailure) wizardNotice.textContent = '网卡列表暂不可用，请输入本机接收地址。' }
 }
 
@@ -1559,16 +1783,25 @@ wifiSelect.addEventListener('change', () => {
     userEditedSsid = true
     byId('ssid').value = name
     permissions()
-    if (!useKeychain.checked && !usingSavedWifi()) wifiPassword.focus()
+    if (!inSidebar && !useKeychain.checked && !usingSavedWifi()) wifiPassword.focus()
   } else byId('ssid').focus()
 })
 byId('ssid').addEventListener('input', () => { userEditedSsid = true; wifiSelect.value = ''; permissions() })
 wifiPassword.addEventListener('input', permissions)
 useKeychain.addEventListener('change', permissions)
 rememberWifi?.addEventListener('change', permissions)
+byId('usb-refresh').addEventListener('click', () => { void loadInterfaces() })
+byId('local-address').addEventListener('input', permissions)
 networkMode?.addEventListener('change', () => {
+  if (webcamTelemetry.checked || isWebcamMode()) clearTelemetrySelection()
+  webcamTelemetry.checked = false
+  if (isWebcamMode() && !shownFailure) wizardNotice.textContent = ''
   permissions()
   void loadInterfaces()
+})
+webcamTelemetry.addEventListener('change', () => {
+  clearTelemetrySelection()
+  permissions()
 })
 autoSwitchWifi?.addEventListener('change', permissions)
 
@@ -1605,8 +1838,8 @@ async function readFailure(reply) {
 byId('scan').addEventListener('click', async () => {
   if (byId('scan').disabled) return
   const ticket = { generation: latest.connection.generation, waiting: true }
-  scanRequest = ticket; selected = undefined; scannedGeneration = undefined
-  void loadWifiNetworks()
+  scanRequest = ticket; selected = undefined; scannedGeneration = undefined; telemetryChoice = undefined
+  if (!isWebcamMode()) void loadWifiNetworks()
   const group = byId('candidates')
   group.replaceChildren()
   wizardNotice.textContent = ''
@@ -1616,9 +1849,9 @@ byId('scan').addEventListener('click', async () => {
   const requestGeneration = ticket.generation
   try {
     const reply = await localPost('scan', { generation: requestGeneration })
-    const { candidates, scanGeneration } = await reply.json()
+    const { candidates, scanGeneration, candidateProfiles } = await reply.json()
     if (scanRequest !== ticket || latest.connection.scanGeneration > scanGeneration) return
-    renderCandidateList(candidates, scanGeneration, false)
+    renderCandidateList(candidates, scanGeneration, false, candidateProfiles)
   } catch (reply) {
     const error = await readFailure(reply)
     if (scanRequest !== ticket || reply?.status === 409 || latest.connection.generation > requestGeneration + 1) return
@@ -1632,17 +1865,20 @@ byId('scan').addEventListener('click', async () => {
 byId('connection-form').addEventListener('submit', async event => {
   event.preventDefault()
   if (byId('pair').disabled) return
+  const webcam = isWebcamMode(), usb = isUsbMode() || webcam
+  if (wantsTelemetry() && (!telemetryChoice || telemetryChoice !== selected ||
+      scannedGeneration !== latest.connection.scanGeneration)) return
   const ssid = byId('ssid'), ap = isApMode(), apAuto = ap && canSwitchWifi() && autoSwitchWifi.checked
   const publisher = publisherInput.value === autoPublisher ? '' : publisherInput.value.trim()
   // Keep the locally entered name for a manual retry if the lookup is declined.
-  const keychainSsid = !ap && canLookupWifi() && useKeychain.checked ? ssid.value : undefined
+  const keychainSsid = !ap && !usb && canLookupWifi() && useKeychain.checked ? ssid.value : undefined
   const delay = byId('maximum-delay').value
   const requestGeneration = latest.connection.generation
   const useSaved = usingSavedWifi()
-  const remember = access.wifiStore && !ap && !rememberWifi.disabled && rememberWifi.checked
+  const remember = access.wifiStore && !ap && !usb && !rememberWifi.disabled && rememberWifi.checked
   const resolutionVal = byId('resolution').value
   const fpsRaw = byId('stream-fps')?.value
-  const adaptiveOn = !ap && bitrate.value === 'auto'
+  const adaptiveOn = !usb && !ap && bitrate.value === 'auto'
   const bitrateRaw = adaptiveOn ? adaptiveTarget.value : bitrate.value
   const fpsVal = fpsRaw === '25' || fpsRaw === '30' ? Number(fpsRaw) : undefined
   const bitrateVal = bitrateRaw && Number.isInteger(Number(bitrateRaw)) ? Number(bitrateRaw) : undefined
@@ -1651,11 +1887,18 @@ byId('connection-form').addEventListener('submit', async event => {
     return
   }
   const copy2SdOn = !ap && !!byId('stream-copy2sd')?.checked
-  const fields = {
+  const fields = webcam ? {
+    generation:requestGeneration,networkMode:'usb_webcam',
+    ...(wantsTelemetry() ? {webcamDeviceId:telemetryChoice} : {}),
+    resolution:byId('webcam-resolution').value,fps:Number(byId('webcam-fps').value),
+    webcamAudio:byId('webcam-audio').checked === true,
+  } : usb ? {
+    generation: requestGeneration, localAddress: byId('local-address').value.trim(), networkMode: 'usb_rndis',
+  } : {
     generation: requestGeneration, scanGeneration: scannedGeneration, deviceId: selected,
     localAddress: apAuto ? '' : byId('local-address').value.trim(),
     ...(ap ? { networkMode: 'ap', autoSwitchWifi: apAuto } : {}),
-    ssid: ap ? '' : ssid.value, password: ap || keychainSsid !== undefined || useSaved ? '' : wifiPassword.value,
+    ssid: ap ? '' : ssid.value, password: inSidebar || ap || keychainSsid !== undefined || useSaved ? '' : wifiPassword.value,
     ...(keychainSsid !== undefined ? { useKeychainPassword: true } : {}),
     ...(!ap && useSaved ? { useSavedWifi: true } : {}),
     ...(!ap && remember ? { rememberWifi: true } : {}),
@@ -1689,6 +1932,18 @@ byId('connection-form').addEventListener('submit', async event => {
   finally { if (submitPending === attempt) submitPending = false; permissions(); void syncState() }
 })
 
+autoRecover.addEventListener('change', async () => {
+  autoRecover.disabled = true
+  try { await localPost('auto-recover', { enabled: autoRecover.checked }) }
+  catch { notice.textContent = '未能更新自动重连设置。' }
+  finally { void syncState() }
+})
+byId('recovery-cancel').addEventListener('click', async () => {
+  if (!latest?.recovery) return
+  try { await localPost('stop', {}) }
+  catch { notice.textContent = '停止未确认，请检查相机。' }
+  finally { void syncState() }
+})
 quickReconnect?.addEventListener('click', async () => {
   if (quickReconnect.disabled || !latest?.connection) return
   const requestGeneration = latest.connection.generation
@@ -1715,6 +1970,7 @@ quickReconnect?.addEventListener('click', async () => {
 byId('stream-stop').addEventListener('click', async () => {
   if (byId('stream-stop').disabled) return
   const label = byId('stream-stop').textContent
+  endUvcHold()
   endSteering(false)
   endJoystick(false)
   try { await localPost('stop', {}); notice.textContent = '' }
@@ -1729,7 +1985,7 @@ let steerSerial = 0
 function steerOrder() { return [steerPage, ++steerSerial] }
 async function send(action) {
   if (!latest) return
-  if (action === 'emergencyStop') { endSteering(false); endJoystick(false) }
+  if (action === 'emergencyStop') { endSteering(false); endJoystick(false); endUvcHold() }
   try {
     const result = await postJson('action', {
       action, epoch: latest.epoch,
@@ -1819,8 +2075,8 @@ function endJoystick(notifyServer = true) {
     void send('steerStop')
   }
 }
-function computeJoystickFromEvent(event) {
-  const rect = joystickPad?.getBoundingClientRect?.()
+function computeJoystickFromEvent(event, pad = joystickPad) {
+  const rect = pad?.getBoundingClientRect?.()
   if (!rect || rect.width <= 0 || rect.height <= 0) return { dx: 0, dy: 0, x: 0, y: 0, mag: 0 }
   const cx = rect.left + rect.width / 2
   const cy = rect.top + rect.height / 2
@@ -1835,7 +2091,7 @@ function computeJoystickFromEvent(event) {
   return { dx, dy, x: nx, y: ny, mag }
 }
 joystickPad?.addEventListener('pointerdown', event => {
-  if ((event.button !== 0 && event.pointerType === 'mouse') || !connected || !latest?.interactive) return
+  if ((event.button !== 0 && event.pointerType === 'mouse') || !connected || !latest?.interactive || latest.view.webcam) return
   event.preventDefault()
   endSteering(true)
   if (joystick) return
@@ -1913,13 +2169,127 @@ for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     if (joystick && (event.pointerId === undefined || event.pointerId === joystick.pointerId)) endJoystick(true)
   })
 }
-if (typeof window !== 'undefined') window.addEventListener?.('blur', () => { endSteering(true); endJoystick(true) })
+if (typeof window !== 'undefined') window.addEventListener?.('blur', () => { endSteering(true); endJoystick(true); endUvcHold() })
 document.addEventListener?.('visibilitychange', () => {
-  if (document.hidden) { endSteering(true); endJoystick(true) }
+  if (document.hidden) { endSteering(true); endJoystick(true); endUvcHold() }
   if (latest) refreshPreview()
+  permissions()
 })
 
+// A UVC drag issues bounded absolute targets derived from fresh device reads.
+// Releasing cancels future steps only. Never retry an uncertain in-flight write.
+function endUvcHold() {
+  const hold = uvcHold
+  if (!hold) return
+  uvcHold = undefined
+  clearTimeout(hold.timer)
+  clearTimeout(hold.deadline)
+  hold.target.classList?.remove('steering')
+  uvcStick.dataset.dragging = 'false'
+  const thumb = byId('uvc-thumb')
+  if (thumb.style) thumb.style.transform = 'translate(0,0)'
+  renderWebcam(latest?.view.webcam)
+}
+async function sendUvcStep(hold) {
+  if (hold !== uvcHold || hold.busy) return
+  if (!uvcEnabled() || latest.epoch !== hold.epoch || performance.now() >= hold.until) return endUvcHold()
+  const {pan,tilt} = hold
+  if (!pan && !tilt) return
+  hold.busy = true
+  const matched = await sendDeviceControl({scope:'webcam',input:{axis:'step',pan,tilt}},'步进')
+  if (hold !== uvcHold) return
+  if (!matched || ++hold.count >= 8) return endUvcHold()
+  hold.timer = setTimeout(() => {
+    hold.busy = false
+    void sendUvcStep(hold)
+  },hold.count === 1 ? 400 : 200)
+}
+function moveUvcStick(event) {
+  const hold = uvcHold
+  if (hold?.target !== uvcStick || event.pointerId !== hold.pointerId) return
+  const {dx,dy,x,y,mag} = computeJoystickFromEvent(event, uvcStick)
+  const thumb = byId('uvc-thumb')
+  if (thumb.style) thumb.style.transform = `translate(${dx}px,${dy}px)`
+  const delta = v => mag < 0.25 ? 0 : Math.sign(v) * Math.round(Math.abs(v) * hold.step)
+  hold.pan = delta(x)
+  hold.tilt = delta(y)
+  return sendUvcStep(hold)
+}
+function beginUvcHold(event, target, x, y) {
+  if (event.button !== 0 || event.isPrimary === false || !uvcEnabled() || deviceCtrlBusy || uvcHold ||
+      !latest.view.webcam.readback || !latest.view.webcam.controls.includes('panTilt')) return
+  const step = Number(byId('uvc-step-size').value)
+  if (!Number.isInteger(step) || step < 1 || step > 5) return
+  try { target.setPointerCapture(event.pointerId) } catch { return }
+  event.preventDefault()
+  const hold = uvcHold = {
+    target, pointerId:event.pointerId, epoch:latest.epoch, generation:latest.previewGeneration,
+    step, count:0, pan:x*step, tilt:y*step,
+    deadline:setTimeout(endUvcHold,4000), until:performance.now()+4000,
+  }
+  if (target === uvcStick) {
+    uvcStick.dataset.dragging = 'true'
+    renderWebcam(latest.view.webcam)
+    return moveUvcStick(event)
+  }
+  target.classList?.add('steering')
+  return sendUvcStep(hold)
+}
+for (const [id,x,y] of [...uvcDirections,['uvc-joystick',0,0]]) {
+  const target = byId(id)
+  target.addEventListener('pointerdown',event=>beginUvcHold(event,target,x,y))
+  for (const type of ['pointerup','pointercancel','lostpointercapture']) {
+    target.addEventListener(type,event=>{
+      if (uvcHold?.target===target && uvcHold.pointerId===event.pointerId) endUvcHold()
+    })
+  }
+  if (target === uvcStick) continue
+  target.addEventListener('keydown',event=>{ if (event.repeat) event.preventDefault() })
+  target.addEventListener('click',event=>{
+    // Pointer presses already issued one step. Keyboard activation moves once.
+    if (event.detail || target.disabled || uvcHold) return
+    const step = Number(byId('uvc-step-size').value)
+    return sendDeviceControl({scope:'webcam',input:{axis:'step',pan:x*step,tilt:y*step}},'步进')
+  })
+}
+uvcStick.addEventListener('pointermove', moveUvcStick)
+uvcSlot.addEventListener('change',()=>renderWebcam(latest?.view.webcam))
+for (const [id,input] of [
+  ['uvc-read',{axis:'read'}],
+  ['uvc-center',{axis:'panTilt',pan:0,tilt:0}],
+  ['uvc-zoom-reset',{axis:'zoom',value:100}],
+]) {
+  byId(id).addEventListener('click',()=>{
+    if (!byId(id).disabled) return sendDeviceControl({scope:'webcam',input},'USB 控制')
+  })
+}
+for (const action of ['save','goto','clear']) {
+  const button = byId('uvc-preset-'+action)
+  button.addEventListener('click',()=>{
+    if (button.disabled) return
+    const input = {axis:'preset',action,slot:uvcSlot.value}
+    return sendDeviceControl({scope:'webcam',input},'机位 '+input.slot)
+  })
+}
+
+for (const axis of ['panTilt','roll','zoom']) {
+  byId('set-'+axis).addEventListener('click', () => {
+    if (byId('set-'+axis).disabled) return
+    const values = axis==='panTilt' ? ['pan','tilt'] : [axis+'-value']
+    const fields = values.map(name=>byId('uvc-'+name))
+    if (fields.some(field=>!field.value.trim() || !Number.isInteger(Number(field.value)) || field.checkValidity?.()===false)) {
+      setCtrlStatus('请输入范围内的整数')
+      return
+    }
+    const [first,second] = fields.map(field=>Number(field.value))
+    const input = axis==='panTilt' ? {axis,pan:first,tilt:second} : {axis,value:first}
+    return sendDeviceControl({scope:'webcam',input},'USB 目标')
+  })
+}
+
 async function sendDeviceControl(payload, summaryLabel) {
+  if (latest?.view?.webcam && !['privacy','webcam'].includes(payload.scope)) return
+  if (payload.scope === 'webcam' && !uvcEnabled()) return
   const privacy = payload.scope === 'privacy'
   const brake = payload.action === 'stop_gimbal'
   const ordinary = !brake && !privacy
@@ -1956,6 +2326,10 @@ async function sendDeviceControl(payload, summaryLabel) {
       const state = applied.find(item => item.startsWith('brake='))?.slice(6)
       const label = {acked:'制动指令已确认', sent:'制动指令已发送', rejected:'机身拒绝制动', unconfirmed:'制动未确认'}[state]
       setCtrlStatus((label || (applied.includes('gimbal=idle') ? '暂无运行中的动作' : '已请求刹停')) + '，请核对机身', true)
+    } else if (payload.scope==='webcam') {
+      const notes = Array.isArray(body.notes) ? body.notes.join(' ') : ''
+      const fallback = payload.input.action === 'clear' ? '已清除机位 ' + payload.input.slot : '驱动已接收，请核对画面'
+      setCtrlStatus(notes || fallback, true)
     } else if (missed) {
       const failed = missed.slice('sync_failed='.length).split(',').map(k => paramLabels[k] || '音频参数')
       setCtrlStatus('部分读取失败 ' + failed.join('、'), true)
@@ -1965,6 +2339,7 @@ async function sendDeviceControl(payload, summaryLabel) {
       setCtrlStatus('已应用 ' + (applied.join(', ') || summaryLabel), true)
     }
     if (notice.textContent && !trackArmed) notice.textContent = ''
+    if (payload.scope==='webcam') return body.webcamMatch === true
   } catch (reply) {
     let msg = '设备控制未获相机确认。'
     try { const body = await reply.json(); if (typeof body?.message === 'string') msg = body.message } catch {}
@@ -2037,9 +2412,10 @@ cameraAdvanced?.addEventListener('toggle', () => {
     void sendDeviceControl({ scope: 'camera', syncParams: true }, '从机身读取')
   }
 })
+presetSlot?.addEventListener('change', controlPermissions)
 presetPatrol?.addEventListener('click', () => {
   if (presetPatrol.disabled) return
-  const slots = (latest?.telemetry?.device?.presets || []).filter(s => ['A', 'B', 'C'].includes(s))
+  const slots = (latest?.telemetry?.device?.presets || []).filter(s => /^[A-F]$/.test(s))
   if (slots.length < 2) return
   void sendDeviceControl({ scope: 'gimbal', path: { presets: slots, dwellMs: 600, loops: 1 } }, '机位巡航 ' + slots.join('→'))
 })
@@ -2077,11 +2453,11 @@ function applyCurveSelection(nextCurve) {
   }
 }
 function togglePrivacy(forcePaused) {
-  if (!connected || !latest?.interactive || !livePreviewSession() || privacyBusy) return
+  if (!connected || !latest?.interactive || !canPauseMedia() || privacyBusy) return
   const currentPaused = latest?.view?.privacyPaused === true
   const nextPaused = typeof forcePaused === 'boolean' ? forcePaused : !currentPaused
   if (!nextPaused && latest.audience === 'debug') return
-  if (nextPaused) { endSteering(true); endJoystick(true) }
+  if (nextPaused) { endSteering(true); endJoystick(true); endUvcHold() }
   void sendDeviceControl({ scope: 'privacy', paused: nextPaused }, nextPaused ? '隐私暂停' : '恢复音视频')
 }
 privacyToggle?.addEventListener('click', () => togglePrivacy())
@@ -2101,7 +2477,7 @@ trackToggle?.addEventListener('click', () => {
   if (trackBoxDraft) trackBoxDraft.hidden = true
   renderTrackingOverlay()
   permissions()
-  notice.textContent = trackArmed ? '请在取景画面上拖拽框选或点击目标，触发 Pocket 3 原生智能跟随。' : ''
+  notice.textContent = trackArmed ? '请在取景画面上拖拽框选或点击目标，触发相机原生智能跟随。' : ''
 })
 
 trackStop?.addEventListener('click', () => {
@@ -2201,8 +2577,10 @@ main.addEventListener('click', async event => {
   }
   const presetBtn = event.target?.closest?.('button[data-preset-action]')
   if (presetBtn && !presetBtn.disabled) {
-    const action = presetBtn.dataset.presetAction, slot = presetBtn.dataset.presetSlot
-    void sendDeviceControl({ scope: 'gimbal', preset: { action, slot } }, `机位 ${slot}`)
+    const action = presetBtn.dataset.presetAction, slot = presetBtn.dataset.presetSlot || presetSlot?.value
+    const label = action === 'save' ? presetLabel?.value?.trim() : ''
+    if (label && [...label].length > 32) { notice.textContent = '机位名称最长 32 个字符。'; return }
+    void sendDeviceControl({ scope: 'gimbal', preset: { action, slot, ...(label ? { label } : {}) } }, `机位 ${slot}`)
     return
   }
   const devBtn = event.target?.closest?.('button[data-dev-scope]')
@@ -2222,10 +2600,10 @@ main.addEventListener('click', async event => {
 })
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('pagehide', () => { pageHidden = true; if (latest) refreshPreview() })
-  window.addEventListener('pageshow', () => { pageHidden = false; if (latest) refreshPreview() })
+  window.addEventListener('pagehide', () => { endUvcHold(); pageHidden = true; if (latest) refreshPreview() })
+  window.addEventListener('pageshow', () => { pageHidden = false; if (latest) refreshPreview(); permissions() })
   window.addEventListener('message', ev => {
-    if (!ev?.data || ev.data.type !== 'openpocket:nativePreview') return
+    if (inSidebar || !ev?.data || ev.data.type !== 'openpocket:nativePreview') return
     try {
       const originHost = ev.origin ? new URL(ev.origin).hostname : ''
       if (originHost && originHost !== '127.0.0.1' && originHost !== 'localhost') return

@@ -226,7 +226,7 @@ async function smoke() {
     const fiber=ctx.plugin(m,{...row.config,helperPath})
     await waitFor(()=>ctx.get('openpocket') && commands.find(agent,'pocket'))
     const names=()=>tools.getAll(agent).map(tool=>tool.name).filter(name=>name.startsWith('pocket_')).sort()
-    const expected=['status','look','zoom','move_gimbal','recenter','gimbal_settings','camera_control',
+    const expected=['status','fetch_media','look','zoom','move_gimbal','recenter','gimbal_settings','camera_control',
       'track_subject','compare_frames','privacy_pause','stop_gimbal','gimbal_path','reconnect','diagnostics'].map(name=>'pocket_'+name).sort()
     assert.deepEqual(names(),expected)
     const status=await tools.get('pocket_status',agent).execute({},{agent,signal})
@@ -280,7 +280,7 @@ async function smoke() {
   }
   assert.equal(forbiddenCalls,0)
   report('PASS OpenPocket '+m.version+' build '+m.buildId+' / DSH '+dshVersion+' / Electron '+process.versions.electron+
-    ' / 14 tools, sidebar, in-memory display, release and unload\n')
+    ' / 15 tools, sidebar, in-memory display, release and unload\n')
 }
 
 const deadline = setTimeout(()=>fail(Error('timeout')),30000)

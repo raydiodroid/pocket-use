@@ -1,3 +1,4 @@
+import {AP_PEER, USB_PEER, directInterface} from './stream-config.js'
 import {decodeDuml} from './duml.js'
 import {appIdentityReplyPayload,appPresencePayload,handshakePacket,parseDatagram} from './datalink.js'
 import {unpackBytes} from './native-port.js'
@@ -119,6 +120,13 @@ function frameOK(raw:Uint8Array,receiver:string,sta:boolean) {
 }
 export function checkEdgeCall(method:NativeMethod,args:Fields,selection:BridgeSelection) {
   const keys=Object.keys(args)
+  const usb=selection.deviceId==='usb_rndis'
+  if (usb && (method.startsWith('ble.') || method.startsWith('rtmp.') || method==='sta.open' || method==='sta.close')) return false
+  if (method==='ap.open') {
+    const peer=keys.length===0 ? AP_PEER : args.peer
+    return (keys.length===0 || (keys.length===1 && keys[0]==='peer')) &&
+      peer===(usb ? USB_PEER : AP_PEER) && directInterface(selection.localAddress,peer)
+  }
   if(method==='ble.connect')return keys.length===1 && args.id===selection.deviceId
   if(method==='rtmp.listen')return keys.length===4 && args.localAddress===selection.localAddress &&
     args.port===1935&&args.app==='live'&&args.streamKey==='pocket'
@@ -151,6 +159,6 @@ export function checkEdgeCall(method:NativeMethod,args:Fields,selection:BridgeSe
   }
   if(method==='display.update')return keys.length===1&&!!args.view&&typeof args.view==='object'&&!Array.isArray(args.view)&&JSON.stringify(args.view).length<65536
   return keys.length===0 && ['ble.scan','ble.arm','ble.disconnect','rtmp.stop','sta.open','sta.close',
-    'ap.open','ap.close','audio.stop','mic.open','mic.close','stop'].includes(method)
+    'ap.close','audio.stop','mic.open','mic.close','stop'].includes(method)
 }
 

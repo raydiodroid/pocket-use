@@ -48,10 +48,17 @@ node scripts/install.mjs --target antigravity,codex
 
 1. **启动控制面板**：
    - **DeepSeek Harness**：重启 DSH，在对话中输入 `/pocket` 或打开右侧栏 **OpenPocket** 卡片。
-   - **MCP 客户端（Antigravity / Codex / Claude / Cursor）**：重启客户端，调用 `pocket_console` 获取本机控制台地址并在浏览器中打开。
+   - 在 **Codex 桌面端**重启后，从对话右侧面板选择 **OpenPocket**。连接模式位于顶部，USB Webcam 默认无需扫描。详见 [Codex 侧栏配置](docs/INSTALL.md#codex-对话侧栏)。
+   - 在 **Antigravity** 中打开 OpenPocket 侧栏。使用 Claude、Cursor 等普通 MCP 客户端时，调用 `pocket_console`，在浏览器打开返回的本机地址。
    - **独立本机控制台（macOS / Windows）**：执行 `node dsh-openpocket/bin/openpocket-console.mjs`，在浏览器中打开终端输出的地址。
-2. **建立设备连接**：开启 Pocket 3 电源，在控制台点击「扫描附近设备」→ 选择目标设备 → 填写局域网或热点 Wi-Fi 凭据 → 点击「配对并起播」（首次配对需在机身屏幕确认）。
+2. **无线连接**时，开启 Pocket 3，点击「扫描附近设备」，选择相机及网络，再点击「配对并起播」。首次配对需在机身确认。Codex 侧栏支持已保存的 Wi-Fi 或系统授权读取，需手输密码时请用独立本机控制台。
 3. **预览与控制**：起播后实时画面自动呈现在取景窗中；随后可通过对话调用 AI 工具读取画面、驱动云台、启停 ActiveTrack 6.0 目标跟踪或调节光学参数，亦可在控制台使用摇杆人工介入或触发「隐私暂停」。
+
+工作台可将 A–F 六个机位命名并保存在本机，断开后仍能按名称回位或巡航。STA 模式会在视频持续时尝试恢复控制链路。整场自动重连需在本机明确开启，仅适用于同一台相机和同一已保存网络。
+
+**USB 实时取景（实验性）** 用数据线接入一台 Pocket 3，在机身上选「网络摄像头 / Webcam」，再在本机工作台选择「USB 实时取景 (Webcam)」。默认 720p、30 fps、无声。macOS 已用实机验证本机预览、同机麦克风和 AI 取图。新版 macOS 助手还可勾选「蓝牙只读遥测」，扫描并选中同一台 Pocket 3 后查看姿态与电量。控制仍走 USB。此模式不向外部平台推流。驱动支持时可读回位置、用摇杆步进、回中、调横滚和变焦，也可保存本次连接的六个水平与俯仰机位。详见[使用方法](dsh-openpocket/README.md#usb-实时取景-webcam)。
+
+如只需控制和读取照片，可用数据线连接相机，选择「文件传输」并在本机向导刷新网卡。检测到匹配网段后可选择「USB 有线直连 (RNDIS)」。该模式没有实时预览。需要查看卡内照片时可调用 `pocket_fetch_media`，隐私暂停会中止读取。Pocket 4 系列识别、HEVC、USB 与读卡的实机验证进度见[当前状态](docs/STATUS.md)。
 
 ## 系统架构
 
@@ -67,7 +74,7 @@ OpenPocket 将 Pocket 3 的无线协议封装为标准化的 AI 工具、本机 
 
 ```text
 OpenPocket/
-├── dsh-openpocket/   # 零依赖核心插件（纯 TS / 预构建 ESM / 14 工具 / MCP Server / Web 控制台）
+├── dsh-openpocket/   # 零依赖核心插件（纯 TS / 预构建 ESM / 15 工具 / MCP Server / Web 控制台）
 ├── bridges/          # 平台原生硬件桥：apple/（macOS Swift）· windows/（WinRT + Media Foundation C++17）
 ├── scripts/          # 跨平台安装（install.mjs）、离线打包（package_openpocket.py）与文档校验
 ├── tools/            # DJI 协议参考实现与离线 CLI（DUML / UDP Datalink / RNDIS / Livestream）
@@ -78,7 +85,7 @@ OpenPocket/
 ## 文档
 
 - **安装与平台**：[完整安装指南](docs/INSTALL.md) · [macOS](docs/platforms/macos.md) · [Windows](bridges/windows/README.md)
-- **核心与工具**：[14 个 AI 工具说明](dsh-openpocket/README.md) · [详细架构与五原语契约](docs/ARCHITECTURE.md) · [平台状态](docs/STATUS.md) · [打包与交付](docs/DELIVERY.md)
+- **核心与工具**：[15 个 AI 工具说明](dsh-openpocket/README.md) · [详细架构与五原语契约](docs/ARCHITECTURE.md) · [平台状态](docs/STATUS.md) · [打包与交付](docs/DELIVERY.md)
 - **协议参考**：[DUML 命令表](docs/research/DUML_COMMAND_TABLE.md) · [USB 与机身屏显调研](docs/research/USB_AND_DISPLAY_BOUNDARY.md)
 - **移动端适配（暂未接入/真机测试）**：[iOS 集成文档](docs/platforms/ios.md)（共享源码已通过编译检查）· [Android 桥接契约](docs/platforms/android.md)（仅协议规范，未实现原生端）
 

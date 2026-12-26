@@ -9,6 +9,7 @@ import { openSystemBrowser } from '../lib/platform.js'
 import { isWindowsExePath, validateWindowsPaths } from '../lib/platform-config.js'
 import { publicDiagnostic, StartupError } from '../lib/startup-diagnostics.js'
 import { defaultWindowsHelper } from '../native/windows.mjs'
+import { createCodexSidebar } from '../native/codex-sidebar.mjs'
 import {
   createMemoryAttachmentStore,
   createPocketMcpServer,
@@ -24,6 +25,7 @@ export function parseMcpCliArgs(argv) {
     consoleStateFile: undefined,
     openBrowser: false,
     noConsole: false,
+    codexSidebar: false,
     help: false,
   }
   const winPartial = {}
@@ -32,6 +34,7 @@ export function parseMcpCliArgs(argv) {
     if (arg === '--help' || arg === '-h') { opts.help = true; continue }
     if (arg === '--open') { opts.openBrowser = true; continue }
     if (arg === '--no-console') { opts.noConsole = true; continue }
+    if (arg === '--codex-sidebar') { opts.codexSidebar = true; continue }
     if (arg === '--console-state-file') {
       const next = argv[++i]
       if (!next || !isAbsolute(next)) throw new Error('Expected absolute file path after --console-state-file')
@@ -61,6 +64,9 @@ export function parseMcpCliArgs(argv) {
       continue
     }
     throw new Error(`Unknown option: ${arg}`)
+  }
+  if (opts.codexSidebar && (opts.noConsole || opts.openBrowser || opts.consoleStateFile)) {
+    throw new Error('--codex-sidebar cannot be combined with --no-console, --open or --console-state-file')
   }
   const partialKeys = Object.keys(winPartial)
   if (partialKeys.length > 0) {
@@ -160,6 +166,7 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
         ...platformCfg,
         sessionId: 'mcp',
         localConsole: true,
+        ...(options.codexSidebar ? { embedded: true } : {}),
         acceptsImages: () => true,
       })
       if (options.consoleStateFile && consolePanel.url) {
@@ -171,14 +178,15 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
         })
       }
     }
+    const sidebar = options.codexSidebar && consolePanel ? createCodexSidebar(host.panel) : undefined
     const server = createPocketMcpServer({
+      sidebar,
       session: id => host.session(id),
       attachments,
       sessionId: 'mcp',
       getConsoleInfo: () => ({
         url: consolePanel?.url ?? null,
         stage,
-        connected: Boolean(host.session('mcp')?.status().rtmp === 'streaming'),
         sessionScope: host.getSessionScope(),
       }),
       hooks: {
@@ -201,7 +209,8 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
               connected: false,
               stage: pub.stage,
               code: pub.code,
-              message: pub.message + (consolePanel?.url ? ' 如需连接新设备或切换新 Wi-Fi，请调用 pocket_console 获取控制台链接并在浏览器中重新配置。' : ''),
+              message: pub.message + (sidebar ? ' 请打开 OpenPocket 侧栏重新配置。'
+                : consolePanel?.url ? ' 如需连接新设备或切换新 Wi-Fi，请调用 pocket_console 获取控制台链接并在浏览器中重新配置。' : ''),
             }
           }
         },
@@ -220,7 +229,7 @@ export async function startOpenPocketMcp(options = {}, deps = {}) {
       })()
       return closing
     }
-    return { server, host, consoleUrl: consolePanel?.url ?? null, attachments, close }
+    return { server, host, consoleUrl: consolePanel?.url || null, attachments, close }
   } catch (error) {
     offConn?.()
     attachments.clear()
@@ -253,6 +262,7 @@ if (isEntryPoint()) {
       '  --python/--worker/--ble/--ffmpeg  Explicit legacy Windows executable/script paths',
       '  --console-state-file /abs/file  Write 0600 JSON with live console URL for UI sidecars',
       '  --open                      Open the local browser console on macOS',
+      '  --codex-sidebar             Embed OpenPocket in the Codex thread panel without an HTTP listener',
       '  --no-console                Start MCP stdio without local browser console',
     ].join('\n') + '\n')
   } else if (parsed) {
@@ -271,6 +281,7 @@ if (isEntryPoint()) {
         consoleStateFile: parsed.consoleStateFile,
         openBrowser: parsed.openBrowser,
         noConsole: parsed.noConsole,
+        codexSidebar: parsed.codexSidebar,
       })
       const stdio = serveMcpStdio(runtime.server, process.stdin, process.stdout, line => process.stderr.write(line + '\n'))
       const shutdown = () => {

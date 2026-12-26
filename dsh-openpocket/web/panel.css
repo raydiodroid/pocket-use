@@ -108,6 +108,11 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg-base); color: var(--label-primary); }
 [hidden] { display: none !important; }
+#webcam-block { grid-column: 1 / -1; }
+.uvc-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin: 10px 0; }
+.uvc-row label { display: grid; gap: 5px; min-width: 84px; flex: 1 1 100px; }
+.uvc-row input, .uvc-row select { width: 100%; min-width: 0; }
+.uvc-row button { min-height: 36px; padding: 6px 14px; }
 
 button, select, input { font-family: inherit; color: inherit; }
 
@@ -737,6 +742,35 @@ main {
   border-color: var(--accent);
 }
 .joystick-readout { font-size: 11px; color: var(--label-tertiary); font-variant-numeric: tabular-nums; }
+#webcam-block { grid-template-columns: minmax(0, 1fr); }
+#webcam-block .block-head { flex-wrap: wrap; }
+#webcam-status { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border-radius: var(--dsw-radius-sm); }
+#webcam-status:empty { display: none; }
+#uvc-readback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-block: 1px solid var(--border-l1);
+  padding-block: 8px;
+}
+#uvc-position { flex: 1; font-variant-numeric: tabular-nums; font-size: 12px; }
+#webcam-telemetry-status {
+  padding: 7px 9px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--bg-layer-3);
+  color: var(--label-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+#webcam-telemetry-status[data-warning="true"] { background: var(--warn-soft); color: var(--warn-fg); }
+#uvc-steering { display: grid; gap: 7px; min-width: 0; }
+.uvc-cockpit { display: flex; gap: 12px; align-items: center; justify-content: center; flex-wrap: wrap; }
+.uvc-cockpit .gimbal-dial { width: 176px; height: 176px; }
+.uvc-cockpit .dial-dir { font-size: 11px; width: 44px; height: 32px; }
+.uvc-cockpit :is(.dir-left, .dir-right) { width: 34px; height: 46px; white-space: normal; }
+.uvc-cockpit .cockpit-wing { min-width: 68px; font-size: 12px; }
+.uvc-cockpit .cockpit-wing select { min-width: 0; }
 .brake-btn { color: var(--warn-fg); border-color: var(--warn-border); background: var(--warn-soft); }
 
 /* Speed Slider with Calibrated Clickable Scale Ticks */
@@ -856,10 +890,22 @@ main {
 .preset-bar {
   display: grid;
   flex: 1 1 auto;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  min-width: 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
 }
+.preset-editor {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) repeat(3, auto);
+  gap: 4px;
+}
+.preset-editor input, .preset-editor select { min-width: 0; padding: 3px 5px; font-size: 11px; }
+.preset-editor button { min-width: 36px; }
 .preset-bar button {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   min-height: 26px;
   padding: 2px 2px;
   font-size: 11px;
@@ -1059,4 +1105,53 @@ main {
   .dial-cockpit { gap: 8px; grid-template-columns: minmax(68px, 1fr) auto minmax(68px, 1fr); }
   .gimbal-dial { width: 140px; height: 140px; }
   .joystick-core { width: 80px; height: 80px; }
+}
+
+/* The Codex thread panel shares the workbench but never accepts typed Wi-Fi passwords. */
+html[data-codex-sidebar] .wifi-password-row,
+html[data-codex-sidebar] #saved-wifi-reauth-hint { display: none; }
+html[data-codex-sidebar] #panel[data-webcam-setup="true"] :is(.control-workbench, .hud-links, .stage-meta, .telemetry-strip, #track-toggle) { display: none; }
+html[data-codex-sidebar] #video-link { background: none; padding: 0; border: 0; }
+html[data-codex-sidebar] .frame:has([data-portrait="true"]) { aspect-ratio: 9 / 16; }
+html[data-codex-sidebar] #panel:has(#webcam-block:not([hidden])) :is([data-pill="ble"], [data-pill="sta"], .stage-meta, .attitude) { display: none; }
+html[data-codex-sidebar] .stage-actions { margin-left: auto; }
+html[data-codex-sidebar] #webcam-block input {
+  padding: 5px 8px;
+  min-height: 32px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--bg-input);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 500px) {
+  html[data-codex-sidebar] main {
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline: 8px;
+    gap: 8px;
+    overflow-wrap: anywhere;
+  }
+  html[data-codex-sidebar] .topbar { gap: 6px; }
+  html[data-codex-sidebar] .hud-links > span { padding-inline: 6px; gap: 4px; }
+  html[data-codex-sidebar] .wizard form,
+  html[data-codex-sidebar] .workbench-block { padding: 10px; gap: 9px; }
+  html[data-codex-sidebar] .wizard > summary > span:first-child { flex-shrink: 0; }
+  html[data-codex-sidebar] .stream-quality-row {
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, .9fr) minmax(0, 1fr);
+    gap: 5px;
+  }
+  html[data-codex-sidebar] .stream-quality-row select { padding-inline: 4px; }
+  html[data-codex-sidebar] .uvc-row { margin: 0; gap: 6px; }
+  html[data-codex-sidebar] .uvc-row label { min-width: 0; flex-basis: 80px; }
+  html[data-codex-sidebar] .uvc-row button { min-height: 32px; padding-inline: 9px; }
+  html[data-codex-sidebar] .privacy-veil-card { gap: 5px; padding: 8px 10px; }
+  html[data-codex-sidebar] .dial-cockpit { grid-template-columns: 1fr auto 1fr; gap: 6px; }
+  html[data-codex-sidebar] .cockpit-wing button { padding-inline: 3px; }
+  html[data-codex-sidebar] .gimbal-speed-head { flex-wrap: wrap; gap: 5px; }
+  html[data-codex-sidebar] .curve-switch button { padding-inline: 5px; }
+  html[data-codex-sidebar] .slider-tick { padding-inline: 1px; }
+  html[data-codex-sidebar] .preset-bar { flex-basis: 100%; }
+  html[data-codex-sidebar] .local-stream-title { flex-wrap: wrap; }
+  html[data-codex-sidebar] .runtime-badge { white-space: normal; }
+  html[data-codex-sidebar] .safety-bar button { flex: 1 1 auto; padding-inline: 6px; justify-content: center; }
 }

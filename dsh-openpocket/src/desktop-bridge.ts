@@ -2,7 +2,11 @@
 // HardwareBridge contract, and launches the platform bridge processes on explicit operator request.
 import type {HardwareBridge, LifecycleEvent, Source, UiAction, ViewState} from './bridge.js'
 import type {DiagnosticRecord} from './diagnostic-log.js'
-import {nativeFailure} from './startup-diagnostics.js'
+import {nativeFailure,StartupError,startupFailure} from './startup-diagnostics.js'
+import {subscribeWebcamBle} from './webcam-ble.js'
+import type {WebcamBleSource} from './webcam-ble.js'
+import type {Wire} from './native-wire.js'
+import {AP_PEER, USB_PEER, directInterface} from './stream-config.js'
 import {checkEdgeCall} from './edge-policy.js'
 import {untilAbort} from './transaction.js'
 import {checkSelection, packBytes, unpackBytes} from './native-port.js'
@@ -190,10 +194,12 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
         async stop(){if(listening){listening=false;sta=false;await call('rtmp.stop')}}
       }
     }},
-    ap:{ async open(s) {
-      if (usedMedia || !localAddress.startsWith('192.168.2.')) throw Error('AP UDP:9004 requires a 192.168.2.x camera interface')
+    ap:{ async open(s,peer=AP_PEER) {
+      if (usedMedia || !directInterface(localAddress,peer) || (deviceId==='usb_rndis') !== (peer===USB_PEER))
+        throw Error('Select a matching direct UDP:9004 interface')
       usedMedia=true
-      await call('ap.open',{},s);listening=true;sta=true
+      // The empty AP form is compatible with earlier private helpers.
+      await call('ap.open',peer===AP_PEER ? {} : {peer},s);listening=true;sta=true
       let controlClaimed=false
       return {
         previewId:'pocket-ap-'+port.epoch,
@@ -289,6 +295,32 @@ export function createDesktopBridge(port: NativePort, selection: BridgeSelection
 }
 
 
+const webcamAdapter='../native/apple-bridge.mjs'
+
+export async function supportsWebcamBle(helper:string):Promise<boolean> {
+  try { return await (await import(webcamAdapter)).supportsWebcamBle(helper) === true }
+  catch { return false }
+}
+
+/** A separate local lease. No media, network, command or pairing interface
+ * escapes to the owner. The helper enforces the same restriction on the pipe. */
+export async function openWebcamBle(helper:string,deviceId:string,signal:AbortSignal):Promise<WebcamBleSource> {
+  let port:NativePort|undefined, wire:Wire|undefined
+  try {
+    signal.throwIfAborted()
+    const {launchWebcamBle}=await import(webcamAdapter)
+    const lease:{wire:Wire;token:string}=await launchWebcamBle(helper,deviceId,signal)
+    wire=lease.wire
+    port=await connectAppleBridgeWire(wire,lease.token,signal)
+    return await subscribeWebcamBle(port,deviceId,signal)
+  } catch (error) {
+    port?.close()
+    wire?.close()
+    if (signal.aborted) throw new StartupError('START_CANCELLED')
+    throw startupFailure(error,port ? 'BLE_CONNECT_FAILED' : 'HELPER_START')
+  }
+}
+
 /** Fish Pocket transfers ownership of its socketpair descriptor to embedded Node exactly once. */
 export async function connectEmbeddedBridge(fd:number,token:string,selection:BridgeSelection,signal:AbortSignal) {
   checkSelection(selection);signal.throwIfAborted()
@@ -299,6 +331,8 @@ export async function connectEmbeddedBridge(fd:number,token:string,selection:Bri
 
 export async function launchDesktopBridge(executable:string,selection:BridgeSelection & {publisher?:string;confirmPublisher?:(address:string,signal:AbortSignal)=>Promise<boolean>;maximumDelayMs?:number;gateBleExecutable?:string;trace?:(entry:DiagnosticRecord)=>void},signal:AbortSignal) {
   checkSelection(selection);signal.throwIfAborted()
+  if(selection.deviceId==='usb_rndis' && (selection.publisher!==undefined || selection.confirmPublisher!==undefined ||
+      selection.maximumDelayMs!==undefined || selection.gateBleExecutable!==undefined)) throw Error('Invalid wired selection')
   if(selection.publisher)checkSelection({...selection,localAddress:selection.publisher})
   if(selection.maximumDelayMs!==undefined && !(Number.isFinite(selection.maximumDelayMs)&&selection.maximumDelayMs>0&&selection.maximumDelayMs<=60000))
     throw Error('Invalid calibrated media delay')
@@ -325,10 +359,13 @@ export async function launchWindowsBridge(selection: BridgeSelection & {
     paths: string | WindowsPaths, signal: AbortSignal) {
   checkSelection(selection)
   if (selection.publisher !== undefined) checkSelection({...selection,localAddress:selection.publisher})
-  if (selection.publisher === selection.localAddress ||
-      (selection.publisher === undefined && typeof selection.confirmPublisher !== 'function'))
+  const usb = selection.deviceId === 'usb_rndis'
+  if (usb && (typeof paths !== 'string' || selection.publisher !== undefined || selection.confirmPublisher !== undefined ||
+      selection.maximumDelayMs !== undefined)) throw Error('Invalid wired selection')
+  if (!usb && (selection.publisher === selection.localAddress ||
+      (selection.publisher === undefined && typeof selection.confirmPublisher !== 'function')))
     throw new Error('Select or confirm the Windows publisher')
-  if (!/^[0-9a-f]{12}$/i.test(selection.deviceId) || /^0+$/.test(selection.deviceId) ||
+  if (!usb && (!/^[0-9a-f]{12}$/i.test(selection.deviceId) || /^0+$/.test(selection.deviceId)) ||
       selection.maximumDelayMs !== undefined && !(Number.isFinite(selection.maximumDelayMs) &&
         selection.maximumDelayMs > 0 && selection.maximumDelayMs <= 60000)) throw Error('Invalid Windows device selection')
   const path = '../native/windows.mjs'
@@ -337,7 +374,7 @@ export async function launchWindowsBridge(selection: BridgeSelection & {
   return createDesktopBridge(port, selection)
 }
 
-/** Invoke only from the user's 'Select Pocket 3' button; it does not connect or pair. */
+/** Scan only after the operator requests device selection. This does not connect or pair. */
 export async function listWindowsPocketCameras(executable:string, options:{enable:true}, signal:AbortSignal):
     Promise<readonly {id:string;name:string;rssi?:number|null}[]> {
   if (options?.enable !== true) throw Error('Enable camera selection first')
@@ -363,7 +400,7 @@ export function createWindowsHostBridge(bindings:WindowsHostBindings, selection:
       const prefix=method.split('.')[0]
       const handler=prefix==='ble' ? bindings.winrtGatt :
         prefix==='audio'||prefix==='mic' ? bindings.wasapi :
-        prefix==='rtmp'||prefix==='sta' ? bindings.localRtmp : bindings.display
+        prefix==='rtmp'||prefix==='sta'||prefix==='ap' ? bindings.localRtmp : bindings.display
       if(!handler) throw Error('Windows '+prefix+' adapter unavailable')
       return handler.call(bindings,method,args,s)
     }

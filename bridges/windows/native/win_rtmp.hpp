@@ -1,5 +1,26 @@
 #pragma once
 
+#include <string_view>
+
+namespace openpocket {
+// Portable admission policy, shared with the offline contract vectors.
+inline bool allowedDirectPeer(std::string_view local, std::string_view peer, bool usb) noexcept {
+    const std::string_view prefix = usb ? "192.168.42." : "192.168.2.";
+    if (peer != (usb ? "192.168.42.2" : "192.168.2.1") || local == peer ||
+        local.substr(0, prefix.size()) != prefix) return false;
+    const auto host = local.substr(prefix.size());
+    if (host.empty() || host.size() > 3u || host.front() == '0') return false;
+    unsigned int octet = 0;
+    for (char c : host) {
+        if (c < '0' || c > '9') return false;
+        octet = octet * 10u + static_cast<unsigned int>(c - '0');
+    }
+    return octet < 255u;
+}
+}  // namespace openpocket
+
+#ifdef _WIN32
+
 #include "win_common.hpp"
 #include "win_mf_decoder.hpp"
 
@@ -40,6 +61,7 @@ public:
 
     bool listen();
     std::optional<std::string> publishedPeer();
+    bool openDirect(const std::string& peer, bool usb);
     bool openSta(const std::optional<std::string>& confirmedPeer);
     bool sendSta(const std::vector<uint8_t>& datagram);
     void closeSta();
@@ -51,6 +73,7 @@ private:
 
     void receiveThread(SOCKET listenSock);
     void datagramThread(SOCKET udpSock);
+    bool openUdpLocked(const std::string& peer);
 
     std::string local_;
     uint32_t localNet_ = 0;
@@ -75,3 +98,4 @@ private:
 };
 
 }  // namespace openpocket
+#endif

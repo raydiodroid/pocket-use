@@ -18,11 +18,11 @@ const frame = {
   attachment: { attachmentId: 'fixture', mediaType: 'image/jpeg', width: 16, height: 16, bytes: 12 },
 }
 
-test('Cordis activation registers fourteen semantic tools with no bridge', async () => {
+test('Cordis activation registers fifteen semantic tools with no bridge', async () => {
   assert.deepEqual(inject, ['tools'])
   const tools = load()
   assert.deepEqual([...tools.keys()].sort(), [
-    'pocket_camera_control', 'pocket_compare_frames', 'pocket_diagnostics', 'pocket_gimbal_path',
+    'pocket_camera_control', 'pocket_compare_frames', 'pocket_diagnostics', 'pocket_fetch_media', 'pocket_gimbal_path',
     'pocket_gimbal_settings', 'pocket_look', 'pocket_move_gimbal', 'pocket_privacy_pause',
     'pocket_recenter', 'pocket_reconnect', 'pocket_status', 'pocket_stop_gimbal',
     'pocket_track_subject', 'pocket_zoom',
@@ -46,6 +46,7 @@ test('Cordis activation registers fourteen semantic tools with no bridge', async
   assert.match(rec.message, /\/pocket/)
   for (const [name, args] of [
     ['pocket_look', {}],
+    ['pocket_fetch_media', {action:'list'}],
     ['pocket_zoom', { x: 0.1, y: 0.1, width: 0.5, height: 0.5 }],
     ['pocket_move_gimbal', delta],
     ['pocket_recenter', { mode: 'center' }],
@@ -312,7 +313,7 @@ test('apply optionally registers static systemPrompt section with Pocket 3 form 
     'pocket_status', 'pocket_look', 'pocket_zoom', 'pocket_compare_frames', 'pocket_privacy_pause',
     'pocket_move_gimbal', 'pocket_stop_gimbal', 'pocket_gimbal_path', 'pocket_recenter',
     'pocket_gimbal_settings', 'pocket_camera_control', 'pocket_track_subject',
-    'pocket_reconnect', 'pocket_diagnostics',
+    'pocket_reconnect', 'pocket_diagnostics', 'pocket_fetch_media',
   ]) {
     assert.match(p1, new RegExp(toolName))
   }

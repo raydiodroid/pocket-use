@@ -106,6 +106,7 @@ final class VideoDecoder {
     /// while still decoding every periodic keyframe (IDR) so AI tools (`pocket_look`) always have a fresh picture.
     var keyframesOnly = false
     private var awaitingKeyframe = false
+    private var hevc = false
     private var lastConfig = [UInt8]()
     private var recovery = PocketDecodeRecovery()
     private var lastSPS = [UInt8]()
@@ -113,33 +114,45 @@ final class VideoDecoder {
 
     deinit { if let session { VTDecompressionSessionInvalidate(session) } }
 
-    func configureParameterSets(_ params: [NSData], nalLength n: Int, maxDim: Int32 = 1920, minDim: Int32 = 1080) throws {
+    func configureParameterSets(_ params: [NSData], nalLength n: Int, hevc: Bool = false, maxDim: Int32 = 1920, minDim: Int32 = 1080) throws {
         let addresses = params.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
         let lengths = params.map { $0.length }
         var desc: CMVideoFormatDescription?
         let status = withExtendedLifetime(params) {
-            CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: params.count,
+            if hevc {
+                return CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: params.count,
+                    parameterSetPointers: addresses, parameterSetSizes: lengths, nalUnitHeaderLength: Int32(n),
+                    extensions: nil, formatDescriptionOut: &desc)
+            }
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: params.count,
                 parameterSetPointers: addresses, parameterSetSizes: lengths, nalUnitHeaderLength: Int32(n), formatDescriptionOut: &desc)
         }
-        try checked(status, "AVC parameters")
-        guard let desc else { throw MediaError.invalid("empty AVC description") }
+        try checked(status, "video parameters")
+        guard let desc else { throw MediaError.invalid("empty video description") }
         let size = CMVideoFormatDescriptionGetDimensions(desc)
         guard size.width > 0, size.height > 0, max(size.width,size.height) <= maxDim, min(size.width,size.height) <= minDim else {
-            throw MediaError.invalid("unsupported AVC dimensions")
+            throw MediaError.invalid("unsupported video dimensions")
         }
         let attributes = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] as CFDictionary
         var next: VTDecompressionSession?
         try checked(VTDecompressionSessionCreate(allocator: nil, formatDescription: desc,
             decoderSpecification: nil, imageBufferAttributes: attributes, outputCallback: nil,
-            decompressionSessionOut: &next), "system AVC decoder")
-        guard let next else { throw MediaError.invalid("empty AVC session") }
+            decompressionSessionOut: &next), "system video decoder")
+        guard let next else { throw MediaError.invalid("empty video session") }
         if let old = session { VTDecompressionSessionInvalidate(old) }
         format = desc
         session = next
         nalLength = n
+        self.hevc = hevc
     }
 
-    func configure(_ bytes: [UInt8]) throws {
+    func configure(_ bytes: [UInt8], hevc: Bool = false) throws {
+        if hevc {
+            let config = try PocketHEVCConfig(bytes)
+            try configureParameterSets(config.parameterSets, nalLength:config.nalLength, hevc:true)
+            lastConfig = bytes
+            return
+        }
         guard bytes.count >= 7, bytes[0] == 1 else { throw MediaError.invalid("invalid AVC configuration") }
         let n = Int(bytes[4] & 3) + 1
         guard [1, 2, 4].contains(n) else { throw MediaError.invalid("unsupported AVC NAL length") }
@@ -236,27 +249,32 @@ final class VideoDecoder {
     }
 
     func process(_ body: [UInt8], _ timestamp: Int) throws {
-        guard body.count >= 5, body[0] & 15 == 7 else { throw MediaError.invalid("expected AVC video tag") }
-        let sample = Array(body.dropFirst(5))
-        switch body[1] {
-        case 0: try configure(sample); return
-        case 2:
-            guard sample.isEmpty else { throw MediaError.invalid("invalid AVC end tag") }
-            if let old = session { VTDecompressionSessionInvalidate(old) }
-            session = nil; format = nil
+        let tag = try PocketVideoTag(body)
+        let sample = Array(body.dropFirst(tag.payloadOffset))
+        if tag.packet == 0 {
+            try configure(sample, hevc:tag.hevc)
+            awaitingKeyframe = false
             return
-        case 1: break
-        default: throw MediaError.invalid("unknown AVC packet type")
         }
-        guard let format, let session, !sample.isEmpty else { throw MediaError.invalid("AVC sample before configuration") }
+        guard tag.hevc == hevc else { throw MediaError.invalid("codec changed without configuration") }
+        if tag.packet == 2 {
+            if let old = session { VTDecompressionSessionInvalidate(old) }
+            session = nil; format = nil; lastConfig.removeAll()
+            return
+        }
+        guard let format, let session else { throw MediaError.invalid("video sample before configuration") }
         var offset = 0
-        var hasIDR = (body[0] >> 4) == 1
+        var hasIDR = !hevc && tag.keyframe
         while offset < sample.count {
-            guard offset + nalLength <= sample.count else { throw MediaError.invalid("incomplete AVC sample length") }
+            guard offset + nalLength <= sample.count else { throw MediaError.invalid("incomplete NAL length") }
             let size = word(sample, offset, nalLength)
-            guard size > 0, offset + nalLength + size <= sample.count else { throw MediaError.invalid("invalid AVC sample") }
-            if !hasIDR && (sample[offset + nalLength] & 0x1F) == 5 { hasIDR = true }
-            offset += nalLength + size
+            offset += nalLength
+            guard size > 0, size <= sample.count - offset else { throw MediaError.invalid("invalid NAL size") }
+            if hevc {
+                let type = try PocketHEVCConfig.nalType(sample, offset, size)
+                if PocketHEVCConfig.isKeyframe(type) { hasIDR = true }
+            } else if sample[offset] & 31 == 5 { hasIDR = true }
+            offset += size
         }
         if keyframesOnly {
             if !hasIDR {
@@ -268,25 +286,24 @@ final class VideoDecoder {
             guard hasIDR else { return }
             awaitingKeyframe = false
         }
-        let raw = word(body, 2, 3)
-        let pts = timestamp + (raw >= 0x800000 ? raw - 0x1000000 : raw)
+        let pts = timestamp + tag.compositionMs
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: Int64(pts), timescale: 1000),
                                          decodeTimeStamp: CMTime(value: Int64(timestamp), timescale: 1000))
         var block: CMBlockBuffer?
         try checked(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: sample.count,
             blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: sample.count,
-            flags: 0, blockBufferOut: &block), "AVC block")
-        guard let block else { throw MediaError.invalid("missing AVC block") }
+            flags: 0, blockBufferOut: &block), "video block")
+        guard let block else { throw MediaError.invalid("missing video block") }
         try sample.withUnsafeBytes { bytes in
             try checked(CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!, blockBuffer: block,
-                offsetIntoDestination: 0, dataLength: sample.count), "AVC block copy")
+                offsetIntoDestination: 0, dataLength: sample.count), "video block copy")
         }
         var length = sample.count
         var buf: CMSampleBuffer?
         try checked(CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format,
             sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1,
-            sampleSizeArray: &length, sampleBufferOut: &buf), "AVC sample buffer")
-        guard let buf else { throw MediaError.invalid("empty AVC buffer") }
+            sampleSizeArray: &length, sampleBufferOut: &buf), "video sample buffer")
+        guard let buf else { throw MediaError.invalid("empty video buffer") }
         var result: CVPixelBuffer?
         var callbackError: OSStatus = noErr
         let decodeStatus = VTDecompressionSessionDecodeFrame(session, sampleBuffer: buf, flags: [], infoFlagsOut: nil) {
@@ -302,15 +319,15 @@ final class VideoDecoder {
                 self.session = nil
                 self.format = nil
                 do {
-                    try configure(saved)
+                    try configure(saved, hevc:hevc)
                     awaitingKeyframe = true
                     return
                 } catch {
                     // Fall through to throw the decode error below if reconfiguration fails.
                 }
             }
-            if decodeStatus != noErr { try checked(decodeStatus, "AVC decode") }
-            try checked(callbackError, "AVC picture")
+            if decodeStatus != noErr { try checked(decodeStatus, "video decode") }
+            try checked(callbackError, "video picture")
         }
         if let result {
             recovery.decodedPicture()

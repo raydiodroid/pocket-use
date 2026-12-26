@@ -1,3 +1,4 @@
+import { hasLiveVideo } from './webcam.js'
 import { packBytes } from './native-port.js'
 import { buildOpenPocketSystemPrompt, registerTools } from './agent-tools.js'
 import type { ToolHostHooks } from './agent-tools.js'
@@ -26,8 +27,21 @@ export interface MemoryAttachmentStore {
 
 export interface McpToolDescriptor {
   name: string
+  title?: string
+  _meta?: object
   description: string
   inputSchema: object
+}
+
+/** Optional presentation layer. Ordinary stdio clients keep the original tool set. */
+export interface McpSidebar {
+  resource: { uri: string; name: string; mimeType: string }
+  read(): Promise<object>
+  relay: McpToolDescriptor
+  isUrgent(args: Record<string, unknown>): boolean
+  open(): { token: string }
+  request(args: Record<string, unknown>, signal: AbortSignal): Promise<object>
+  close(): void
 }
 
 export interface McpConsoleInfo {
@@ -42,6 +56,7 @@ export interface PocketMcpOptions {
   attachments?: MemoryAttachmentStore
   sessionId?: string
   getConsoleInfo?: () => McpConsoleInfo
+  sidebar?: McpSidebar
   hooks?: ToolHostHooks
   serverInfo?: { name: string; version: string }
   instructions?: string
@@ -222,12 +237,14 @@ export function extractWindowsPathsFromPatchYml(ymlText: string): WindowsPaths |
   }
 }
 
-function defaultInstructions(): string {
+function defaultInstructions(sidebar?: McpSidebar): string {
   return [
     buildOpenPocketSystemPrompt(),
     '',
     '[OpenPocket MCP 接入说明]',
-    '- 未连接且无法 pocket_reconnect（首次/新设备/新 Wi-Fi）时，调 pocket_console 获取本机浏览器控制台链接请用户操作，勿在终端轮询。',
+    sidebar
+      ? '- 需要用户手动连接时，请在对话右侧打开 OpenPocket，或调用 pocket_console。不要在对话中索取密码。'
+      : '- 未连接且无法 pocket_reconnect（首次/新设备/新 Wi-Fi）时，调 pocket_console 获取本机浏览器控制台链接请用户操作，勿在终端轮询。',
     '- 操作者开启的隐私暂停需在控制台恢复；故障排障调 pocket_diagnostics。',
   ].join('\n')
 }
@@ -237,7 +254,8 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
   const resolveSession = (id?: string) => typeof options.session === 'function' ? options.session(id) : options.session
   const toolMap = new Map<string, RegisteredTool>()
   const serverInfo = options.serverInfo ?? { name: 'openpocket-mcp', version: pluginVersion }
-  const instructions = options.instructions ?? defaultInstructions()
+  const sidebar = options.sidebar
+  const instructions = options.instructions ?? defaultInstructions(sidebar)
 
   registerTools({
     tools: {
@@ -249,7 +267,9 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
 
   toolMap.set('pocket_console', {
     name: 'pocket_console',
-    description: 'Return the local loopback OpenPocket browser console URL and live connection status so the operator can scan, pair, connect Pocket 3, monitor preview/telemetry, or toggle privacy pause in their browser.',
+    description: sidebar
+      ? 'Open the OpenPocket control panel in this thread. The operator can connect a camera, preview video or pause for privacy. Opening the panel does not connect a camera.'
+      : 'Return the local loopback OpenPocket browser console URL and live connection status so the operator can scan, pair, connect Pocket 3, monitor preview/telemetry, or toggle privacy pause in their browser.',
     parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
     output: {
       schema: { type: 'object' },
@@ -261,7 +281,12 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
       const info = options.getConsoleInfo?.() ?? { url: null }
       const liveSession = resolveSession(sessionId)
       const status = liveSession?.status()
-      const connected = info.connected ?? Boolean(status && status.rtmp === 'streaming')
+      const connected = info.connected ?? Boolean(status && (hasLiveVideo(status) || status.networkMode === 'usb_rndis' && status.control === 'sta'))
+      if (sidebar) return {
+        connected,
+        stage: info.stage ?? (connected ? 'connected' : 'idle'),
+        hint: '在对话右侧打开 OpenPocket，可选择连接模式、查看预览或断开连接。',
+      }
       return {
         url: info.url,
         connected,
@@ -269,8 +294,12 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
         ...(info.sessionScope ? { sessionScope: info.sessionScope } : {}),
         hint: info.url
           ? (connected
-            ? 'Pocket 3 已连接；可在该本机浏览器控制台查看实时画面、使用摇杆或切换隐私暂停。'
-            : '请在本机浏览器打开该控制台地址扫描并连接 DJI Osmo Pocket 3，连接成功后即可调用 pocket_look / pocket_move_gimbal 等工具。')
+            ? status?.networkMode==='usb_webcam'
+              ? 'USB Webcam 已连接。可取景或隐私暂停，控制能力见 webcam.controls。支持读回时可刷新、步进和使用本次连接的机位。'
+              : status?.networkMode==='usb_rndis'
+                ? 'USB 有线控制已连接。支持控制与按需只读访问，无实时画面。'
+                : 'Pocket 3 已连接。可在本机浏览器控制台查看实时画面、使用摇杆或切换隐私暂停。'
+            : '请在本机浏览器打开控制台，选择可用的 USB 模式，或扫描并连接 DJI Osmo Pocket 3。')
           : '本机控制台未启用（--no-console 模式）。',
       }
     },
@@ -279,16 +308,26 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
   const inFlight = new Map<string | number, AbortController>()
 
   function listTools(): McpToolDescriptor[] {
-    return [...toolMap.values()].map(t => ({
+    const tools: McpToolDescriptor[] = [...toolMap.values()].map(t => ({
       name: t.name,
       description: t.description,
       inputSchema: t.parameters,
+      ...(sidebar && t.name === 'pocket_console' ? {
+        title: 'OpenPocket',
+        _meta: {
+          ui: { resourceUri: sidebar.resource.uri },
+          'openai/ui': { entrypoints: [{ type: 'thread' }] },
+        },
+      } : {}),
     }))
+    if (sidebar) tools.push(sidebar.relay)
+    return tools
   }
 
   function cancelAll() {
     for (const controller of inFlight.values()) controller.abort(new Error('MCP server shutting down'))
     inFlight.clear()
+    sidebar?.close()
   }
 
   function ok(id: string | number | null, result: unknown): JsonRpcResponse {
@@ -335,7 +374,7 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
         : DEFAULT_PROTOCOL_VERSION
       return ok(id, {
         protocolVersion,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: false }, ...(sidebar ? { resources: { listChanged: false } } : {}) },
         serverInfo,
         instructions,
       })
@@ -349,25 +388,41 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
       return ok(id, { tools: listTools() })
     }
 
+    if (sidebar) {
+      if (method === 'resources/list') return ok(id, { resources: [sidebar.resource] })
+      if (method === 'resources/templates/list') return ok(id, { resourceTemplates: [] })
+      if (method === 'resources/read') {
+        if (params.uri !== sidebar.resource.uri) return fail(id, -32002, 'Unknown panel resource')
+        try { return ok(id, { contents: [await sidebar.read()] }) }
+        catch { return fail(id, -32603, 'OpenPocket panel resources unavailable') }
+      }
+    }
+
     if (method === 'tools/call') {
       const name = params.name
       if (typeof name !== 'string' || !name) {
         return fail(id, -32602, 'Invalid params: expected tool name.')
       }
       const tool = toolMap.get(name)
-      if (!tool) {
-        return fail(id, -32602, `Unknown tool: ${name}`)
-      }
+      const relay = name === sidebar?.relay.name ? sidebar : undefined
+      if (!tool && !relay) return fail(id, -32602, `Unknown tool: ${name}`)
       const rawArgs = params.arguments
       if (rawArgs !== undefined && (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs))) {
         return fail(id, -32602, 'Invalid params: arguments must be an object.')
       }
       const args = (rawArgs as Record<string, unknown> | undefined) ?? {}
+      if (sidebar && name === 'pocket_console' && Object.keys(args).length) return fail(id, -32602, 'Expected empty arguments.')
       const urgent = name === 'pocket_stop_gimbal' || (name === 'pocket_privacy_pause' && args.paused === true)
+        || relay?.isUrgent(args)
       if (inFlight.size >= MAX_CALLS + (urgent ? 2 : 0)) return fail(id, -32000, 'Too many pending calls')
       const controller = new AbortController()
       inFlight.set(id, controller)
       try {
+        if (relay) {
+          const response = await relay.request(args, controller.signal)
+          return controller.signal.aborted ? null : ok(id, { content: [], _meta: { openpocketResponse: response } })
+        }
+        if (!tool) return fail(id, -32602, 'Unknown tool')
         const result = await tool.execute(args, { signal: controller.signal, agent: { id: sessionId } })
         if (controller.signal.aborted) return null
         const rendered = tool.output.render(args, result)
@@ -388,10 +443,11 @@ export function createPocketMcpServer(options: PocketMcpOptions) {
             })
           }
         }
-        return ok(id, { content, isError: false })
+        return ok(id, { content, isError: false, ...(sidebar && name === 'pocket_console'
+          ? { _meta: { openpocketSidebar: sidebar.open() } } : {}) })
       } catch (error) {
         if (controller.signal.aborted) return null
-        const message = error instanceof Error ? error.message : String(error)
+        const message = !tool ? 'OpenPocket panel request failed.' : error instanceof Error ? error.message : String(error)
         return ok(id, {
           content: [{ type: 'text', text: message || 'Tool execution failed.' }],
           isError: true,

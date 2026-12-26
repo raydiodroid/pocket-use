@@ -24,6 +24,8 @@ import type {
   ObservationAttitude, PocketSession, PresetPose, PresetSlot, PrivacyPauseResult, Status, StopGimbalInput,
   StopGimbalResult, TrackingState, TrackSubjectInput, VelocityGimbalInput,
 } from './types.js'
+import { cleanPresetPoses, isPresetSlot, parsePreset, parsePresetPath, presetSlots, resolvePreset } from './presets.js'
+import type { PresetPoses, PresetStore } from './presets.js'
 import { compareLumaGrids } from './observation.js'
 import type { CropRegion, Stamp, Unsubscribe } from './bridge.js'
 
@@ -55,6 +57,8 @@ export interface DeviceTelemetrySnapshot {
 
 /** Bound by the host to exactly one device and one monotonic epoch. */
 interface SessionPort {
+  initialPresets?: PresetPoses
+  presetStore?: PresetStore
   readonly epoch: string
   now(): Stamp
   status(): Status
@@ -132,7 +136,10 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
   stopSteer(mode?: 'release' | 'center'): SteerSummary | null
   getRotationSpeed(): number
   getSteerCurve(): GimbalSteerCurve
+  clearBaseline(): void
   notifyPrivacyChanged(): void
+  invalidateControl(): void
+  retryControlBrake(): Promise<BrakeResult> | undefined
   brakeBeforeClose(): Promise<BrakeResult> | undefined
   stop(): void; dispose(): void
 } {
@@ -140,6 +147,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
   const streams = { FFF4: new DumlStream(), FFF5: new DumlStream() }
   const lifetime = new AbortController()
   const closing = new AbortController()
+  let control = new AbortController()
   const armed = arm?.execute === true && arm.riskConfirmed === true
   let pose: Pose | undefined
   let poseLogged = false
@@ -196,6 +204,9 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     trackingTimer = timer
   }
   const presets = new Map<PresetSlot, PresetPose>()
+  const initial = cleanPresetPoses(port.initialPresets)
+  for (const slot of presetSlots) if (initial[slot]) presets.set(slot, initial[slot]!)
+  let presetWrites = Promise.resolve()
   const cameraParams: CameraParamsSnapshot = {}
   const readableCameraKeys = ['shutterSpeed', 'iso', 'aeLock', 'isoMax', 'productShowcase', 'audioParamHex'] as const
   const hardwareSyncedCameraKeys = new Set<typeof readableCameraKeys[number]>()
@@ -320,10 +331,11 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
   function presetPosesSnapshot(): Partial<Record<PresetSlot, PresetPose>> | undefined {
     if (!presets.size) return undefined
     const out: Partial<Record<PresetSlot, PresetPose>> = {}
-    for (const slot of ['A', 'B', 'C'] as const) {
+    for (const slot of presetSlots) {
       const saved = presets.get(slot)
       if (saved) {
         out[slot] = {
+          ...saved,
           yawRelativeDeg: Math.round(saved.yawRelativeDeg * 10) / 10,
           pitchDeg: Math.round(saved.pitchDeg * 10) / 10,
           rollDeg: Math.round(saved.rollDeg * 10) / 10,
@@ -383,7 +395,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
       sdPresent: storage?.sdPresent ?? null,
       sdFreeMb: storage?.sdFreeMb ?? null,
       sdTotalMb: storage?.sdTotalMb ?? null,
-      presets: (['A', 'B', 'C'] as const).filter(s => presets.has(s)),
+      presets: presetSlots.filter(s => presets.has(s)),
       ...(savedPoses ? { presetPoses: savedPoses } : {}),
       tracking: tracking ? { ...tracking } : null,
       rotationSpeedDegPerSec,
@@ -449,7 +461,12 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     lifetime.signal.throwIfAborted()
     if (!allowClosing) closing.signal.throwIfAborted()
     const current = port.status()
-    if (current.rtmp !== 'streaming') throw new GimbalFault('link')
+    if (current.networkMode==='usb_webcam') {
+      if (motion || !current.webcam) throw new GimbalFault('link')
+      return
+    }
+    const wiredControl = motion && current.networkMode === 'usb_rndis' && port.route === 'sta' && current.control === 'sta'
+    if (!wiredControl && current.rtmp !== 'streaming') throw new GimbalFault('link')
     if (motion && (current.control !== (port.route ?? 'ble') || (port.route !== 'sta' && current.ble !== 'connected'))) {
       throw new GimbalFault('link')
     }
@@ -471,6 +488,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
   }
   function monitorMotion(controller: AbortController) {
     return setInterval(() => {
+      if (controller.signal.aborted) return
       try {
         connected()
         const now = clock()
@@ -484,7 +502,10 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
   // as caller cancellation. Preflight failures must never cause a write.
   function failMotion(controller: AbortController, err: unknown) {
     if (err instanceof GimbalFault && err.code === 'blocked') return blockMotion(err)
-    if (err instanceof GimbalFault && err.code === 'link') return stop(err)
+    if (err instanceof GimbalFault && err.code === 'link') {
+      if (!controller.signal.aborted) stop(err)
+      return
+    }
     if (lifetime.signal.aborted) return
     controller.abort()
     if (!brakes.has(controller)) {
@@ -785,7 +806,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
       ...(cameraStatus ? { camera: { recording: cameraStatus.recording, playback: cameraStatus.playback, captureMode: cameraStatus.captureMode } } : {}),
       ...(camParams ? { cameraParams: camParams } : {}),
       ...(storage ? { sdPresent: storage.sdPresent, ...(storage.sdFreeMb !== null ? { sdFreeMb: storage.sdFreeMb, sdTotalMb: storage.sdTotalMb } : {}) } : {}),
-      ...(presets.size ? { presets: (['A', 'B', 'C'] as const).filter(s => presets.has(s)) } : {}),
+      ...(presets.size ? { presets: presetSlots.filter(s => presets.has(s)) } : {}),
       ...(savedPoses ? { presetPoses: savedPoses } : {}),
       ...(effectiveTracking ? { tracking: effectiveTracking } : {}),
       rotationSpeedDegPerSec,
@@ -1237,7 +1258,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     const route = port.route ?? 'ble'
     const ctrlKey = `${entry.receiver}:${entry.cmdSet}:${entry.cmdId}:${seq}`
     const started = performance.now()
-    const bounded = AbortSignal.any([signal, closing.signal, lifetime.signal, AbortSignal.timeout(2500)])
+    const bounded = AbortSignal.any([signal, control.signal, closing.signal, lifetime.signal, AbortSignal.timeout(2500)])
     let resolveAck!: (reply: { status: number | undefined; payload: Uint8Array }) => void
     const ackPromise = new Promise<{ status: number | undefined; payload: Uint8Array }>(r => { resolveAck = r })
     pendingControls.set(ctrlKey, resolveAck)
@@ -1606,7 +1627,10 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     if (!Number.isInteger(loops) || loops < 1 || loops > 5) throw new Error('Expected integer loops in [1, 5].')
     const points: { label: string; yawRelativeDeg: number; pitchDeg: number; rollDeg?: number; dwellMs: number }[] = []
     if (input.presets) {
-      for (const slot of input.presets) {
+      const refs = parsePresetPath(input.presets)
+      if (!refs || input.waypoints) throw Error('请提供 2–6 个机位槽位或名称。')
+      for (const ref of refs) {
+        const slot = isPresetSlot(ref) ? ref : resolvePreset(presets, { action: 'goto', label: ref })
         const saved = presets.get(slot)
         if (!saved) throw new Error(`预设机位 ${slot} 尚未保存，无法加入巡航航迹。`)
         points.push({ label: slot, yawRelativeDeg: saved.yawRelativeDeg, pitchDeg: saved.pitchDeg, ...(saved.rollDeg !== undefined ? { rollDeg: saved.rollDeg } : {}), dwellMs: defaultDwell })
@@ -1691,7 +1715,35 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     })
   }
 
+  // Serialize the read-modify-write as well as the file replacement. Publish only committed poses.
+  function updatePreset(ref: NonNullable<GimbalSettingsInput['preset']>, signal: AbortSignal, saved?: PresetPose) {
+    const combined = AbortSignal.any([signal, closing.signal, lifetime.signal])
+    const next = presetWrites.then(async () => {
+      combined.throwIfAborted()
+      const slot = resolvePreset(presets, ref)
+      const poses = presetPosesSnapshot() ?? {}
+      if (saved) {
+        poses[slot] = saved
+        if (!cleanPresetPoses(poses)[slot]) throw Error('机位角度超出可控范围。')
+      } else delete poses[slot]
+      try { await port.presetStore?.save(poses, combined) }
+      catch {
+        combined.throwIfAborted()
+        throw Error('无法写入本地机位，请检查存储权限。')
+      }
+      if (saved) presets.set(slot, saved)
+      else presets.delete(slot)
+      if (!closing.signal.aborted && !lifetime.signal.aborted) emitDeviceTelemetry(true)
+      return slot
+    })
+    presetWrites = next.then(() => {}, () => {})
+    return next
+  }
+
   async function gimbalSettings(input: GimbalSettingsInput, signal: AbortSignal): Promise<ControlCommandResult> {
+    const preset = parsePreset(input.preset)
+    if (input.preset !== undefined && !preset) throw Error('请使用 A–F 机位，名称最长 32 个字符。')
+    if (preset) resolvePreset(presets, preset)
     const applied: string[] = []
     const notes: string[] = []
     if (input.mode) {
@@ -1737,9 +1789,8 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
       emitDeviceTelemetry(true)
       applied.push(`curve=${steerCurve}`)
     }
-    if (input.preset) {
-      const { action, slot } = input.preset
-      if (action === 'save') {
+    if (preset) {
+      if (preset.action === 'save') {
         connected()
         const now = clock()
         if (!pose) throw new GimbalFault('missing')
@@ -1747,19 +1798,22 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
         const savedYawRel = Math.round(normalizeYawTravel(pose.yawRelativeDeg) * 10) / 10
         const savedPitch = levelPitchDeg(pose)
         const savedRoll = Math.round(pose.rollDeg * 10) / 10
-        presets.set(slot, { yawRelativeDeg: savedYawRel, pitchDeg: savedPitch, rollDeg: savedRoll })
+        const slot = await updatePreset(preset, signal, {
+          yawRelativeDeg: savedYawRel, pitchDeg: savedPitch, rollDeg: savedRoll,
+          ...(preset.label ? { label: preset.label } : {}),
+          ...(port.presetStore ? { savedAt: new Date().toISOString() } : {}),
+        })
         port.trace?.({
           level: 'info', category: 'gimbal', event: 'gimbal.preset_save',
           fields: { slot, yawRel: savedYawRel, pitch: savedPitch, roll: savedRoll },
         })
-        emitDeviceTelemetry(true)
         applied.push(`preset:${slot}=saved`)
-        notes.push(`Preset ${slot} stored in session memory as handle-relative absolute pose {yawRelativeDeg:${savedYawRel}, pitchDeg:${savedPitch}, rollDeg:${savedRoll}} (cleared on disconnect; inspect via status.presetPoses).`)
-      } else if (action === 'clear') {
-        presets.delete(slot)
-        emitDeviceTelemetry(true)
+        notes.push(`Preset ${slot} stored ${port.presetStore ? 'locally' : 'in session memory'}. Inspect status.presetPoses.`)
+      } else if (preset.action === 'clear') {
+        const slot = await updatePreset(preset, signal)
         applied.push(`preset:${slot}=cleared`)
       } else {
+        const slot = resolvePreset(presets, preset)
         const target = presets.get(slot)
         await gotoPreset(slot, signal)
         applied.push(`preset:${slot}=goto`)
@@ -2142,8 +2196,30 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     return { applied, stoppedSteer, stoppedMotion, stoppedTracking, status: status() }
   }
 
+  if (presets.size) emitDeviceTelemetry(true)
   return {
     epoch, status, stop,
+    invalidateControl() {
+      // A new datalink has a new sequence space. Retire the old command and
+      // telemetry state without cancelling the independent media lifetime.
+      control.abort()
+      control = new AbortController()
+      cancelMotion()
+      streams.FFF4 = new DumlStream()
+      lastPoseSeq = undefined
+      pose = lastDevicePose = undefined
+      motionGen++
+      clearSoftLimits()
+      clearTrackingTimer()
+      trackingGeneration++
+      tracking = null
+      trackingAtMs = undefined
+      hardwareSyncedCameraKeys.clear()
+      emitDeviceTelemetry(true)
+    },
+    retryControlBrake() {
+      return braking ?? (retryBrake ? brake(new AbortController()) : undefined)
+    },
     brakeBeforeClose() {
       if (lifetime.signal.aborted) return
       closing.abort()
@@ -2155,6 +2231,7 @@ export function createPocketSession(port: ToolPort, arm?: ArmMotion): PocketSess
     stopSteer,
     getRotationSpeed() { return rotationSpeedDegPerSec },
     getSteerCurve() { return steerCurve },
+    clearBaseline() { compareBaseline=null },
     notifyPrivacyChanged() {
       if (port.isPrivacyPaused?.()) compareBaseline = null
       emitDeviceTelemetry(true)

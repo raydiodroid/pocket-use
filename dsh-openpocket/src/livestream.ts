@@ -88,6 +88,7 @@ export function createLivestream(link: BleLink, progress?: (state: StreamState) 
       return Promise.reject(new Error('Device transaction in progress'))
     }
     if (config && state !== 'idle') return Promise.reject(new Error('Stop the previous stream before startup'))
+    if (config?.networkMode === 'usb_rndis' || config?.networkMode === 'usb_webcam') return Promise.reject(new Error('Wired control cannot start a BLE stream'))
     if (config) validateStreamConfig(config)
     // A standalone stop may be taking over a stream started by another controller.
     if (!config && firstOperation) { needsStreamStop = true; needsExit = true }

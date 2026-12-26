@@ -5,6 +5,7 @@
 #include "win_rtmp.hpp"
 #include "win_saved_wifi.hpp"
 #include "win_wic.hpp"
+#include "win_webcam.hpp"
 #include "win_wifi.hpp"
 
 #include <atomic>
@@ -104,8 +105,10 @@ int runPrivateMediaV2(const std::string& local, const std::string& peerArg, cons
     if (!isPipeStdio()) return 2;
 
     if (!parsePrivateIPv4(local)) return 2;
+    const bool usb = peerArg == "usb_rndis";
+    if (usb && (!allowedDirectPeer(local, "192.168.42.2", true) || delayArg != "-")) return 2;
     std::optional<std::string> expectedPeer;
-    if (peerArg != "-") {
+    if (!usb && peerArg != "-") {
         if (!parsePrivateIPv4(peerArg) || peerArg == local) return 2;
         expectedPeer = peerArg;
     }
@@ -182,6 +185,23 @@ int runPrivateMediaV2(const std::string& local, const std::string& peerArg, cons
 
             if (op == "clock") {
                 sendReplyValue(id, jsonDouble(nowMs()));
+                continue;
+            }
+            if (usb && (op.rfind("rtmp.", 0) == 0 || op == "sta.open" || op == "sta.close")) break;
+            if (op == "ap.open") {
+                const auto* value = args->get("peer");
+                const bool legacyAp = !usb && args->objVal.empty();
+                if (!legacyAp && (args->objVal.size() != 1u || !value || !value->isString())) break;
+                const std::string peer = legacyAp ? "192.168.2.1" : value->strVal;
+                if (!allowedDirectPeer(local, peer, usb) || expectedPeer.has_value()) break;
+                if (!mediaLane.enqueue(id, [&media, peer, usb]() { return media.openDirect(peer, usb); })) {
+                    sendReply(id, false);
+                }
+                continue;
+            }
+            if (op == "ap.close") {
+                if (!args->objVal.empty()) break;
+                if (!mediaLane.enqueue(id, [&media]() { media.closeSta(); return true; })) sendReply(id, false);
                 continue;
             }
             if (op == "rtmp.peer" && args->objVal.empty()) {
@@ -300,7 +320,7 @@ int runPrivateMediaV2(const std::string& local, const std::string& peerArg, cons
             }
             if (op == "sta.send") {
                 const auto* bytesVal = args->get("bytes");
-                if (!bytesVal || !bytesVal->isString()) {
+                if (args->objVal.size() != 1u || !bytesVal || !bytesVal->isString()) {
                     sendReply(id, false);
                     continue;
                 }
@@ -414,6 +434,12 @@ int main(int argc, char** argv) {
     if (mode == "--private-saved-wifi" && argc == 2) {
         return openpocket::runPrivateSavedWifi();
     }
+    if (mode == "--openpocket-photo" && argc == 2) {
+        return openpocket::runCropCli("0", "0", "1", "1", true);
+    }
+    if (mode == "--openpocket-webcam-v1" && argc == 5) {
+        return openpocket::runWebcam(argv[2], argv[3], argv[4]);
+    }
     if (mode == "--crop" && argc == 6) {
         return openpocket::runCropCli(argv[2], argv[3], argv[4], argv[5]);
     }
@@ -422,6 +448,9 @@ int main(int argc, char** argv) {
     }
     if (mode == "--self-test-flv" && argc == 2) {
         return openpocket::runSelfTestFlv();
+    }
+    if (mode == "--self-test-webcam" && argc == 2) {
+        return openpocket::runWebcamSelfTest();
     }
     return 2;
 }

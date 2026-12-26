@@ -142,6 +142,32 @@ func handleWifiRestore() -> Never {
     emitJSON(["ok":false])
 }
 
+if args.first == "--openpocket-webcam-v1" {
+    guard privateFD(0), privateFD(1) else { exit(2) }
+    PocketWebcam.run(args)
+}
+if args == ["--openpocket-photo"] || args.first == "--crop" {
+    guard privateFD(0), privateFD(1) else { exit(2) }
+    let crop = args.first == "--crop"
+    let numbers = args.dropFirst().compactMap { Double($0) }
+    if crop && (numbers.count != 4 || args.count != 5) { exit(2) }
+    let limit = (crop ? 1 : 25) * 1024 * 1024
+    var bytes = Data()
+    do {
+        while bytes.count <= limit {
+            guard let chunk = try FileHandle.standardInput.read(upToCount:min(65536,limit + 1 - bytes.count)),
+                  !chunk.isEmpty else { break }
+            bytes.append(chunk)
+        }
+        guard bytes.count <= limit else { exit(1) }
+        let image = crop ? pocketCrop(["jpeg":bytes.base64EncodedString(), "x":numbers[0],
+                                      "y":numbers[1], "width":numbers[2], "height":numbers[3]])
+                         : pocketPhoto(bytes)
+        guard let jpeg = image, !crop || jpeg.count <= limit else { exit(1) }
+        try FileHandle.standardOutput.write(contentsOf:jpeg)
+        exit(0)
+    } catch { exit(1) }
+}
 if args == ["--openpocket-saved-wifi"] {
     guard privateFD(0), privateFD(1), let req = readStdinJSON(limit:4096) else { emitJSON(["ok":false]) }
     emitJSON(PocketSavedWifi.perform(req))
@@ -150,8 +176,16 @@ if args == ["--openpocket-wifi-state"] { handleWifiState() }
 if args == ["--openpocket-wifi-join"] { handleWifiJoin() }
 if args == ["--openpocket-wifi-restore"] { handleWifiRestore() }
 
+// The no-argument capability check never instantiates a radio or a media session.
+let webcamBleMode = "--openpocket-webcam-ble-v1"
+if args == [webcamBleMode] {
+    guard privateFD(1) else { exit(2) }
+    print("openpocket-webcam-ble-v1")
+    exit(0)
+}
+let passiveBLE = args.count == 2 && args[0] == webcamBleMode
 let discovery = args == ["--openpocket-discover"]
-guard discovery || ((3...5).contains(args.count) && args[0] == "--openpocket-private-ipc") else {
+guard discovery || passiveBLE || ((3...5).contains(args.count) && args[0] == "--openpocket-private-ipc") else {
     print("Offline. Use the DSH panel to scan and select a Pocket 3.")
     exit(0)
 }
@@ -167,8 +201,10 @@ guard value.count == 65, value.last == 10, let token = String(data: value.dropLa
 let bound = args.count == 5 ? Double(args[4]) : nil
 guard args.count != 5 || bound != nil else { exit(2) }
 let picked = args.count >= 4 && args[3] != "-" ? args[3] : nil
+if passiveBLE && UUID(uuidString:args[1]) == nil { exit(2) }
 let broker = try FishPocketBridge(input: 0, output: 1, token: token, deviceID: discovery ? nil : args[1],
-                                  address: discovery ? nil : args[2], expectedPeer: picked, maximumDelayMs: bound)
+                                  address: discovery || passiveBLE ? nil : args[2], expectedPeer: picked,
+                                  maximumDelayMs: bound, passiveBLE: passiveBLE)
 // Parent owns this process; exit on orphaning even if the OS has buffered the last reply.
 let parentPID = getppid()
 let watchParent = DispatchSource.makeProcessSource(identifier: parentPID, eventMask: .exit, queue: .main)

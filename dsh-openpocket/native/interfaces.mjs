@@ -1,4 +1,14 @@
 import {networkInterfaces} from 'node:os'
+import {directInterface, USB_PEER} from '../lib/stream-config.js'
+
+// A subnet match is only a candidate. The selected peer still has to pass the DUML handshake.
+export function usbRndisInterfaces(interfaces=networkInterfaces()) {
+  const rows=privateInterfaces(interfaces)
+  if (rows.some(row=>row.address===USB_PEER)) return []
+  return rows.filter(({name,address})=>directInterface(address,USB_PEER) &&
+    interfaces[name].some(item=>item.address===address && !item.internal &&
+      (!item.netmask || item.netmask==='255.255.255.0') && (!item.cidr || item.cidr===address+'/24')))
+}
 
 export function privateInterfaces(interfaces=networkInterfaces(), includeHotspot=false) {
   const rows=[]

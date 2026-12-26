@@ -369,7 +369,7 @@ test('pocket_zoom invokes platform cropImage and slim console HTML contains only
   }
   apply(ctx)
   assert.deepEqual([...tools.keys()].sort(), [
-    'pocket_camera_control', 'pocket_compare_frames', 'pocket_diagnostics', 'pocket_gimbal_path',
+    'pocket_camera_control', 'pocket_compare_frames', 'pocket_diagnostics', 'pocket_fetch_media', 'pocket_gimbal_path',
     'pocket_gimbal_settings', 'pocket_look', 'pocket_move_gimbal', 'pocket_privacy_pause',
     'pocket_recenter', 'pocket_reconnect', 'pocket_status', 'pocket_stop_gimbal',
     'pocket_track_subject', 'pocket_zoom',

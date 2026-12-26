@@ -1,4 +1,4 @@
-// The fourteen pocket_* agent tools, their output renderer and the static system prompt.
+// The fifteen pocket_* agent tools, their output renderer and the static system prompt.
 // Shared by the DSH plugin entry (index.ts) and the stand-alone MCP server (mcp.ts);
 // it depends only on the domain types and pure command tables, never on the host.
 import {
@@ -10,17 +10,21 @@ import type {
   CameraAntiFlicker, CameraCaptureMode, CameraColorProfile, CameraFocusMode, CameraIso, CameraIsoMax,
   CameraPhotoCountdown, CameraPhotoRatio, CameraShutterSpeed, GimbalSpeed, GimbalWorkModeRequest, RecenterMode,
 } from './commands.js'
+import { hasLiveVideo, validWebcamRequest } from './webcam.js'
+import { mediaInput } from './sd-media.js'
+import type { MediaResult } from './sd-media.js'
+import { parsePreset, parsePresetPath, presetSlots } from './presets.js'
 import { GimbalFault } from './gimbal.js'
 import type { MotionReceipt } from './gimbal.js'
 import type { Stamp } from './bridge.js'
 import type {
   AbsoluteGimbalTarget, CameraControlInput, ControlCommandResult, DiagnosticsResult, FrameCompareInput,
   FrameCompareResult, GimbalPathInput, GimbalPathResult, GimbalSettingsInput, GimbalWaypoint, Observation,
-  PocketSession, PresetSlot, PrivacyPauseResult, ReconnectResult, Status, StopGimbalResult, TrackSubjectInput,
+  PocketSession, PrivacyPauseResult, ReconnectResult, Status, StopGimbalResult, TrackSubjectInput,
 } from './types.js'
 
 type Result =
-  | Status | Observation | MotionReceipt | ControlCommandResult | FrameCompareResult | PrivacyPauseResult
+  | Status | Observation | MediaResult | MotionReceipt | ControlCommandResult | FrameCompareResult | PrivacyPauseResult
   | StopGimbalResult | GimbalPathResult | ReconnectResult | DiagnosticsResult
 type Args = Record<string, unknown>
 
@@ -83,6 +87,10 @@ const output = {
   schema: { type: 'object' },
   render(_args: unknown, result: Result) {
     if ('attachment' in result) {
+      if ('source' in result) {
+        const {attachment, ...reference} = result
+        return [{type:'text',text:JSON.stringify(reference)}, {type:'image',attachment}]
+      }
       const { attachment, sequence, visionText, ...timing } = result
       if (visionText !== undefined) {
         if (!visionText.trim()) throw new Error('Vision provider returned an empty caption.')
@@ -125,7 +133,7 @@ export function registerTools(
 
   ctx.tools.register({
     name: 'pocket_status',
-    description: 'Read Pocket 3 link/workbench state (ble/rtmp/sta, connectionStage, panelOpen, reconnectAvailable, lastError), battery, temp, SD space, gimbal attitude/mode/presetPoses, ActiveTrack, privacyPaused, read-only watching, and cameraParams (hardwareSyncedKeys = live hardware reads). Attitude is null if telemetry >500 ms old. If canConfirmPostMotionFrame is false, calibrate receiver delay before motion.',
+    description: 'Read camera deviceProfile (unverified models are experimental), networkMode (usb_rndis provides wired control without live AV, usb_webcam provides live video and optional camera audio with webcam.controls, readback support in webcam.readback, and last sampled degree/percent values in webcamState.position), link/workbench state (ble/rtmp/sta, connectionStage, panelOpen, reconnectAvailable, lastError), battery, temp, SD space, gimbal attitude/mode/presetPoses, ActiveTrack, privacyPaused, read-only watching, and cameraParams (hardwareSyncedKeys = live hardware reads). Attitude is null if telemetry >500 ms old. If canConfirmPostMotionFrame is false, use manual control. Frame-confirmed movement needs live video and a calibrated delay.',
     parameters: noArgs, output,
     async execute(_args, exec) { return currentStatus(exec?.agent?.id) },
   })
@@ -140,6 +148,26 @@ export function registerTools(
       signal.throwIfAborted()
       if (frame.epoch !== current.epoch) throw new Error('Frame belongs to a previous stream.')
       return frame
+    },
+  })
+  ctx.tools.register({
+    name: 'pocket_fetch_media',
+    description: 'On explicit request only, read camera microSD media over the verified private link. list returns up to 30 recent DCIM items with temporary file_id, format, bytes and time. fetch_latest_photo or fetch_file returns one JPEG image attachment for detailed reading. Choose file_id from the latest list, or supply an exact /DCIM/... photo path. JPEG and supported DNG only, MP4 listing only. No recording or changes. Unavailable during privacy pause.',
+    parameters: parameters({
+      action: {type:'string',enum:['list','fetch_latest_photo','fetch_file']},
+      limit: {type:'integer',minimum:1,maximum:30,description:'Maximum entries, list only.'},
+      file_id: {type:'string',description:'Temporary photo identifier from the most recent list.'},
+      path: {type:'string',maxLength:256,description:'Explicit /DCIM/... JPEG or DNG path instead of file_id.'},
+    },['action']), output,
+    async execute(args,{signal,agent}) {
+      const input = mediaInput(args)
+      const current = active(signal,agent?.id)
+      if (current.status().privacyPaused) throw Error('隐私暂停期间无法读取相机媒体。')
+      if (!current.fetchMedia || current.status().sdReadOnly !== true) throw Error('当前会话不支持只读媒体访问。')
+      const result = await current.fetchMedia(input,signal)
+      signal.throwIfAborted()
+      if (current.status().privacyPaused || current.epoch !== resolve(agent?.id)?.epoch) throw Error('媒体请求已取消。')
+      return result
     },
   })
   ctx.tools.register({
@@ -307,12 +335,13 @@ export function registerTools(
   })
   ctx.tools.register({
     name: 'pocket_recenter',
-    description: 'Reset gimbal orientation: center (full), selfie (toggle forward 0° / selfie -180°), pitch_and_yaw, or single axis. Returns status ONLY (no image; call pocket_look if needed). 1 s throttle.',
+    description: 'USB Webcam center or pitch_and_yaw requests pan and tilt 0° only. roll_only can also affect tilt. Other modes support center (full), selfie, pitch_and_yaw or a single axis. Returns status only. Check the preview before further movement.',
     parameters: parameters({
       mode: { type: 'string', enum: Object.keys(recenterModeCodeMap), description: 'Recenter mode (selfie toggles 0° / -180°).' },
     }, ['mode']), output,
-    async execute({ mode }, { signal, agent }) {
-      if (typeof mode !== 'string' || !Object.hasOwn(recenterModeCodeMap, mode)) {
+    async execute(args, { signal, agent }) {
+      const {mode}=args
+      if (Object.keys(args).length!==1 || typeof mode !== 'string' || !Object.hasOwn(recenterModeCodeMap, mode)) {
         throw new Error('Expected recenter mode: center, selfie, pitch_and_yaw, pitch_only, roll_only, or yaw_only.')
       }
       return active(signal, agent?.id).recenter(mode as RecenterMode, signal)
@@ -320,8 +349,18 @@ export function registerTools(
   })
   ctx.tools.register({
     name: 'pocket_gimbal_settings',
-    description: 'Configure gimbal work mode, handheld follow speed, default remote rotation speed, steer curve, or session-memory A/B/C presets (cleared on disconnect; coordinates in status.presetPoses; preset.goto settles ±1.5°, returns status only). Note: tilt_locked still reports hardware gimbalMode="follow".',
+    description: 'USB Webcam accepts only webcam. See webcam.controls and webcam.readback. Readings in status.webcamState.position are sampled, not a settling guarantee. Roll can also change tilt. Never retry a motion automatically. Other modes support work mode, handheld follow speed, remote rotation speed, steer curve or named A–F presets saved locally when available. See status.presetPoses. preset.goto settles ±1.5°. tilt_locked still reports hardware gimbalMode="follow".',
     parameters: parameters({
+      webcam: {
+        type:'object',required:['axis'],additionalProperties:false,
+        description:'panTilt takes absolute pan and tilt in UVC degrees. roll takes value -30..30 degrees, zoom takes 100..400 percent. With readback use read alone, step with both integer deltas -5..5 degrees, or preset with action and slot for pan and tilt in this connection only. Steps round current angles to whole degrees.',
+        properties:{
+          axis:{type:'string',enum:['panTilt','roll','zoom','read','step','preset']},
+          action:{type:'string',enum:['save','goto','clear']},slot:{type:'string',enum:presetSlots},
+          pan:{type:'integer',minimum:-35,maximum:215},tilt:{type:'integer',minimum:-90,maximum:90},
+          value:{type:'integer',minimum:-30,maximum:400},
+        },
+      },
       mode: {
         type: 'string', enum: ['follow', 'tilt_locked', 'fpv', 'lock'],
         description: 'Handle follow mode: follow (pan+tilt), tilt_locked (pan only), fpv (3-axis), lock (world-fixed).',
@@ -345,17 +384,25 @@ export function registerTools(
       },
       preset: {
         type: 'object',
-        description: 'Save/goto/clear session-memory pose slot A/B/C (no image on goto).',
+        description: 'Save to a slot with an optional unique label (up to 32 characters). For goto/clear specify slot or exact label. If both are given they must match.',
         properties: {
           action: { type: 'string', enum: ['save', 'goto', 'clear'] },
-          slot: { type: 'string', enum: ['A', 'B', 'C'] },
+          slot: { type: 'string', enum: presetSlots },
+          label: { type: 'string', minLength: 1, maxLength: 32 },
         },
-        required: ['action', 'slot'],
+        required: ['action'],
+        anyOf: [{ required: ['slot'] }, { properties: { action: { enum: ['goto', 'clear'] } }, required: ['label'] }],
         additionalProperties: false,
       },
     }),
     output,
     async execute(args, { signal, agent }) {
+      if (Object.hasOwn(args,'webcam')) {
+        if (Object.keys(args).length!==1 || !validWebcamRequest(args.webcam)) throw Error('Invalid Webcam target.')
+        const current=active(signal,agent?.id)
+        if (!current.webcamControl) throw Error('Webcam control unavailable.')
+        return current.webcamControl(args.webcam,signal)
+      }
       const input: GimbalSettingsInput = {}
       if (args.mode !== undefined) {
         if (!['follow', 'tilt_locked', 'fpv', 'lock'].includes(String(args.mode))) throw new Error('Invalid gimbal mode.')
@@ -377,12 +424,8 @@ export function registerTools(
         input.steerCurve = args.steer_curve
       }
       if (args.preset !== undefined) {
-        const p = args.preset as Record<string, unknown>
-        if (!p || typeof p !== 'object' || !['save', 'goto', 'clear'].includes(String(p.action)) ||
-            !['A', 'B', 'C'].includes(String(p.slot))) {
-          throw new Error('Expected preset with action (save|goto|clear) and slot (A|B|C).')
-        }
-        input.preset = { action: p.action as 'save' | 'goto' | 'clear', slot: p.slot as PresetSlot }
+        input.preset = parsePreset(args.preset)
+        if (!input.preset) throw Error('Expected a valid preset slot A–F or a unique name of up to 32 characters. Saving requires a slot.')
       }
       if (!input.mode && !input.speed && input.rotationSpeedDegPerSec === undefined && !input.steerCurve && !input.preset) {
         throw new Error('Specify at least one of mode, speed, rotation_speed_deg_per_sec, rotation_speed_preset, steer_curve, or preset.')
@@ -394,7 +437,7 @@ export function registerTools(
   })
   ctx.tools.register({
     name: 'pocket_camera_control',
-    description: 'Adjust or sync Pocket 3 camera settings. Livestream-ready (ActiveTrack OFF): zoom, focus_mode, product_showcase, exposure_mode, shutter_speed, ev, iso, iso_max, ae_lock, anti_flicker, white_balance, sync_params, action="record_start"/"record_stop". Mutually exclusive while ActiveTrack 6.0 is locked (0xe3 — stop tracking first): exposure_mode="manual" (and manual shutter/ISO), focus_mode="single", product_showcase=true. Non-livestream modes only: action="photo" (0xd9), med_tele (0xe3), color="hlg"/"dlog_m" (0xe3), photo_countdown (0xdf), photo_ratio. Readback: sync_params queries hardware for shutterSpeed/iso/aeLock/isoMax/productShowcase/audioParamHex (see status.cameraParams.hardwareSyncedKeys); other settings cache ACK only (verify via pocket_look); record_start/stop updates status.camera.recording ~1 s later; photo ACK returns no SD path.',
+    description: 'USB Webcam supports only zoom or sync_params=true alone. Check status.webcamState.position for UVC readings. Other connections can adjust or sync camera settings. Livestream-ready (ActiveTrack OFF): zoom, focus_mode, product_showcase, exposure_mode, shutter_speed, ev, iso, iso_max, ae_lock, anti_flicker, white_balance, sync_params, action="record_start"/"record_stop". Mutually exclusive while ActiveTrack 6.0 is locked (0xe3 — stop tracking first): exposure_mode="manual" (and manual shutter/ISO), focus_mode="single", product_showcase=true. Non-livestream modes only: action="photo" (0xd9), med_tele (0xe3), color="hlg"/"dlog_m" (0xe3), photo_countdown (0xdf), photo_ratio. Readback: sync_params queries hardware for shutterSpeed/iso/aeLock/isoMax/productShowcase/audioParamHex (see status.cameraParams.hardwareSyncedKeys); other settings cache ACK only (verify via pocket_look); record_start/stop updates status.camera.recording ~1 s later; photo ACK returns no SD path.',
     parameters: parameters({
       zoom: { type: 'number', description: 'Digital zoom 1.0–4.0x (20–80 mm eq.).' },
       med_tele: { type: 'boolean', description: '2x Med-Tele crop (non-livestream only).' },
@@ -522,6 +565,9 @@ export function registerTools(
       if (actionKeys.length === 0) throw new Error('Specify at least one camera control parameter or sync_params=true.')
       const current = active(signal, agent?.id)
       if (!current.cameraControl) throw new Error('Camera controls unavailable on this session.')
+      // Every accepted camera argument maps to exactly one typed field. Reject
+      // extra data before a mixed request can turn into a partial hardware write.
+      if (Object.keys(args).length!==Object.keys(input).length) throw Error('Unexpected camera control parameter.')
       return current.cameraControl(input, signal)
     },
   })
@@ -591,7 +637,7 @@ export function registerTools(
   })
   ctx.tools.register({
     name: 'pocket_privacy_pause',
-    description: 'Host-side soft pause/resume of video, audio, and local streams without dropping BLE/RTMP/STA. While paused: clears compare baseline and blocks image tools; status/non-image controls remain live and camera hardware stays on.',
+    description: 'Host-side soft pause/resume of video, audio, and local streams without dropping BLE/RTMP/STA. While paused: clears compare baseline and blocks image tools; Webcam blocks motion until resumed. For other modes non-image controls remain live. Pause may leave camera hardware active.',
     parameters: parameters({
       paused: { type: 'boolean', description: 'true to drop frames/audio; false to resume a pause started by this session (operator pauses require panel resume).' },
     }, ['paused']),
@@ -621,14 +667,14 @@ export function registerTools(
   })
   ctx.tools.register({
     name: 'pocket_gimbal_path',
-    description: 'Blocking multi-waypoint gimbal patrol or continuous gesture over saved A/B/C presets or explicit handle-relative waypoints. Use dwell_ms=0 to blend seamlessly without pauses (end gestures level, roll_deg=0). speed_* overrides this call only (see effectiveRateDegPerSec). Returns final status ONLY (no intermediate images). Cancellable via pocket_stop_gimbal.',
+    description: 'Blocking multi-waypoint gimbal patrol or continuous gesture over saved A–F slots or preset names or explicit handle-relative waypoints. Use dwell_ms=0 to blend seamlessly without pauses (end gestures level, roll_deg=0). speed_* overrides this call only (see effectiveRateDegPerSec). Returns final status ONLY (no intermediate images). Cancellable via pocket_stop_gimbal.',
     parameters: parameters({
       presets: {
         type: 'array',
-        items: { type: 'string', enum: ['A', 'B', 'C'] },
+        items: { type: 'string', minLength: 1, maxLength: 32 },
         minItems: 2,
         maxItems: 6,
-        description: '2–6 saved preset slots (exclusive with waypoints).',
+        description: '2–6 saved slots or exact names (exclusive with waypoints).',
       },
       waypoints: {
         type: 'array',
@@ -678,11 +724,8 @@ export function registerTools(
         ...(loops !== undefined ? { loops } : {}),
       }
       if (args.presets !== undefined) {
-        if (!Array.isArray(args.presets) || args.presets.length < 2 || args.presets.length > 6 ||
-            args.presets.some(s => !['A', 'B', 'C'].includes(String(s)))) {
-          throw new Error('Expected presets array of 2–6 slots (A|B|C).')
-        }
-        input.presets = args.presets as PresetSlot[]
+        input.presets = parsePresetPath(args.presets)
+        if (!input.presets) throw Error('Expected 2–6 preset slots or names.')
       } else {
         if (!Array.isArray(args.waypoints) || args.waypoints.length < 1 || args.waypoints.length > 8) {
           throw new Error('Expected 1–8 waypoints.')
@@ -732,12 +775,13 @@ export function registerTools(
     async execute(_args, { signal, agent }) {
       signal.throwIfAborted()
       const live = resolve(agent?.id)
-      if (live && live.status().rtmp === 'streaming') {
+      const state = live?.status()
+      if (state && (hasLiveVideo(state) || state.networkMode === 'usb_rndis' && state.control === 'sta')) {
         return {
           connected: true,
           alreadyConnected: true,
           stage: 'connected',
-          message: 'Pocket 3 已处于连接状态，无需重连。',
+          message: state.networkMode === 'usb_rndis' ? 'USB 有线控制已连接。' : 'Pocket 3 已处于连接状态，无需重连。',
           status: currentStatus(agent?.id),
         }
       }
@@ -811,10 +855,13 @@ const OPENPOCKET_STATIC_SYSTEM_PROMPT = [
   '- 绝对目标与机械限位均以相对手柄角 yawRelativeDeg 为准（非世界角 attitude.yawDeg）：yawRelativeDeg 范围 [-235°, +58°]（0° 为正前，-180° 为自拍位；+yaw_delta_deg 向右转且 yawRelativeDeg 减小），pitch 范围 [-70°, +120°]，roll 范围 [-45°, +45°]。',
   '- 触发机械限位后，按报错指示向反方向退出或调用 pocket_recenter。',
   '工具职责与规则：',
+  '- 仅在用户明确请求查看相机卡内媒体时使用 pocket_fetch_media。list 只列最近的脱敏信息，按 file_id 获取单张照片，或用 fetch_latest_photo 查看最新照片。旧照片不代表当前取景。',
+  '- USB 有线模式（networkMode="usb_rndis"）仅支持设备控制和按需读卡，无实时音视频。不要发起取景、跟踪或需要移动后取景的操作。',
+  '- USB Webcam 用 pocket_gimbal_settings 的 webcam 参数发送 webcam.controls 列出的绝对目标。webcam.readback 为 true 时可用 axis=read 刷新 webcamState.position，也可用 step 步进和 preset 操作本次连接的 A–F 水平俯仰机位。可单独用 pocket_camera_control.zoom 调变焦，pocket_recenter.center 只归零水平和俯仰。横滚可能改变俯仰。读回不证明停稳，勿自动重发。Webcam 无 DUML、ActiveTrack、制动或读卡。以下运动和相机设置建议仅适用于支持这些能力的连接。',
   '- 视觉与追踪：查看画面或寻找目标直接调用 pocket_look；放大细节用 pocket_zoom（远距细节不足时先用 pocket_camera_control 调整 zoom）；pocket_compare_frames 仅用于静态场景周期性变化检测。人物或主体偏心且需居中/持续跟随时，直接从最新画面估算归一化左上角框调用 pocket_track_subject(action="start") 启动 ActiveTrack 6.0；静物构图或需手动曝光/单次对焦时使用 pocket_move_gimbal。',
-  '- 云台运动：单次取景移动用 pocket_move_gimbal（返回已知方位优先使用 target_yaw_relative_deg；若返回 outcome="partial"，表示动作可能已执行但取帧期间姿态变化，禁止为补图重复移动，应先查 pocket_status 并在稳定后调用 pocket_look）；复位或切换正/自拍用 pocket_recenter；多点巡航或连续轨迹用 pocket_gimbal_path；工作模式、转速与 A/B/C 机位用 pocket_gimbal_settings；紧急刹停用 pocket_stop_gimbal（制动未确认时须重试并等待稳定）。当 pocket_status.canConfirmPostMotionFrame 为 false 时，须先提示用户标定接收延迟再执行移动取景。',
+  '- 云台运动：单次取景移动用 pocket_move_gimbal（返回已知方位优先使用 target_yaw_relative_deg；若返回 outcome="partial"，表示动作可能已执行但取帧期间姿态变化，禁止为补图重复移动，应先查 pocket_status 并在稳定后调用 pocket_look）；复位或切换正/自拍用 pocket_recenter；多点巡航或连续轨迹用 pocket_gimbal_path；工作模式、转速与 A–F 命名机位用 pocket_gimbal_settings；紧急刹停用 pocket_stop_gimbal（制动未确认时须重试并等待稳定）。当 pocket_status.canConfirmPostMotionFrame 为 false 时，须先提示用户标定接收延迟再执行移动取景。',
   '- 相机、隐私与诊断：相机参数与录影用 pocket_camera_control；暂停或恢复音视频流用 pocket_privacy_pause；读取连接、电量、姿态与配置状态用 pocket_status；排查连接或运行异常用 pocket_diagnostics。',
-  '- 连接边界：未连接时不会在后台自动重连，禁止通过 shell 查找图像文件或使用 bash sleep 轮询等待。用户要求连接且 pocket_status.reconnectAvailable 不为 false 时，可调用 pocket_reconnect 执行受控 STA 重连（仅匹配上次单台设备与已存 Wi-Fi，严禁切换本机网络）；首次连接、更换设备/Wi-Fi 或上次为 AP 模式时，提示用户输入 `/pocket` 或点击右侧栏 OpenPocket 卡片重新填写，并说明插件出于安全仅保留最近一次单条记录。当前模型不支持图像输入时，提示切换视觉模型。',
+  '- 连接边界：仅在操作者开启自动恢复且已验证的 STA 会话意外中断时才尝试后台重连，禁止通过 shell 查找图像文件或使用 bash sleep 轮询等待。用户要求连接且 pocket_status.reconnectAvailable 不为 false 时，可调用 pocket_reconnect 执行受控 STA 重连（仅匹配上次单台设备与已存 Wi-Fi，严禁切换本机网络）；首次连接、更换设备/Wi-Fi 或上次为 AP 模式时，提示用户输入 `/pocket` 或点击右侧栏 OpenPocket 卡片重新填写，并说明插件出于安全仅保留最近一次单条记录。当前模型不支持图像输入时，提示切换视觉模型。',
 ].join('\n')
 
 export function buildOpenPocketSystemPrompt(): string {

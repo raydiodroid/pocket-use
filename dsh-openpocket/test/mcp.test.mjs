@@ -54,25 +54,25 @@ test('extractWindowsPathsFromPatchYml parses DSH cordis.patch.yml windowsPaths c
     '  dsh-openpocket:',
     '    sessionScope: shared',
     '    windowsPaths:',
-    '      python: "C:\\\\Users\\\\alice\\\\Python312\\\\python.exe"',
-    "      worker: 'C:\\Users\\alice\\OpenPocket\\worker.py'",
-    '      ble: C:\\Users\\alice\\OpenPocket\\OpenPocketBLE.exe',
-    '      ffmpeg: C:\\Users\\alice\\ffmpeg.exe # trailing comment',
+    '      python: "C:\\\\Profiles\\\\alice\\\\Python312\\\\python.exe"',
+    "      worker: 'C:\\Profiles\\alice\\OpenPocket\\worker.py'",
+    '      ble: C:\\Profiles\\alice\\OpenPocket\\OpenPocketBLE.exe',
+    '      ffmpeg: C:\\Profiles\\alice\\ffmpeg.exe # trailing comment',
     '  other-plugin:',
     '    foo: bar',
   ].join('\n')
   const parsed = extractWindowsPathsFromPatchYml(sample)
   assert.deepEqual(parsed, {
-    python: 'C:\\Users\\alice\\Python312\\python.exe',
-    worker: 'C:\\Users\\alice\\OpenPocket\\worker.py',
-    ble: 'C:\\Users\\alice\\OpenPocket\\OpenPocketBLE.exe',
-    ffmpeg: 'C:\\Users\\alice\\ffmpeg.exe',
+    python: 'C:\\Profiles\\alice\\Python312\\python.exe',
+    worker: 'C:\\Profiles\\alice\\OpenPocket\\worker.py',
+    ble: 'C:\\Profiles\\alice\\OpenPocket\\OpenPocketBLE.exe',
+    ffmpeg: 'C:\\Profiles\\alice\\ffmpeg.exe',
   })
   assert.equal(extractWindowsPathsFromPatchYml('plugins:\n  dsh-openpocket:\n    sessionScope: shared\n'), null)
   assert.equal(extractWindowsPathsFromPatchYml('windowsPaths:\n  python: \\\\unc\\bad.exe\n  worker: C:\\a\\worker.py\n  ble: C:\\a\\b.exe\n  ffmpeg: C:\\a\\f.exe\n'), null)
 })
 
-test('MCP stdio server handles handshake, 15 tools, live JPEG pocket_look, privacy pause, and cancellation', async () => {
+test('MCP stdio server handles handshake, 16 tools, live JPEG pocket_look, privacy pause, and cancellation', async () => {
   const attachments = createMemoryAttachmentStore(8)
   const mock = mockBridge('mock')
   const host = createPocketHost({
@@ -123,12 +123,12 @@ test('MCP stdio server handles handshake, 15 tools, live JPEG pocket_look, priva
 
     const listed = await rpcRoundTrip(input, output, { jsonrpc: '2.0', id: 3, method: 'tools/list' })
     const toolNames = listed.result.tools.map(t => t.name)
-    assert.equal(toolNames.length, 15)
+    assert.equal(toolNames.length, 16)
     for (const expected of [
       'pocket_console', 'pocket_status', 'pocket_look', 'pocket_zoom', 'pocket_move_gimbal',
       'pocket_recenter', 'pocket_gimbal_settings', 'pocket_camera_control', 'pocket_track_subject',
       'pocket_compare_frames', 'pocket_privacy_pause', 'pocket_stop_gimbal', 'pocket_gimbal_path',
-      'pocket_reconnect', 'pocket_diagnostics',
+      'pocket_reconnect', 'pocket_diagnostics', 'pocket_fetch_media',
     ]) {
       assert.ok(toolNames.includes(expected), `Missing tool ${expected}`)
     }
@@ -275,6 +275,7 @@ test('openpocket-mcp CLI parses flags cleanly and spawns end-to-end over stdio w
     consoleStateFile: undefined,
     openBrowser: true,
     noConsole: false,
+    codexSidebar: false,
     help: false,
   })
   assert.equal(
@@ -287,7 +288,7 @@ test('openpocket-mcp CLI parses flags cleanly and spawns end-to-end over stdio w
   const rt = await startOpenPocketMcp({ noConsole: true }, { log: () => {} })
   try {
     const res = await rt.server.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
-    assert.equal(res.result.tools.length, 15)
+    assert.equal(res.result.tools.length, 16)
     const diag = await rt.server.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'pocket_diagnostics', arguments: { limit: 5 } } })
     assert.equal(diag.result.isError, false)
     const diagBody = JSON.parse(diag.result.content[0].text)

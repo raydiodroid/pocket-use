@@ -46,7 +46,8 @@ public:
                   double width,
                   double height,
                   float quality,
-                  std::vector<uint8_t>& outJpeg);
+                  std::vector<uint8_t>& outJpeg,
+                  bool photo = false);
 
 private:
     bool encodeBgr24ToJpeg(const uint8_t* bgr,
@@ -61,6 +62,6 @@ private:
 };
 
 // --crop <x> <y> <width> <height>: read raw JPEG on stdin pipe, write cropped JPEG to stdout pipe.
-int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh);
+int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh, bool photo = false);
 
 }  // namespace openpocket

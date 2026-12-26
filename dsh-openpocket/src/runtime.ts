@@ -3,16 +3,27 @@ import type { DiagnosticRecord } from './diagnostic-log.js'
 import type { AbsoluteGimbalTarget, CameraControlInput, FrameCompareInput, GimbalPathInput, GimbalSettingsInput, MoveGimbalOptions, Observation, Status, StopGimbalInput, TrackSubjectInput, VelocityGimbalInput } from './types.js'
 import type { RecenterMode } from './commands.js'
 import type { WatchOptions } from './observation.js'
+import { validWebcamControl, validWebcamRequest, webcamMatches, webcamPosition } from './webcam.js'
+import {watchWebcamTelemetry} from './webcam-telemetry.js'
+import type { WebcamControl, WebcamRequest, WebcamPosition, WebcamState } from './webcam.js'
+import type { ControlCommandResult } from './types.js'
 import { ObservationGate } from './observation.js'
 import { EchoGuard, VoicePipeline } from './speech.js'
 import type { SpeechHooks, SpeechProvider } from './speech.js'
+import type { PresetPoses, PresetStore } from './presets.js'
 import { createPocketSession } from './pocket-session.js'
 import type { DeviceTelemetrySnapshot } from './pocket-session.js'
 import { GimbalFault, manualFailure } from './gimbal.js'
 import type { Motion } from './gimbal.js'
+import { untilAbort, waitForRetry } from './transaction.js'
+import type { PanelRecovery } from './panel-types.js'
 import { openDatalink, repeatAppPresence } from './datalink.js'
 
 export interface Services extends SpeechHooks {
+  fetchMedia?: import('./types.js').PocketSession['fetchMedia']
+  revokeMediaAccess?(): void
+  invalidatePictures?(): void
+  presetStore?: PresetStore
   // The DSH adapter resumes a bound main session and returns its decision.
   wake(frames: readonly VideoFrame[], signal: AbortSignal): Promise<'NO_OP' | { reply: AsyncIterable<string> }>
   reclaim(count: number): void
@@ -36,7 +47,8 @@ export interface Services extends SpeechHooks {
   onOwned?(): void
   attitudeChanged?(attitude: NonNullable<Status['attitude']>): void
   deviceTelemetryChanged?(telemetry: DeviceTelemetrySnapshot): void
-  closed?(): void
+  closed?(reason?: 'unexpectedDrop'): void
+  recovery?(state: PanelRecovery | null): void
   profileChanged?(profile: '480p' | '720p' | '1080p'): void
   quiet(): boolean
 }
@@ -46,30 +58,46 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   services: Services, provider: SpeechProvider | undefined, options: {
     execute: boolean; confirmRisk: boolean; observe?: boolean; watchOptions?: Partial<WatchOptions>; input?: InputMode; delayMs: number; jitterMs: number
     localConsole?: boolean; controlRoute?: 'ble' | 'sta'; profile?: '480p'|'720p'|'1080p'; signal?: AbortSignal
-    existingSta?: Awaited<ReturnType<typeof openDatalink>>; apDirect?: boolean; frameDelayMs?: number
+    staRetryDelaysMs?: readonly [number, number]
+    existingSta?: Awaited<ReturnType<typeof openDatalink>>; apDirect?: boolean; usbRndis?: boolean; webcam?:HardwareBridge['webcam']; frameDelayMs?: number
   }) {
   if (options.execute !== true || options.confirmRisk !== true) throw new Error('Session requires execute and risk confirmation.')
   const epoch = bridge.lifecycle.now().epoch
-  const inputMode = options.input ?? 'camera_mic'
+  const usb = options.usbRndis === true
+  const webcam = options.webcam
+  const silent = usb || webcam?.info.audio===false
+  const inputMode = webcam ? 'camera_mic' : options.input ?? 'camera_mic'
   if (!['camera_mic', 'user_mic', 'both'].includes(inputMode)) throw new Error('Unknown microphone selection.')
   const abort = new AbortController()
   const transport = new AbortController()
   let awaitingBrake = false
   options.signal?.throwIfAborted()
+  let initialPresets: PresetPoses | undefined
+  if (services.presetStore) {
+    try { initialPresets = await services.presetStore.load() } catch { initialPresets = {} }
+    options.signal?.throwIfAborted()
+  }
   const route = options.controlRoute ?? 'ble'
   let sta: Awaited<ReturnType<typeof openDatalink>> | undefined = options.existingSta
   const gate = new ObservationGate(epoch, options.watchOptions)
   const unsubscribe: (() => void)[] = []
-  if (sta) {
-    unsubscribe.push(() => { void sta?.close().catch(() => services.report('STA close unconfirmed')); sta = undefined })
-  }
+  let mounted = false
+  let controlGeneration = 0
+  let recoveringSta: AbortController | undefined
+  unsubscribe.push(() => {
+    controlGeneration++
+    void sta?.close().catch(() => services.report('STA close unconfirmed'))
+    sta = undefined
+  })
   const taps = new Set<(bytes: Uint8Array, channel?: 'FFF4' | 'FFF5', received?: Stamp) => void>()
-  let active = true, watching = options.observe === true, ticket: number | null = null
+  let active = true, watching = !usb && options.observe === true, ticket: number | null = null
   let wakeAbort: AbortController | undefined
-  const view: ViewState = { muted: false, watching, layout: 'embodied', previewVisible: true, previewId: media.previewId,
+  const view: ViewState = { ...(usb ? {networkMode:'usb_rndis'} : {}),
+    ...(webcam ? {networkMode:'usb_webcam',webcam:webcam.info} : {}), muted: false, watching, layout: 'embodied',
+    previewVisible: !usb, previewId: usb ? null : media.previewId,
     inputMode, profile: options.profile ?? '480p', subtitle: '', expressionImage: null, cardImage: null,
-    ble: options.apDirect ? 'disconnected' : 'connected', rtmp: 'streaming', sta: options.existingSta ? 'connected' : 'disconnected',
-    dsh: options.localConsole ? 'disconnected' : 'connected', model: 'unknown', activeInputs: inputMode === 'both' ? ['camera_mic', 'user_mic'] : [inputMode],
+    ble: options.apDirect || webcam ? 'disconnected' : 'connected', rtmp: usb || webcam ? 'stopped' : 'streaming', sta: options.existingSta ? 'connected' : 'disconnected',
+    dsh: options.localConsole ? 'disconnected' : 'connected', model: 'unknown', activeInputs: silent ? [] : inputMode === 'both' ? ['camera_mic', 'user_mic'] : [inputMode],
     privacyPaused: services.isPrivacyPaused?.() === true }
   let resumeAfter = -Infinity
   let operatorPaused = view.privacyPaused === true
@@ -80,8 +108,13 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     reply: (source, text, signal) => services.reply(source, text, signal),
     caption(text) { if (active) { view.subtitle = text; render(); services.caption?.(text) } },
   }, inputMode, new EchoGuard(options.delayMs, options.jitterMs))
+  // This capture lease has no playback port. Keep captions and voice input active.
+  if (webcam) { voice.setMuted(true); view.muted=true }
   const raw = createPocketSession({
-    epoch, now: () => bridge.lifecycle.now(), status: () => services.status(),
+    epoch, now: () => bridge.lifecycle.now(), status: () => {
+      const state = services.status()
+      return route === 'sta' && !sta ? { ...state, control: 'none', sdReadOnly:false } : state
+    },
     ...(route === 'sta' ? {
       route: 'sta' as const,
       onSta(fn: (data: Uint8Array, received?: Stamp) => void) {
@@ -96,6 +129,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       onBle(fn: (data: Uint8Array, channel?: 'FFF4' | 'FFF5', received?: Stamp) => void) { taps.add(fn); return () => { taps.delete(fn) } },
       writeBle: (bytes: Uint8Array, signal: AbortSignal) => link.writeFFF5(bytes, signal),
     }),
+    initialPresets, presetStore: services.presetStore,
     attitudeChanged: services.attitudeChanged,
     deviceTelemetryChanged: services.deviceTelemetryChanged,
     trace: services.trace,
@@ -119,18 +153,165 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   }
   function observedMotionSignal(s: AbortSignal) {
     s.throwIfAborted()
+    if (webcam) throw Error('Webcam 仅支持已开放的 UVC 绝对目标。')
+    if (usb) throw Error('USB 有线模式无实时画面，无法确认转稳后的图像。请使用控制台手动控制。')
     if (services.status().canConfirmPostMotionFrame === false)
       throw Error('接收延迟上界未标定，无法验证转稳后的新画面。本次未移动云台。请标定后重新连接，或使用工作台手动控制。')
     return motionSignal(s)
   }
+  let settingWebcam=false
+  let changingScene=false
+  let scene=new AbortController()
+  async function withScene<T>(s:AbortSignal,task:(signal:AbortSignal)=>Promise<T>):Promise<T> {
+    if (!webcam) return task(AbortSignal.any([s,abort.signal]))
+    if (changingScene) throw Error('Webcam 正在调整构图，请稍后取图。')
+    const signal=AbortSignal.any([s,abort.signal,scene.signal])
+    const result=await task(signal)
+    signal.throwIfAborted()
+    return result
+  }
+  let privacyChange:Promise<void>|undefined
+  let webcamGeneration=0
+  let readOnRelease=false
+  let webcamPresets:WebcamState['presets']=Object.freeze({})
+  const telemetry=webcam?.openTelemetry && watchWebcamTelemetry(webcam.openTelemetry,data=>{
+    if (!active || view.privacyPaused) return
+    view.webcamTelemetry=data
+    render()
+  })
+  function publishWebcam(position?:WebcamPosition) {
+    if (!active || !webcam?.info.readback || view.privacyPaused) return
+    view.webcamState=Object.freeze({presets:webcamPresets,...(position?{position}:{})})
+    telemetry?.compare(position)
+    render()
+  }
+  async function webcamControl(request:WebcamRequest,s:AbortSignal):Promise<ControlCommandResult> {
+    if (!active || !webcam || view.privacyPaused || privacyChange || settingWebcam || !validWebcamRequest(request))
+      throw Error('Webcam 控制不可用、忙碌或超出范围。')
+    const input={...request}
+    const device=webcam
+    const generation=webcamGeneration
+    const readback=device.info.readback && device.readControl
+    const movement=input.axis!=='read' && (input.axis!=='preset' || input.action==='goto')
+    if (input.axis==='read' ? !readback :
+        input.axis==='step' || input.axis==='preset' ? !readback || !device.info.controls.includes('panTilt') :
+        !device.info.controls.includes(input.axis)) throw Error('当前 Webcam 助手或相机不支持此项控制。')
+    const signal=motionSignal(s,movement)
+    function check() {
+      signal.throwIfAborted()
+      if (!active || generation!==webcamGeneration || view.privacyPaused || privacyChange)
+        throw Error('Webcam 会话状态已改变，操作已中止。')
+    }
+    async function read() {
+      check()
+      try {
+        const raw=await device.readControl!(signal)
+        check()
+        return webcamPosition(raw,device.info)
+      } catch {
+        check()
+        publishWebcam()
+        throw Error('无法读取当前 UVC 位置，请检查连接后刷新。')
+      }
+    }
+    let sent=false
+    settingWebcam=true
+    try {
+      check()
+      let target:WebcamControl
+      if (input.axis==='read') {
+        const position=await read()
+        check()
+        publishWebcam(position)
+        return {applied:[],notes:['已读取 UVC 当前值。'],status:session.status()}
+      } else if (input.axis==='preset' && input.action==='clear') {
+        const presets={...webcamPresets}
+        delete presets[input.slot]
+        webcamPresets=Object.freeze(presets)
+        publishWebcam(view.webcamState?.position)
+        return {applied:['webcam=clear:'+input.slot],notes:['已清除此连接的机位。'],status:session.status()}
+      } else if (input.axis==='preset' && input.action==='goto') {
+        const point=webcamPresets[input.slot]
+        if (!point) throw Error('该 Webcam 机位为空。')
+        target={axis:'panTilt',...point}
+      } else if (input.axis==='step' || input.axis==='preset') {
+        // The camera reports arcseconds even though it accepts only whole degrees.
+        // Always derive a new target from this device, never from stale UI state.
+        const position=await read()
+        check()
+        if (position.pan===undefined || position.tilt===undefined) throw Error('缺少水平或俯仰读数。')
+        const pan=Math.round(position.pan)||0,tilt=Math.round(position.tilt)||0
+        if (input.axis==='preset') {
+          webcamPresets=Object.freeze({...webcamPresets,[input.slot]:Object.freeze({pan,tilt})})
+          publishWebcam(position)
+          return {applied:['webcam=save:'+input.slot],notes:['已按整度保存本次连接的水平与俯仰。'],status:session.status()}
+        }
+        target={axis:'panTilt',pan:pan+input.pan,tilt:tilt+input.tilt}
+      } else target=input
+      if (!validWebcamControl(target)) throw Error('本次步进会越过 Webcam 行程边界，未移动。')
+      check()
+      sent=true
+      changingScene=true
+      telemetry?.compare()
+      scene.abort()
+      services.invalidatePictures?.()
+      raw.clearBaseline()
+      gate.resetScene()
+      await device.setControl(target,signal)
+      check()
+      const applied=['webcam='+target.axis]
+      if (!readback) return {applied,notes:['驱动已接受绝对目标，未确认机身位置或停稳。'],status:session.status()}
+      // Sample after the initial response. This is not a mechanical settle time.
+      // Zoom can still report its previous value at 220 ms on Pocket 3.
+      await waitForRetry(target.axis==='zoom'?900:220,signal)
+      check()
+      let position:WebcamPosition
+      try { position=await read() }
+      catch {
+        check()
+        return {applied,notes:['驱动已接受目标，读回失败。请刷新，勿自动重发。'],status:session.status()}
+      }
+      check()
+      publishWebcam(position)
+      const webcamMatch=webcamMatches(position,target)
+      const notes=[webcamMatch?'读回与目标一致，未确认物理停稳。':'读回与目标有偏差，请核对画面，勿自动重发。']
+      if (target.axis==='roll') notes.push('横滚可能改变俯仰。')
+      return {applied,webcamMatch,notes,status:session.status()}
+    } catch (error) {
+      if (!sent) throw error
+      if (generation===webcamGeneration) publishWebcam()
+      signal.throwIfAborted()
+      throw Error('Webcam 控制未获确认，部分目标可能已执行。请核对画面，勿自动重发。')
+    } finally {
+      settingWebcam=false
+      if (sent) {
+        scene=new AbortController()
+        changingScene=false
+        services.invalidatePictures?.()
+        raw.clearBaseline()
+        gate.resetScene()
+      }
+      if (readOnRelease) {
+        readOnRelease=false
+        if (active && !view.privacyPaused && !privacyChange)
+          void webcamControl({axis:'read'},abort.signal).catch(()=>{})
+      }
+    }
+  }
   const session = {
     epoch, status: (): Status => {
       const state = raw.status()
-      return active ? { ...state, activeInputs: view.activeInputs, watching } : { ...state, ble: 'disconnected', rtmp: 'stopped', control: 'none',
+      return active ? { ...state,activeInputs:view.activeInputs,watching,
+        ...(view.webcamState ? {webcamState:view.webcamState} : {}) } : { ...state, webcam:undefined, ble: 'disconnected', rtmp: 'stopped', control: 'none',
         attitude: null, activeInputs: [], watching: false, batteryPercent: null, batteryCharging: null, temperatureC: null, overheat: null }
     },
-    look: (v: 'stable'|'recent', s: AbortSignal) => raw.look(v, AbortSignal.any([s, abort.signal])),
-    zoom: (r: CropRegion, s: AbortSignal) => raw.zoom!(r, AbortSignal.any([s, abort.signal])),
+    async fetchMedia(input: import('./sd-media.js').MediaInput,s:AbortSignal) {
+      if (view.privacyPaused) throw Error('隐私暂停期间无法读取相机媒体。')
+      if (!active || !services.fetchMedia || (route === 'sta' && !sta)) throw Error('相机只读媒体服务不可用。')
+      return services.fetchMedia(input,AbortSignal.any([s,abort.signal]))
+    },
+    look: (v: 'stable'|'recent', s: AbortSignal) => withScene(s,signal=>raw.look(v,signal)),
+    zoom: (r: CropRegion, s: AbortSignal) => withScene(s,signal=>raw.zoom!(r,signal)),
     // Tool API convention: +yaw_delta_deg pans RIGHT (-dYawRel), +pitch_delta_deg tilts UP (+dLevelPitch).
     // tools.ts uses pose-aligned signs (+yaw = +dYawRel left, +pitch = +dLevelPitch up) and applies wire-sign compensation internally.
     move(y: number, p: number, s: AbortSignal, speedDegPerSec?: number, options?: MoveGimbalOptions) {
@@ -145,32 +326,52 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         ...(input.yawDps !== undefined ? { yawDps: -input.yawDps } : {}),
       }, observedMotionSignal(s))
     },
-    recenter(m: RecenterMode, s: AbortSignal) { return raw.recenter(m, motionSignal(s)) },
+    recenter(m: RecenterMode, s: AbortSignal) {
+      if (webcam) {
+        if (m==='pitch_and_yaw' || m==='center') return webcamControl({axis:'panTilt',pan:0,tilt:0},s).then(r=>r.status)
+        if (m==='roll_only') return webcamControl({axis:'roll',value:0},s).then(r=>r.status)
+        return Promise.reject(Error('Webcam 支持水平和俯仰同时回中，或单独横滚归零。'))
+      }
+      return raw.recenter(m, motionSignal(s))
+    },
+    webcamControl,
     gimbalSettings(input: GimbalSettingsInput, s: AbortSignal) {
+      if (webcam) return Promise.reject(Error('Webcam 仅支持已开放的 UVC 绝对目标。'))
       return raw.gimbalSettings!(input, input.preset?.action === 'goto' ? motionSignal(s) : AbortSignal.any([s, abort.signal]))
     },
     cameraControl(input: CameraControlInput, s: AbortSignal) {
+      if (webcam) {
+        if (Object.keys(input).length===1) {
+          if (input.syncParams===true) return webcamControl({axis:'read'},s)
+          if (typeof input.zoom==='number' && Number.isFinite(input.zoom) && input.zoom>=1 && input.zoom<=4)
+            return webcamControl({axis:'zoom',value:Math.round(input.zoom*100)},s)
+        }
+        return Promise.reject(Error('Webcam 仅支持单独调节变焦或同步 UVC 读数。'))
+      }
       return raw.cameraControl!(input, AbortSignal.any([s, abort.signal]))
     },
     trackSubject(input: TrackSubjectInput, s: AbortSignal) {
+      if (webcam) return Promise.reject(Error('Webcam 不支持 ActiveTrack。'))
       return raw.trackSubject!(input, input.action === 'start' ? motionSignal(s) : AbortSignal.any([s, abort.signal]))
     },
     compareFrames(input: FrameCompareInput, s: AbortSignal) {
-      return raw.compareFrames!(input, AbortSignal.any([s, abort.signal]))
+      return withScene(s,signal=>raw.compareFrames!(input,signal))
     },
     async setPrivacyPause(paused: boolean, s: AbortSignal, requester?: string) {
       s.throwIfAborted()
       abort.signal.throwIfAborted()
       if (!paused && view.privacyPaused && (operatorPaused || pausedBy !== requester))
         throw new Error('隐私暂停只能由发起暂停的会话或操作者在控制台恢复。')
-      if (paused && !view.privacyPaused) pausedBy = requester
-      changePrivacy(paused)
+      if (paused && !privacyTarget) pausedBy = requester
+      await changePrivacy(paused)
       return {paused, status: session.status()}
     },
     stopGimbal(input: StopGimbalInput, s: AbortSignal) {
+      if (webcam) return Promise.reject(Error('Webcam 无 DUML 制动指令，请检查相机。'))
       return raw.stopGimbal!(input, AbortSignal.any([s, abort.signal]))
     },
     runGimbalPath(input: GimbalPathInput, s: AbortSignal) {
+      if (webcam) return Promise.reject(Error('Webcam 不支持机位巡航。'))
       const owner = ticket
       return raw.runGimbalPath!(input, motionSignal(s, false), () => reserveTurn(owner))
     },
@@ -185,7 +386,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     bridge.display.update({ ...view })
   }
   function watch(on: boolean) {
-    if (on === watching || (!active && on)) return
+    if (usb || on === watching || (!active && on)) return
     watching = on; view.watching = on; gate.enable(on && !view.privacyPaused)
     if (!on) wakeAbort?.abort()
     if (active) render()
@@ -193,16 +394,42 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
   function setPrivacyPaused(paused: boolean) {
     if (!active) return
     if (paused) operatorPaused = true
-    changePrivacy(paused)
+    const result=changePrivacy(paused)
     if (!paused) operatorPaused = false
+    return result
   }
+  let privacyTarget=view.privacyPaused
   function changePrivacy(paused: boolean) {
-    if (!active || view.privacyPaused === paused) return
+    if (!active || privacyTarget===paused) return privacyChange
+    privacyTarget=paused
+    if (!webcam) return applyPrivacy(paused)
+    // Revoke every sink synchronously. Re-open only after the matching generation
+    // has been accepted by the worker, even if an earlier resume completes later.
+    if (paused && !view.privacyPaused) applyPrivacy(true)
+    const task=webcam.setPrivacyPaused(paused).then(()=>{
+      if (!paused && active && privacyChange===task) applyPrivacy(false)
+    }).catch(()=>{
+      void stop(false)
+      throw Error('Webcam 隐私状态确认失败，已停止会话。')
+    }).finally(()=>{
+      if (privacyChange!==task) return
+      privacyChange=undefined
+      if (telemetry && !paused && active && !view.privacyPaused) {
+        if (settingWebcam) { readOnRelease=true; return }
+        return webcamControl({axis:'read'},abort.signal).then(()=>{},()=>{})
+      }
+    })
+    privacyChange=task
+    void task.catch(()=>{})
+    return task
+  }
+  function applyPrivacy(paused:boolean) {
     if (!paused) {
       const now = bridge.lifecycle.now()
       if (now.epoch !== epoch || !Number.isFinite(now.atMs)) throw Error('Media clock unavailable.')
       resumeAfter = now.atMs
       pausedBy = undefined
+      if (webcam?.info.readback) view.webcamState=Object.freeze({presets:webcamPresets})
     }
     view.privacyPaused = paused
     try {
@@ -215,19 +442,40 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     }
     gate.enable(watching && !paused)
     if (paused) {
+      webcamGeneration++
+      readOnRelease=false
+      delete view.webcamState
+      delete view.webcamTelemetry
+      void telemetry?.stop()
       wakeAbort?.abort()
       for (const lane of jobs.values()) lane.chunks.length = 0
     }
     raw.notifyPrivacyChanged()
+    if (paused && recoveringSta) { void stop(true); return }
     render()
   }
   let closing: Promise<void> | undefined
-  function stop(requestCameraStop = false): Promise<void> {
+  function stop(requestCameraStop = false, reason?: 'unexpectedDrop'): Promise<void> {
     if (!active) return closing ?? Promise.resolve()
     active = false
+    // A shutdown can take time while waiting for the camera's stop receipt.
+    // Backgrounding, critical heat or an emergency during that window veto L2.
+    const safety = reason ? [
+      bridge.lifecycle.onEvent(e => {
+        if (e.epoch !== epoch || e.type === 'foreground' && !e.active ||
+            e.type === 'thermal' && e.level === 'critical') reason = undefined
+      }),
+      bridge.display.onAction(action => { if (action === 'emergencyStop') reason = undefined }),
+    ] : []
+    if (recoveringSta) {
+      recoveringSta.abort()
+      recoveringSta = undefined
+      services.recovery?.(null)
+    }
     try { services.stopping?.() } catch { /* Continue braking and closing all transports. */ }
     awaitingBrake = true
-    const brake = raw.brakeBeforeClose()
+    const brake = webcam ? undefined : raw.brakeBeforeClose()
+    const radioClosed=telemetry?.stop()
     watch(false); abort.abort()
     voice.stop()
     for (const lane of jobs.values()) lane.chunks.length = 0
@@ -244,20 +492,114 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       for (const off of unsubscribe.splice(0)) off()
       transport.abort()
       try {
-        if (requestCameraStop && !options.apDirect) {
+        if (requestCameraStop && !options.apDirect && !webcam) {
           if (services.stopCameraStream) await services.stopCameraStream(AbortSignal.timeout(75000))
           else services.report('Camera stream stop unconfirmed; check the camera')
         }
       } catch { services.report('Camera stream stop unconfirmed; check the camera') }
       finally {
         await media.stop().catch(() => services.report('Local receiver stop unconfirmed'))
-        if (!options.apDirect) await link.disconnect().catch(() => services.report('BLE disconnect unconfirmed'))
-        services.closed?.()
+        await radioClosed
+        if (!options.apDirect && !webcam) await link.disconnect().catch(() => services.report('BLE disconnect unconfirmed'))
+        for (const off of safety) off()
+        services.closed?.(options.signal?.aborted ? undefined : reason)
       }
     })()
+    delete view.webcam
+    delete view.webcamState
+    delete view.webcamTelemetry
     view.privacyPaused = true; view.watching = false; view.ble = 'disconnected'; view.rtmp = 'stopped'; view.sta = 'disconnected'; view.previewId = null; view.activeInputs = []
     render()
     return closing
+  }
+  function recoverableSta() {
+    return mounted && active && route === 'sta' && !options.apDirect && !view.privacyPaused &&
+      !services.isPrivacyPaused?.() && !options.signal?.aborted
+  }
+  function lostStream() {
+    const unexpected = recoverableSta()
+    void stop(unexpected && services.status().ble === 'connected', unexpected ? 'unexpectedDrop' : undefined)
+  }
+  async function openControl(signal: AbortSignal) {
+    if (!media.openStaControl) throw new Error('STA transport unavailable')
+    const generation = ++controlGeneration
+    const opening = new AbortController()
+    const parent = AbortSignal.any([transport.signal, opening.signal])
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(10000)])
+    const cancel = () => opening.abort()
+    timeout.addEventListener('abort', cancel, {once: true})
+    let lost = false
+    try {
+      timeout.throwIfAborted()
+      const socket = await untilAbort(media.openStaControl(parent).then(socket => {
+        if (parent.aborted || timeout.aborted || generation !== controlGeneration) {
+          void socket.close().catch(() => {})
+          throw Error('Stale STA socket')
+        }
+        return socket
+      }), timeout)
+      const control = await untilAbort(openDatalink(socket, options, parent, (bytes, received) => {
+        if (generation === controlGeneration && (active || awaitingBrake))
+          for (const tap of taps) tap(bytes, undefined, received)
+      }, () => {
+        lost = true
+        if (generation === controlGeneration && sta) lostControl()
+      }, services.trace), timeout)
+      if (timeout.aborted || !active || lost || generation !== controlGeneration) {
+        void control.close().catch(() => {})
+        throw Error('Stale STA control')
+      }
+      sta = control
+    } catch (error) {
+      opening.abort()
+      throw error
+    } finally {
+      // Never bind the recovered transport to the opening deadline.
+      timeout.removeEventListener('abort', cancel)
+    }
+  }
+  function lostControl() {
+    if (!active || recoveringSta) return
+    if (!recoverableSta() || view.rtmp !== 'streaming' || services.status().rtmp !== 'streaming' || !sta) {
+      void stop(!options.apDirect && services.status().ble === 'connected', recoverableSta() ? 'unexpectedDrop' : undefined)
+      return
+    }
+    const recovery = recoveringSta = new AbortController()
+    const old = sta
+    sta = undefined
+    controlGeneration++
+    raw.invalidateControl()
+    services.revokeMediaAccess?.()
+    render()
+    void (async () => {
+      const signal = recovery.signal
+      await untilAbort(old.close(), AbortSignal.any([signal, AbortSignal.timeout(3000)])).catch(() => {})
+      const delays = options.staRetryDelaysMs ?? [500, 1500]
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        if (!recoverableSta() || signal.aborted) return
+        const state = {stage: 'sta_control' as const, attempt, maxAttempts: 2}
+        const delay = delays[attempt - 1]
+        services.recovery?.({...state, nextRetryAtMs: Date.now() + delay})
+        await waitForRetry(delay, signal)
+        if (!recoverableSta() || services.status().rtmp !== 'streaming') break
+        services.recovery?.(state)
+        services.trace?.({level:'info', category:'sta', event:'recovery.l1_attempt', fields:{attempt}})
+        try { await openControl(signal) } catch { continue }
+        signal.throwIfAborted()
+        recoveringSta = undefined
+        services.recovery?.(null)
+        // Only a pending neutral brake may cross a link boundary. A missing
+        // acknowledgement leaves the existing motion interlock engaged.
+        void raw.retryControlBrake()
+        services.trace?.({level:'info', category:'sta', event:'recovery.l1_ok', fields:{attempt}})
+        render()
+        return
+      }
+      if (!signal.aborted) {
+        services.trace?.({level:'warn', category:'sta', event:'recovery.exhausted', fields:{stage:'sta_control'}})
+        lostStream()
+      }
+    })().catch(() => { if (active && !recovery.signal.aborted) lostStream() })
   }
   // Serialize chunks per input; bound each queue and reset partial STT on overflow.
   const jobs = new Map<Source, { running: boolean; chunks: PcmChunk[] }>()
@@ -298,6 +640,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     voice.invalidateInput('user_mic')
   }
   async function selectInput(mode: InputMode) {
+    if (webcam && (silent || mode!=='camera_mic')) throw Error('Webcam 音源仅可在连接时选择机身麦。')
+    if (usb) throw Error('USB 有线模式不提供音频输入。')
     const generation = ++sourceChange
     if (mode !== 'camera_mic' && !micOff) {
       try {
@@ -334,15 +678,16 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       }
       if (e.type === 'rtmpPhase' && e.phase === 'failed') {
         services.trace?.({ level: 'warn', category: 'lifecycle', event: 'lifecycle.rtmp_failed', fields: { code: e.code } })
+        if (recoverableSta()) lostStream()
         return
       }
       if (e.type === 'link' && !e.connected && (e.link === 'rtmp' || e.link === route)) {
+        if (e.link === 'sta') { lostControl(); return }
         services.trace?.({
           level: 'warn', category: 'lifecycle', event: 'lifecycle.stop',
           fields: { reason: 'link_lost', link: e.link, ...(e.error?.code ? { code: e.error.code } : {}) },
         })
-        const gracefulBleStop = e.link === 'sta' && !options.apDirect && services.status().ble === 'connected'
-        void stop(gracefulBleStop)
+        lostStream()
         return
       }
         if (e.type === 'link' && e.link === 'ble') {
@@ -391,14 +736,28 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       }
     }))
     if (route !== 'sta' && route !== 'ble') throw new Error('Invalid control route')
-    if (services.status().rtmp !== 'streaming') throw new Error('Confirmed RTMP publisher required')
-    if (route === 'sta') {
+    if (webcam) {
+      if (usb || options.apDirect || sta || webcam.media!==media || services.status().networkMode!=='usb_webcam')
+        throw Error('Invalid webcam session')
+    } else if (usb) {
+      if (!options.apDirect || route !== 'sta' || !options.existingSta || services.status().networkMode !== 'usb_rndis')
+        throw new Error('Verified wired control required')
+    } else if (services.status().rtmp !== 'streaming') throw new Error('Confirmed RTMP publisher required')
+    if (webcam) {
+      services.trace?.({level:'info',category:'session',event:'webcam.ready'})
+      if (telemetry && !view.privacyPaused) view.webcamTelemetry={state:'waiting'}
+      if (webcam.info.readback && !view.privacyPaused) {
+        // Read errors leave video usable and the refresh button available.
+        await webcamControl({axis:'read'},abort.signal).catch(()=>{})
+        abort.signal.throwIfAborted()
+      }
+    } else if (route === 'sta') {
       services.staControlOpened?.()
       if (options.existingSta) {
         sta = options.existingSta
         sta.setReceiver((bytes, received) => { if (active || awaitingBrake) for (const tap of taps) tap(bytes, undefined, received) })
         services.trace?.({level:'info', category:'sta', event:'sta.attached'})
-        if (options.apDirect) {
+        if (options.apDirect && !usb) {
           unsubscribe.push(repeatAppPresence(0x7a10, () => active && !!sta && !abort.signal.aborted,
             frame => sta!.write(frame, abort.signal)))
         }
@@ -406,14 +765,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         if (!media.openStaControl) throw new Error('STA transport unavailable')
         const staStart = performance.now()
         services.trace?.({level:'info', category:'sta', event:'sta.open'})
-        const socket = await media.openStaControl(abort.signal)
-        const control = await openDatalink(socket, options, transport.signal, (bytes,received) => {
-          if (active || awaitingBrake) for (const tap of taps) tap(bytes,undefined,received)
-        }, () => { void stop(!options.apDirect && services.status().ble === 'connected') }, services.trace)
-        if (!active) { await control.close(); abort.signal.throwIfAborted() }
-        sta = control
+        await openControl(abort.signal)
         services.trace?.({level:'info', category:'sta', event:'sta.ready', fields:{ms:Math.round(performance.now()-staStart)}})
-        unsubscribe.push(() => { void sta?.close().catch(() => services.report('STA close unconfirmed')); sta = undefined })
       }
     } else {
       if (media.verifyPublisher) await media.verifyPublisher(abort.signal)
@@ -428,7 +781,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     }
     abort.signal.throwIfAborted()
     gate.enable(watching && !view.privacyPaused)
-    unsubscribe.push(media.onFrame(frame => {
+    if (!usb) unsubscribe.push(media.onFrame(frame => {
       if (!active || view.privacyPaused || frame.received.epoch !== epoch) return
       // The bridge stamps arrival before its asynchronous dispatch queues. A calibrated
       // lower bound also excludes pictures that were in transit during the pause.
@@ -437,6 +790,7 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
         earliest > frame.received.atMs || earliest <= resumeAfter) return
       services.videoFrame?.(frame)
       if (!active || view.privacyPaused || earliest <= resumeAfter) return
+      if (settingWebcam) return
       const next = gate.sample(frame, services.quiet())
       if (next === null) return
       ticket = next
@@ -456,8 +810,11 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
           if (ticket === next) { ticket = null; wakeAbort = undefined }
         })
     }))
-    unsubscribe.push(media.onCameraPcm(input))
-    await selectInput(inputMode)
+    if (silent) render()
+    else {
+      unsubscribe.push(media.onCameraPcm(input))
+      await selectInput(inputMode)
+    }
     abort.signal.throwIfAborted()
     const publishGimbalNotice = (notice: string) => {
       if (!active) return
@@ -473,18 +830,19 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
     unsubscribe.push(bridge.display.onAction(action => {
       if (!active || action === 'emergencyStop') return
       if (action === 'interrupt') voice.interrupt()
-      if (action === 'mute') { voice.setMuted(!voice.muted); view.muted = voice.muted }
+      if (!webcam && action === 'mute') { voice.setMuted(!voice.muted); view.muted = voice.muted }
       if (action === 'startWatch' || action === 'stopWatch') {
         if (options.localConsole) services.report('请在 DSH 对话中打开面板以使用主动观察。')
         else if (watching !== (action === 'startWatch')) watch(action === 'startWatch')
         return
       }
       if (action === 'toggleLayout') view.layout = view.layout === 'embodied' ? 'viewfinder' : 'embodied'
-      if (action === 'togglePreview') view.previewVisible = !view.previewVisible
+      if (!usb && action === 'togglePreview') view.previewVisible = !view.previewVisible
       if (action === 'togglePrivacy') {
         setPrivacyPaused(!view.privacyPaused)
         return
       }
+      if (webcam) { render(); return }
       // tools.ts pose-aligned signs (+yaw = +dYawRel left, +pitch = +dLevelPitch up); wire signs are handled in tools.ts.
       const nudge = { nudgeLeft: [5, 0], nudgeRight: [-5, 0], nudgeUp: [0, 5], nudgeDown: [0, -5] }
       const steer = { steerLeft: [1, 0], steerRight: [-1, 0], steerUp: [0, 1], steerDown: [0, -1] }
@@ -549,7 +907,8 @@ export async function mountPocket(bridge: HardwareBridge, link: BleLink, media: 
       }
       render()
     }))
-    // selectInput() already delivered the initial view.
+    mounted = true
+    // The initial view has already been delivered.
     return {
       session, stop, voice, gate, setPrivacyPaused, watch, selectInput,
       // Operator controls are independent of a concurrent model wake's turn budget.

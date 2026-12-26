@@ -1,7 +1,7 @@
 // Versioned JSON wire protocol between the core and a native bridge process: the authenticated
 // client endpoint (connectBridgeWire / connectAppleBridgeWire), the serving endpoint
 // (serveRemoteBridge), the canonical WebSocket v1 envelope and the clock-window bound.
-// Byte-level behaviour is shared with the Swift and Windows bridges; keep it stable.
+// Keep byte-level behaviour consistent with the Swift and C++ bridges.
 import {nativeFailure, StartupError} from './startup-diagnostics.js'
 import {checkEdgeCall} from './edge-policy.js'
 import {checkSelection, nativeMethods} from './native-port.js'

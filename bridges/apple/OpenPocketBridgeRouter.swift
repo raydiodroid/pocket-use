@@ -10,6 +10,7 @@ final class FishPocketBridge: @unchecked Sendable {
     private let montageQueue = DispatchQueue(label:"openpocket.montage")
     private let q = DispatchQueue(label:"openpocket.ipc"), epoch = UUID().uuidString
     private let deviceID:String?, address:String?, expectedPeer:String?, delay:Double?
+    private let passiveBLE: Bool
     private let previewOwner = UUID()
     private var token:String, input:Int32, output:Int32
     private let display: ([String:Any])->Void
@@ -22,7 +23,7 @@ final class FishPocketBridge: @unchecked Sendable {
     private lazy var audio = PocketAudio { [weak self] name,data in self?.event(name,data) }
     private lazy var media: PocketMedia? = {
         guard let address else { return nil }
-        return PocketMedia(address:address,expectedPeer:expectedPeer,maximumDelayMs:delay,previewOwner:previewOwner) { [weak self] name,data in self?.event(name,data) }
+        return PocketMedia(address:address,expectedPeer:expectedPeer,maximumDelayMs:delay,previewOwner:previewOwner,usb:deviceID == "usb_rndis") { [weak self] name,data in self?.event(name,data) }
     }()
 
     static func embedded(deviceID:String?, address:String?, expectedPeer:String? = nil, maximumDelayMs:Double? = nil,
@@ -37,15 +38,23 @@ final class FishPocketBridge: @unchecked Sendable {
         } catch { Darwin.close(fds[0]);Darwin.close(fds[1]);throw error }
     }
     init(input:Int32,output:Int32,token:String,deviceID:String?,address:String?,expectedPeer:String?=nil,
-         maximumDelayMs:Double?=nil,onClosed:(() -> Void)? = nil,display:@escaping ([String:Any])->Void = {_ in}) throws {
+         maximumDelayMs:Double?=nil,passiveBLE:Bool=false,onClosed:(() -> Void)? = nil,display:@escaping ([String:Any])->Void = {_ in}) throws {
         let discoveryOnly = deviceID == nil && address == nil && expectedPeer == nil && maximumDelayMs == nil
-        let selected = deviceID.flatMap(UUID.init(uuidString:)) != nil && address.flatMap(privateV4) != nil
-        guard discoveryOnly || selected, token.utf8.count >= 32,token.utf8.count <= 256,
+        let wired = deviceID == "usb_rndis" && expectedPeer == nil && maximumDelayMs == nil &&
+            checkedDirectPeer(["peer":"192.168.42.2"],local:address ?? "",usb:true) != nil
+        let selected = wired || (deviceID.flatMap(UUID.init(uuidString:)) != nil && address.flatMap(privateV4) != nil)
+        #if os(macOS)
+        let passiveSelection = deviceID.flatMap(UUID.init(uuidString:)) != nil && address == nil &&
+            expectedPeer == nil && maximumDelayMs == nil
+        #else
+        let passiveSelection = false
+        #endif
+        guard (passiveBLE ? passiveSelection : discoveryOnly || selected), token.utf8.count >= 32,token.utf8.count <= 256,
               expectedPeer.map({privateV4($0) != nil}) ?? true,
               maximumDelayMs.map({$0.isFinite && $0 > 0 && $0 <= 60000}) ?? true else { throw BridgeFault.rejected }
         self.input=input;self.output=output;self.token=token;self.deviceID=deviceID;self.address=address
         self.expectedPeer=expectedPeer;self.delay=maximumDelayMs;self.display=display
-        self.onClosed=onClosed
+        self.onClosed=onClosed;self.passiveBLE=passiveBLE
         for fd in Set([input,output]) {
             guard fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK) == 0 else { throw BridgeFault.unavailable }
             _ = fcntl(fd,F_SETNOSIGPIPE,1)
@@ -195,17 +204,30 @@ final class FishPocketBridge: @unchecked Sendable {
                 }
             }
         }
+        // A passive Webcam companion has no network address. Even authenticated
+        // callers may only subscribe to the selected peripheral or release it.
+        if passiveBLE {
+            if (op == "ble.connect" && args.count == 1 && args["id"] as? String == deviceID) ||
+                (op == "ble.disconnect" && args.isEmpty) {
+                ble.handle(op,args,reply:reply)
+            } else { reply(.failure(BridgeFault.rejected)) }
+            return
+        }
         guard let deviceID, let address else {
             if op == "ble.scan", args.isEmpty { ble.handle(op,args,reply:reply) }
             else { reply(.failure(BridgeFault.rejected)) }
             return
         }
+        if deviceID == "usb_rndis" && (op.hasPrefix("ble.") || op.hasPrefix("rtmp.") || op == "sta.open" || op == "sta.close") {
+            reply(.failure(BridgeFault.rejected));return
+        }
+        if op == "ap.close" && !args.isEmpty { reply(.failure(BridgeFault.rejected));return }
         switch op {
         case "ble.connect":guard args["id"] as? String == deviceID else{reply(.failure(BridgeFault.rejected));return};ble.handle(op,args,reply:reply)
         case "ble.write","ble.scan","ble.disconnect","ble.arm":ble.handle(op,args,reply:reply)
         case "rtmp.listen","rtmp.pipeStart","rtmp.pipeFeed","rtmp.pipeOpenSta","rtmp.stop","sta.open","sta.close","ap.open","ap.close":media?.handle(op,args,reply:reply)
         case "sta.send":
-            guard Self.validDatagram(args["bytes"],address) else{reply(.failure(BridgeFault.rejected));return}
+            guard args.count == 1, Self.validDatagram(args["bytes"],address) else{reply(.failure(BridgeFault.rejected));return}
             media?.handle(op,args,reply:reply)
         case "audio.begin","audio.chunk","audio.end","audio.stop","mic.open","mic.close":audio.handle(op,args,reply:reply)
         case "display.montage":
@@ -259,8 +281,8 @@ final class FishPocketBridge: @unchecked Sendable {
         packet(fields)
     }
     private func releaseDevices() {
-        ble.close()
-        if deviceID != nil {
+        if deviceID != "usb_rndis" { ble.close() }
+        if address != nil {
             let now = Self.mono()
             mediaEvents.setPaused(true, now:now)
             endPreview()

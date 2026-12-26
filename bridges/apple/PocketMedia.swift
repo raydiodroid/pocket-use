@@ -70,6 +70,7 @@ struct PocketJPEGSampler {
 
 final class PocketMedia: @unchecked Sendable {
     private let q = DispatchQueue(label:"openpocket.media"), emit: NativeEmit
+    private let usb: Bool
     private let address: String, maximumDelayMs: Double?, expectedPeer: String?
     private var server: NWListener?, tcp: NWConnection?, udp: NWConnection?, peer: NWEndpoint.Host?
     private var publisher: RTMPPublisher?, timer: DispatchSourceTimer?, starting: NativeReply?, openingUDP: NativeReply?
@@ -91,7 +92,8 @@ final class PocketMedia: @unchecked Sendable {
     private lazy var audio = AudioDecoder { [weak self] data,rate,channels in
         self?.emit("camera",["pcm":data.base64EncodedString(),"sampleRateHz":rate,"channels":channels])
     }
-    init(address:String, expectedPeer:String?, maximumDelayMs:Double?, previewOwner:UUID, emit:@escaping NativeEmit) {
+    init(address:String, expectedPeer:String?, maximumDelayMs:Double?, previewOwner:UUID, usb:Bool = false, emit:@escaping NativeEmit) {
+        self.usb = usb
         self.address = address; self.expectedPeer = expectedPeer; self.maximumDelayMs = maximumDelayMs; self.emit = emit
         #if os(iOS)
         self.previewOwner = previewOwner
@@ -202,11 +204,11 @@ final class PocketMedia: @unchecked Sendable {
                     socket.send(content:d,completion:.contentProcessed { err in reply(err == nil ? .success(true) : .failure(BridgeFault.unavailable)) })
                 case "sta.close": self.endUDP(); reply(.success(true))
                 case "ap.open":
-                    guard args.isEmpty, !self.used, self.udp == nil,
-                          self.address.hasPrefix("192.168.2."),
+                    guard !self.used, self.udp == nil,
+                          let peer = checkedDirectPeer(args,local:self.address,usb:self.usb),
                           let local = privateV4(self.address),
-                          let camera = IPv4Address("192.168.2.1") else { throw BridgeFault.rejected }
-                    self.used = true; self.apMode = true; self.apStartedAt = PocketClock.now()
+                          let camera = IPv4Address(peer) else { throw BridgeFault.rejected }
+                    self.used = true; self.apMode = !self.usb; self.apStartedAt = PocketClock.now()
                     self.jpegSampler = PocketJPEGSampler()
                     self.lastMediaAckEmit = -Double.infinity; self.apReassembler.reset()
                     let params = NWParameters.udp
@@ -474,6 +476,35 @@ func pocketMontage(_ frames:[[String:Any]]) -> Data? {
     return result as Data
 }
 
+/// Decode only a bounded thumbnail, apply EXIF orientation and create a fresh JPEG
+/// without copying the camera's EXIF, location or original filename.
+func pocketPhoto(_ data:Data) -> Data? {
+    guard data.count >= 4, data.count <= 25 * 1024 * 1024,
+          data.starts(with:[0xff,0xd8]) || data.starts(with:[73,73,42,0]) || data.starts(with:[77,77,0,42]),
+          let source = CGImageSourceCreateWithData(data as CFData,[kCGImageSourceShouldCache:false] as CFDictionary),
+          let info = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
+          let width = info[kCGImagePropertyPixelWidth] as? Int,
+          let height = info[kCGImagePropertyPixelHeight] as? Int,
+          (16...16384).contains(width), (16...16384).contains(height), width * height <= 100_000_000 else { return nil }
+    for edge in [2048,1536,1024] {
+        let options: [CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways:true,
+            kCGImageSourceCreateThumbnailWithTransform:true, kCGImageSourceThumbnailMaxPixelSize:edge,
+            kCGImageSourceShouldCacheImmediately:true]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source,0,options as CFDictionary),
+              max(image.width,image.height) <= edge else { return nil }
+        if let result = pocketJPEG(image, quality:edge == 2048 ? 0.9 : 0.8) { return result }
+    }
+    return nil
+}
+
+func pocketJPEG(_ image: CGImage, quality:Double) -> Data? {
+    let result = NSMutableData()
+    guard let dst = CGImageDestinationCreateWithData(result, "public.jpeg" as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dst, image, [kCGImageDestinationLossyCompressionQuality:quality] as CFDictionary)
+    guard CGImageDestinationFinalize(dst), result.length <= 1048576 else { return nil }
+    return result as Data
+}
+
 /// Crop a normalized [0..1] ROI from a live JPEG frame off the IPC queue for fine detail inspection.
 func pocketCrop(_ args:[String:Any]) -> Data? {
     guard let text=args["jpeg"] as? String, text.utf8.count<=1500000,
@@ -507,9 +538,5 @@ func pocketCrop(_ args:[String:Any]) -> Data? {
     } else {
         outImage = cropped
     }
-    let result = NSMutableData()
-    guard let dst = CGImageDestinationCreateWithData(result, "public.jpeg" as CFString, 1, nil) else { return nil }
-    CGImageDestinationAddImage(dst, outImage, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
-    guard CGImageDestinationFinalize(dst), result.length <= 1048576 else { return nil }
-    return result as Data
+    return pocketJPEG(outImage,quality:0.88)
 }

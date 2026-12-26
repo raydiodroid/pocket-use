@@ -4,6 +4,7 @@ import {isAbsolute,win32} from 'node:path'
 import {stat} from 'node:fs/promises'
 import {createHash,randomUUID} from 'node:crypto'
 import {StringDecoder} from 'node:string_decoder'
+import {detectDeviceProfile} from '../lib/device-profiles.js'
 import {checkEdgeCall} from '../lib/edge-policy.js'
 import {bridgeClockWindow} from '../lib/remote-bridge.js'
 import {checkSelection,launchWindowsBridge,listWindowsPocketCameras} from '../lib/desktop-bridge.js'
@@ -11,6 +12,10 @@ import {untilAbort} from '../lib/transaction.js'
 import {pickerNetworks} from '../lib/wifi-networks.js'
 import {StartupError} from '../lib/startup-diagnostics.js'
 import {version, buildId} from '../lib/release.js'
+import {normalizePhoto,cropWebcam} from './photo.mjs'
+import {openWebcam} from './webcam.mjs'
+import {createSdMediaFtp} from './sd-media-ftp.mjs'
+import {createPresetStore} from './preset-store.mjs'
 import {createSavedWifiStore} from './saved-wifi-store.mjs'
 import {resolveDefaultHelper} from './binary-resolver.mjs'
 
@@ -118,9 +123,10 @@ export function windowsConsoleIO(paths, {list=listWindowsPocketCameras,launch=la
   const defaultHelper=()=>bleExecutable ?? ''
   return {
     capabilities:{bridgeReady:!!tools,cameraAp:false,wifiPicker,wifiAutoSwitch:false,
-      wifiLookup:false,wifiStore,debugAccess:false,
+      wifiLookup:false,wifiStore,debugAccess:false,sdReadOnly:unified,usbRndis:unified,usbWebcam:unified,webcamTelemetry:false,
       ...(!tools ? {setupHint:'请安装原生 openpocket-win.exe，或在插件设置中配置 helperPath 或 windowsPaths 后重新加载插件。'} : {})},
-    defaultHelper,selectHelper:defaultHelper,
+    defaultHelper,selectHelper:defaultHelper,createPresetStore,
+    ...(unified ? {createSdMedia:createSdMediaFtp,normalizePhoto,openWebcam,cropWebcam} : {}),
     runtimeInfo:()=>windowsRuntimeInfo(tools),
     ...(wifiPicker ? {wifiNetworks:()=>wifi(tools)} : {}),
     ...(wifiStore ? {createSavedWifiStore:()=>savedWifiStore} : {}),
@@ -140,7 +146,11 @@ export function windowsConsoleIO(paths, {list=listWindowsPocketCameras,launch=la
         if(!/^[0-9a-f]{12}$/.test(address) || /^0+$/.test(address) || seen.has(address))continue
         seen.add(address)
         const id=randomUUID()
-        const name=candidate.name.replace(/[:-]/g,'').toLowerCase().includes(address) ? 'Pocket 3' : candidate.name
+        // An advertisement can include the address in its friendly name. Keep
+        // only the model hint in that case, including an unverified or unknown model.
+        const compact=candidate.name.toLowerCase().replace(/[^a-z0-9]/g,'')
+        const name=compact.includes(address)
+          ? detectDeviceProfile(candidate.name).displayName : candidate.name
         const rssi=Number.isInteger(candidate.rssi) && candidate.rssi>=-127 && candidate.rssi<=20 ? candidate.rssi : null
         devices.set(id,address)
         rows.push({id,name,rssi})
@@ -152,6 +162,13 @@ export function windowsConsoleIO(paths, {list=listWindowsPocketCameras,launch=la
       const {deviceId,localAddress,publisher,maximumDelayMs,confirmPublisher}=choice
       const address=devices.get(deviceId)
       if(!tools)throw new StartupError('HELPER_START')
+      if(deviceId==='usb_rndis') {
+        if(!unified || publisher!==undefined || confirmPublisher!==undefined || maximumDelayMs!==undefined)
+          throw new StartupError('FORM_INVALID')
+        const wired={enable:true,deviceId,localAddress}
+        checkSelection(wired)
+        return launch(wired,tools,signal)
+      }
       if(!address || publisher===localAddress || (publisher===undefined && typeof confirmPublisher!=='function'))
         throw new StartupError('FORM_INVALID')
       const lease=await launch({enable:true,deviceId:address,localAddress,publisher,maximumDelayMs,
@@ -237,7 +254,7 @@ export function windowsWorkers(selection, paths, platform = process.platform) {
     }
     return {
       media:()=>helper(paths,['--private-media-v2',selection.localAddress,
-        selection.publisher ?? '-',String(selection.maximumDelayMs ?? '-')]),
+        selection.deviceId==='usb_rndis' ? 'usb_rndis' : selection.publisher ?? '-',String(selection.maximumDelayMs ?? '-')]),
       ble:()=>helper(paths,['--private-ble',selection.deviceId]),
       crop:(args,signal)=>windowsNativeCropImage(paths,args,signal),
     }
@@ -257,7 +274,13 @@ export function windowsWorkers(selection, paths, platform = process.platform) {
 export async function openWindowsPort(selection, factories, signal) {
   signal.throwIfAborted()
   selection=Object.freeze({...selection})
-  const auto=selection.publisher===undefined
+  const usb=selection.deviceId==='usb_rndis'
+  if(usb) {
+    checkSelection(selection)
+    if(selection.publisher!==undefined || selection.confirmPublisher!==undefined || selection.maximumDelayMs!==undefined)
+      throw new StartupError('FORM_INVALID')
+  }
+  const auto=!usb && selection.publisher===undefined
   if(auto && typeof selection.confirmPublisher!=='function')throw new StartupError('FORM_INVALID')
   const epoch = randomUUID(), events = new Set(), closedEvents = new Set(), workers = new Map(), pending = new Map()
   const publisherLifetime=new AbortController()

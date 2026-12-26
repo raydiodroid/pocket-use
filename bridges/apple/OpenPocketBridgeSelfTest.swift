@@ -320,7 +320,27 @@ import ImageIO
         precondition(PocketCandidate(id:UUID(),advertisedName:"Pocket 3",cachedName:nil,hasFFF0:true,rssi:-42,selected:id) == nil)
     }
     static func main() throws {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--webcam-fixture"]) {
+            try PocketWebcam.emitWebcamFixture()
+            return
+        }
+        if CommandLine.arguments.dropFirst().elementsEqual(["--webcam-self-test"]) {
+            try PocketWebcam.webcamSelfTest()
+            return
+        }
+        precondition(checkedDirectPeer([:],local:"192.168.2.18",usb:false) == "192.168.2.1")
+        let wired = ["peer":"192.168.42.2"]
+        precondition(checkedDirectPeer(wired,local:"192.168.42.1",usb:true) == "192.168.42.2")
+        precondition(checkedDirectPeer(wired,local:"192.168.42.1",usb:false) == nil)
+        for host in ["192.168.42.2","192.168.42.0","192.168.42.255","192.168.42.03","192.168.2.3"] {
+            precondition(checkedDirectPeer(wired,local:host,usb:true) == nil)
+        }
+        for peer in ["192.168.42.3","192.168.2.1","10.0.0.1","127.0.0.1",""] {
+            precondition(checkedDirectPeer(["peer":peer],local:"192.168.42.1",usb:true) == nil)
+        }
         guard CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) else { exit(2) }
+        try PocketWebcam.webcamSelfTest()
+        PocketWebcam.webcamPlanarSelfTest()
         testGattTransfers()
         testJPEGSampling()
         testMediaPrivacy()
@@ -380,6 +400,8 @@ import ImageIO
         let sampleDst = CGImageDestinationCreateWithData(sampleData,"public.jpeg" as CFString,1,nil)!
         CGImageDestinationAddImage(sampleDst,sampleImg,nil)
         precondition(CGImageDestinationFinalize(sampleDst))
+        precondition(pocketPhoto(sampleData as Data)?.starts(with:[0xff,0xd8]) == true)
+        precondition(pocketPhoto(Data([0xff,0xd8,0xff,0xd9])) == nil)
         let sampleB64 = (sampleData as Data).base64EncodedString()
         let cropped = pocketCrop(["jpeg":sampleB64,"x":0.25,"y":0.2,"width":0.5,"height":0.5])
         precondition(cropped != nil && cropped!.starts(with:[0xff,0xd8]))
@@ -410,6 +432,10 @@ import ImageIO
         precondition(candidate.scanResult["rssi"] as? Int == -41 && candidate.scanResult["id"] as? String == cameraID.uuidString)
         let unknownRSSI = PocketCandidate(id:cameraID,advertisedName:"HG212",cachedName:nil,hasFFF0:true,rssi:127)!
         precondition(unknownRSSI.scanResult["rssi"] is NSNull)
+        for name in ["Pocket 4", "DJI Osmo Pocket 4 Pro", "OsmoPocket"] {
+            precondition(PocketCandidate(id:cameraID,advertisedName:name,cachedName:nil,hasFFF0:false,rssi:-38)?.name == name)
+            precondition(PocketCandidate(id:cameraID,advertisedName:name,cachedName:nil,hasFFF0:true,rssi:-38,selected:UUID()) == nil)
+        }
         precondition(PocketCandidate(id:cameraID,advertisedName:"Other device",cachedName:nil,hasFFF0:false,rssi:-33) == nil)
         precondition(PocketCandidate(id:cameraID,advertisedName:nil,cachedName:nil,hasFFF0:true,rssi:-33)?.name == "FFF0 设备")
         let lease = try FishPocketBridge.embedded(deviceID:nil,address:nil)
@@ -492,7 +518,7 @@ import ImageIO
             precondition(failure["ok"] as? Bool == false && failure["value"] is NSNull)
             precondition(failure["error"] as? [String:String] == ["code":code])
         }
-        print("PASS selected UUID, required FFF4/optional FFF5, MTU/pacing, arm ACK, safe IPC errors, RTMP/FLV and bounded media")
+        print("PASS selected UUID, required FFF4/optional FFF5, MTU/pacing, arm ACK, safe IPC errors, RTMP/FLV, AVC, HEVC/hvcC, Enhanced RTMP and bounded media")
     }
 }
 #endif

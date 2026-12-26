@@ -14,15 +14,20 @@
     <div class="brand">
       <span class="lens" aria-hidden="true"></span>
       <strong>OpenPocket</strong>
+      <span id="device-model" class="hint" hidden></span>
     </div>
     <div id="links" class="hud-links" aria-label="链路状态">
       <span data-pill="ble" title="蓝牙控制链路：用于扫描、配对、Wi-Fi 入网与 RTMP 起停播"><i></i>BLE <b id="ble">离线</b></span>
-      <span data-pill="rtmp" title="实时图传链路：Pocket 3 推流到本机的 H.264 视频与 48 kHz Mic 音频"><i></i>RTMP <b id="rtmp">未起播</b></span>
+      <span data-pill="rtmp" title="实时画面和可选的机身麦音频"><i></i><span id="video-link">RTMP</span> <b id="rtmp">未起播</b></span>
       <span data-pill="sta" title="局域网 UDP:9004 双向控制链路：负责云台转动、参数调节、姿态遥测与智能跟随"><i></i>STA <b id="sta">离线</b></span>
     </div>
   </header>
   <p id="session-scope" class="hint" role="status" hidden></p>
   <p id="reconnect-banner" class="publisher-check" role="status" hidden></p>
+  <div id="recovery-row" class="publisher-check" hidden>
+    <span id="recovery-progress" role="status"></span>
+    <button id="recovery-cancel" class="secondary" type="button">取消恢复并断开</button>
+  </div>
   <p id="publisher-status" class="hint" role="status" hidden></p>
   <p id="wifi-save-warning" class="publisher-check" role="alert" hidden>未能将 Wi-Fi 保存到系统凭据库。下次连接请手动输入。</p>
   <p id="wifi-restore-warning" class="publisher-check" role="alert" hidden>未确认本机已恢复原 Wi-Fi。请检查系统网络并手动连接。</p>
@@ -31,21 +36,38 @@
     <summary><span>连接向导</span><span id="connection-progress" role="status">准备连接</span></summary>
     <p id="bridge-setup" class="publisher-check" role="status" hidden></p>
     <form id="connection-form" method="post" autocomplete="off">
-      <section class="wizard-section">
+      <section id="ble-selection" class="wizard-section">
         <div class="wizard-section-head">
-          <span class="section-title">1. 选择 Pocket 3</span>
+          <span class="section-title" id="ble-selection-title">1. 选择相机</span>
           <button id="scan" type="button" class="scan" disabled>扫描附近设备</button>
         </div>
-        <div id="candidates" role="radiogroup" aria-label="附近的 Pocket 3"></div>
+        <div id="candidates" role="radiogroup" aria-label="附近的相机"></div>
         <p id="scan-result" class="hint" role="status" hidden></p>
       </section>
 
       <section class="wizard-section">
-        <span class="section-title">2. 网络与画质</span>
-        <label>网络模式<select id="network-mode" disabled><option value="sta">热点 / 路由器（STA · 画面 + Mic）</option><option id="ap-mode-option" value="ap" hidden disabled>相机直连（AP · 免个人热点）</option></select></label>
+        <span id="network-title" class="section-title">2. 网络与画质</span>
+        <label>连接模式<select id="network-mode" disabled><option value="sta">热点 / 路由器（STA · 画面 + Mic）</option><option id="ap-mode-option" value="ap" hidden disabled>相机直连（AP · 免个人热点）</option><option id="usb-mode-option" value="usb_rndis" hidden disabled>USB 有线直连 (RNDIS)</option><option id="webcam-option" value="usb_webcam" hidden disabled>USB 实时取景 (Webcam)</option></select></label>
+        <div id="webcam-fields" class="sta-wifi-fields" hidden>
+          <p class="hint" id="webcam-hint">用 USB 数据线连接一台 Pocket 3，在相机选择「网络摄像头 / Webcam」（2ca3:0023）。无需配对或联网。云台控制取决于驱动，不能同时读卡。</p>
+          <div class="uvc-row">
+            <label>采集分辨率<select id="webcam-resolution"><option selected>720p</option><option>1080p</option></select></label>
+            <label>采集帧率<select id="webcam-fps"><option value="30" selected>30 fps</option><option value="25">25 fps</option></select></label>
+          </div>
+          <label class="toggle"><input type="checkbox" id="webcam-audio">使用这台相机的 USB 机身麦</label>
+          <div id="webcam-telemetry-row" class="sta-wifi-fields" hidden>
+            <label class="toggle"><input type="checkbox" id="webcam-telemetry" autocomplete="off" disabled>蓝牙只读遥测（可选）</label>
+            <p class="hint" id="webcam-telemetry-hint" hidden>请在上方扫描并选中 USB 连接的同一台 Pocket 3。蓝牙仅读取姿态与电量，控制仍走 USB。本次选择不会保存。</p>
+          </div>
+        </div>
+        <div class="wizard-section-head" id="usb-refresh-row" hidden>
+          <span class="hint">USB 数据线接入后，在相机选择「文件传输」。</span>
+          <button type="button" class="scan" id="usb-refresh">刷新网卡</button>
+        </div>
+        <p id="usb-mode-hint" class="hint" hidden>文件传输模式（2ca3:0020）使用本机 192.168.42.x 网卡。请确认已接好相机数据线，再连接 192.168.42.2。无需蓝牙或 Wi-Fi。仅支持设备控制与按需只读媒体访问，无实时音视频。请勿选择网络摄像头模式。</p>
 
         <div id="ap-mode-fields" class="sta-wifi-fields" hidden>
-          <label id="auto-switch-row" class="toggle" hidden><input type="checkbox" id="auto-switch-wifi">允许本机切换至 Pocket 3 热点，停播后尝试恢复原网络</label>
+          <label id="auto-switch-row" class="toggle" hidden><input type="checkbox" id="auto-switch-wifi">允许本机切换至相机热点，停播后尝试恢复原网络</label>
           <p id="ap-mode-hint" class="hint">直连相机可预览画面和控制云台，无 Mic 音频。若无法确认原网络或切换失败，请手动连接相机热点。</p>
         </div>
 
@@ -55,7 +77,7 @@
           </div>
           <label id="wifi-picker-row" hidden>已知 Wi-Fi<select id="wifi-select" aria-describedby="wifi-hint"><option value="">选择网络或手动输入</option></select></label>
           <label>SSID<input id="ssid" required maxlength="32" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="输入热点或路由器名称"></label>
-          <label>Wi-Fi 密码<input id="wifi-password" type="password" maxlength="255" autocomplete="off" placeholder="输入 Wi-Fi 密码"></label>
+          <label class="wifi-password-row">Wi-Fi 密码<input id="wifi-password" type="password" maxlength="255" autocomplete="off" placeholder="输入 Wi-Fi 密码"></label>
           <label id="wifi-lookup-row" class="toggle" hidden><input type="checkbox" id="use-keychain-password">起播时向系统申请读取 Wi-Fi 密码</label>
           <div id="saved-wifi-row" class="saved-wifi-row" hidden>
             <label class="toggle"><input type="checkbox" id="remember-wifi">记住此次 Wi-Fi</label>
@@ -73,7 +95,7 @@
           </details>
         </div>
 
-        <div class="stream-quality-row">
+        <div id="stream-quality" class="stream-quality-row">
           <label title="RTMP 推流分辨率（下次起播生效）">分辨率<select id="resolution">
             <option value="1080p">1080p</option>
             <option value="720p" selected>720p（推荐）</option>
@@ -100,7 +122,7 @@
           <span class="hint" id="adaptive-hint">切换分辨率会自动更新建议目标，实际码率由相机按链路调节。</span>
         </label>
 
-        <label>本机接收 IPv4<input id="local-address" required list="private-interfaces" inputmode="decimal" spellcheck="false" placeholder="选择或输入私有 IPv4"></label>
+        <label id="local-address-field">本机接收 IPv4<input id="local-address" required list="private-interfaces" inputmode="decimal" spellcheck="false" placeholder="选择或输入私有 IPv4"></label>
         <datalist id="private-interfaces"></datalist>
       </section>
 
@@ -116,21 +138,22 @@
         </div>
       </details>
 
-      <p class="hint">默认已填入实测延迟上界（600 ms）以直接支持 AI 移动取景与移动后看图；如需手动标定或禁用，可在高级选项调整或清空。</p>
+      <p id="delay-hint" class="hint">默认已填入实测延迟上界（600 ms）以直接支持 AI 移动取景与移动后看图；如需手动标定或禁用，可在高级选项调整或清空。</p>
+      <label class="toggle" id="auto-recover-row" hidden><input id="auto-recover" type="checkbox">本次控制台运行期间允许断流后自动重连（仅限已保存的同一 Wi-Fi 和相机，最多 3 次，不恢复录卡）</label>
       <div class="connect-row">
-        <button type="button" id="quick-reconnect" class="secondary" hidden disabled title="使用上次保存的单台 Pocket 3 与已保存 Wi-Fi 直接 STA 重连（不切换本机网络）">一键重连上次相机</button>
+        <button type="button" id="quick-reconnect" class="secondary" hidden disabled title="使用上次保存的单台相机 与已保存 Wi-Fi 直接 STA 重连（不切换本机网络）">一键重连上次相机</button>
         <button type="submit" id="pair" class="primary" aria-describedby="iphone-hotspot-hint" disabled>配对并起播</button>
       </div>
       <p id="wizard-notice" role="status"></p>
     </form>
   </details>
 
-  <section class="stage" aria-label="Pocket 3 实时取景窗">
+  <section class="stage" aria-label="相机实时取景窗">
     <div class="stage-bar">
       <div class="stage-meta">
-        <span class="meta-chip" id="battery-chip" title="Pocket 3 当前电池剩余电量与充电状态（≤15% 且未充电时标红提醒）">电量 <b id="battery">—</b></span>
-        <span class="meta-chip" title="Pocket 3 电池/机身温度（过热时标红提醒）">温度 <b id="temperature">—</b></span>
-        <span class="meta-chip" title="Pocket 3 当前上报的云台工作模式（俯仰锁属于跟随模式的子状态）">模式 <b id="gimbal-mode">—</b></span>
+        <span class="meta-chip" id="battery-chip" title="相机当前电池剩余电量与充电状态（≤15% 且未充电时标红提醒）">电量 <b id="battery">—</b></span>
+        <span class="meta-chip" title="相机电池/机身温度（过热时标红提醒）">温度 <b id="temperature">—</b></span>
+        <span class="meta-chip" title="相机当前上报的云台工作模式（俯仰锁属于跟随模式的子状态）">模式 <b id="gimbal-mode">—</b></span>
         <span class="meta-chip" title="由相机上报。隐私暂停期间机身仍可录卡">机身状态 <b id="camera-state">—</b></span>
         <span class="meta-chip" id="sd-chip" hidden title="相机内 microSD 卡当前剩余可用容量">SD <b id="sd-free">—</b></span>
       </div>
@@ -142,7 +165,7 @@
     <div class="frame" id="preview-frame">
       <span id="preview-message" role="status">等待取景</span>
       <div id="preview-surface">
-        <img id="preview" hidden alt="Pocket 3 实时取景" draggable="false">
+        <img id="preview" hidden alt="相机实时取景" draggable="false">
         <button type="button" id="preview-return" title="点击返回主画面，拖拽移动小窗" aria-label="返回主画面" hidden></button>
         <button type="button" id="preview-dismiss" title="关闭小窗" aria-label="关闭小窗" hidden>×</button>
       </div>
@@ -158,7 +181,7 @@
         <div id="track-box-draft" class="track-box draft" hidden></div>
       </div>
     </div>
-    <div class="telemetry-strip" aria-label="实时姿态与 Pocket 3 Mic 电平">
+    <div class="telemetry-strip" aria-label="实时姿态与 相机麦克风 电平">
       <dl class="attitude" aria-label="云台姿态">
         <div><dt>Yaw</dt><dd id="yaw">—</dd></div>
         <div><dt>Pitch</dt><dd id="pitch">—</dd></div>
@@ -168,7 +191,7 @@
         <span id="alarm-blocked" class="alarm-pill" hidden title="物理异物阻挡导致云台电机堵转：系统已自动停转，请先清除遮挡">堵转 <b id="blocked">正常</b></span>
         <span id="alarm-limit" class="alarm-pill" hidden title="云台已转到机械行程尽头：向反方向转动或点击「回中」即可恢复">限位 <b id="limit">正常</b></span>
       </div>
-      <div class="meter" title="Pocket 3 Mic 实时电平（0 dBFS 为满幅）">
+      <div class="meter" title="相机麦克风 实时电平（0 dBFS 为满幅）">
         <label for="camera-level">Mic</label>
         <meter id="camera-level" min="-96" max="0" value="-96"></meter>
         <output id="level-value">— dBFS</output>
@@ -178,7 +201,63 @@
 
   <!-- Unified Gimbal + Live-Verified Camera Control Workbench (no crowded tabs) -->
   <section class="control-workbench" aria-label="云台与相机控制">
-    <div class="workbench-block">
+    <div id="webcam-block" class="workbench-block" hidden>
+      <div class="block-head">
+        <span class="block-title">USB 实时取景</span>
+        <span id="webcam-status" class="status-pill" role="status"></span>
+      </div>
+      <p class="hint" id="webcam-summary"></p>
+      <div id="webcam-telemetry-status" hidden></div>
+      <div id="uvc-readback" hidden>
+        <output id="uvc-position" aria-live="polite"></output>
+        <button type="button" id="uvc-read" disabled>刷新读数</button>
+      </div>
+      <div id="uvc-steering" hidden>
+        <div class="uvc-cockpit">
+          <div class="gimbal-dial" role="group" aria-label="USB 云台步进">
+            <button type="button" class="dial-dir dir-up" id="uvc-tilt-plus" disabled>俯仰 +</button>
+            <button type="button" class="dial-dir dir-down" id="uvc-tilt-minus" disabled>俯仰 −</button>
+            <button type="button" class="dial-dir dir-left" id="uvc-pan-minus" disabled>水平 −</button>
+            <button type="button" class="dial-dir dir-right" id="uvc-pan-plus" disabled>水平 +</button>
+            <div id="uvc-joystick" class="joystick-core" role="application" aria-label="拖拽步进，向右水平加，向上俯仰加" data-disabled="true">
+              <div class="joystick-crosshair" aria-hidden="true"></div>
+              <div id="uvc-thumb" class="joystick-thumb"></div>
+            </div>
+          </div>
+          <div class="cockpit-wing">
+            <label for="uvc-step-size">每步角度</label>
+            <select id="uvc-step-size" disabled>
+              <option value="1">1°</option><option value="2" selected>2°</option>
+              <option value="3">3°</option><option value="4">4°</option><option value="5">5°</option>
+            </select>
+            <button type="button" id="uvc-center" title="水平、俯仰均设为 0°" disabled>回中</button>
+          </div>
+        </div>
+        <p class="hint">点按微调，拖摇杆或长按连续步进，最多 4 秒、8 步。松手停止追加目标，已发动作仍可能继续。</p>
+        <div class="uvc-row">
+          <label>本次机位<select id="uvc-preset-slot" disabled><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select></label>
+          <button type="button" id="uvc-preset-save" disabled>保存</button>
+          <button type="button" id="uvc-preset-goto" disabled>回位</button>
+          <button type="button" id="uvc-preset-clear" disabled>清除</button>
+        </div>
+        <p class="hint" id="uvc-preset-info"></p>
+      </div>
+      <div class="uvc-row" id="uvc-panTilt" hidden>
+        <label>水平角 (°)<input type="number" id="uvc-pan" min="-35" max="215" step="1" placeholder="−35 至 215"></label>
+        <label>俯仰角 (°)<input type="number" id="uvc-tilt" min="-90" max="90" step="1" placeholder="−90 至 90"></label>
+        <button type="button" id="set-panTilt" disabled>转到目标</button>
+      </div>
+      <div class="uvc-row" id="uvc-roll" hidden>
+        <label>横滚角 (°)<input type="number" id="uvc-roll-value" min="-30" max="30" step="1" placeholder="−30 至 30"></label>
+        <button type="button" id="set-roll" disabled>设置横滚</button>
+      </div>
+      <div class="uvc-row" id="uvc-zoom" hidden>
+        <label>变焦 (%)<input type="number" id="uvc-zoom-value" min="100" max="400" step="1" placeholder="100 至 400"></label>
+        <button type="button" id="set-zoom" disabled>设置变焦</button>
+        <button type="button" id="uvc-zoom-reset" disabled>恢复 1×</button>
+      </div>
+    </div>
+    <div id="duml-block" class="workbench-block">
       <div class="block-head">
         <span class="block-title">云台操控</span>
         <span id="device-ctrl-status" class="status-pill">待连接</span>
@@ -244,15 +323,21 @@
 
       <div class="compact-rows">
         <div class="ctrl-row">
-          <span class="ctrl-label" title="将当前云台朝向存为 A/B/C 机位，可一键平滑回到该角度或依次巡航">机位</span>
+          <span class="ctrl-label" title="按槽位回到该机位，或依次巡航已存机位">机位</span>
           <div class="preset-bar">
-            <button type="button" data-preset-action="save" data-preset-slot="A" title="将当前云台角度保存到机位 A">存A</button>
-            <button type="button" id="preset-goto-A" data-preset-action="goto" data-preset-slot="A" title="平滑转动回到已保存的机位 A">回A</button>
-            <button type="button" data-preset-action="save" data-preset-slot="B" title="将当前云台角度保存到机位 B">存B</button>
-            <button type="button" id="preset-goto-B" data-preset-action="goto" data-preset-slot="B" title="平滑转动回到已保存的机位 B">回B</button>
-            <button type="button" data-preset-action="save" data-preset-slot="C" title="将当前云台角度保存到机位 C">存C</button>
-            <button type="button" id="preset-goto-C" data-preset-action="goto" data-preset-slot="C" title="平滑转动回到已保存的机位 C">回C</button>
-            <button type="button" id="preset-patrol" class="patrol-btn" disabled title="至少保存 2 个机位后可用：按当前转速依次平滑巡航已存机位">巡航</button>
+            <button type="button" id="preset-goto-A" data-preset-action="goto" data-preset-slot="A" disabled>A · 空</button>
+            <button type="button" id="preset-goto-B" data-preset-action="goto" data-preset-slot="B" disabled>B · 空</button>
+            <button type="button" id="preset-goto-C" data-preset-action="goto" data-preset-slot="C" disabled>C · 空</button>
+            <button type="button" id="preset-goto-D" data-preset-action="goto" data-preset-slot="D" disabled>D · 空</button>
+            <button type="button" id="preset-goto-E" data-preset-action="goto" data-preset-slot="E" disabled>E · 空</button>
+            <button type="button" id="preset-goto-F" data-preset-action="goto" data-preset-slot="F" disabled>F · 空</button>
+            <div class="preset-editor">
+              <select id="preset-slot" aria-label="选择保存或清除的机位" class="inline-select"><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select>
+              <input id="preset-label" aria-label="机位名称" type="text" placeholder="机位名称（可选）" autocomplete="off" maxlength="64">
+              <button type="button" data-preset-action="save" title="将当前角度保存到所选机位">保存</button>
+              <button type="button" data-preset-action="clear" title="清除所选机位">清除</button>
+              <button type="button" id="preset-patrol" class="patrol-btn" disabled title="至少保存两个机位后，按 A–F 顺序巡航">巡航</button>
+            </div>
           </div>
         </div>
       </div>
@@ -322,7 +407,7 @@
               <button type="button" data-dev-scope="camera" data-dev-key="antiFlicker" data-dev-val="50hz" title="匹配 50 Hz 交流电网（中国大陆/欧洲等）">50 Hz</button>
               <button type="button" data-dev-scope="camera" data-dev-key="antiFlicker" data-dev-val="60hz" title="匹配 60 Hz 交流电网（北美/日本东部等）">60 Hz</button>
             </div>
-            <button type="button" id="camera-sync-params" class="ghost-btn" title="通过只读命令从 Pocket 3 机身拉取当前真实 ISO、ISO 上限、AE 锁与产品展示状态（适合在相机屏幕改过设置后同步）">从机身读取</button>
+            <button type="button" id="camera-sync-params" class="ghost-btn" title="通过只读命令从相机机身拉取当前真实 ISO、ISO 上限、AE 锁与产品展示状态（适合在相机屏幕改过设置后同步）">从机身读取</button>
           </div>
         </div>
       </details>
@@ -387,9 +472,9 @@
   </details>
 
   <footer class="safety-bar" aria-label="快捷与安全控制">
-    <button data-action="emergencyStop" class="stop" title="立即撤销控制指令，制动云台并请求停播断开"><i aria-hidden="true"></i> <span id="emergency-label">紧急停播</span></button>
-    <button type="button" id="track-toggle" class="track-btn" aria-pressed="false" disabled title="在取景画面上拖拽框选或点击目标，触发 Pocket 3 原生智能跟随">框选跟随</button>
-    <button type="button" id="track-stop" class="track-stop-btn" hidden disabled title="停止 Pocket 3 智能跟随">取消跟随</button>
+    <button data-action="emergencyStop" class="stop" title="立即撤销控制并请求断开。Webcam 无法确认云台制动。"><i aria-hidden="true"></i> <span id="emergency-label">紧急停播</span></button>
+    <button type="button" id="track-toggle" class="track-btn" aria-pressed="false" disabled title="在取景画面上拖拽框选或点击目标，触发 相机原生智能跟随">框选跟随</button>
+    <button type="button" id="track-stop" class="track-stop-btn" hidden disabled title="停止相机智能跟随">取消跟随</button>
     <button type="button" id="privacy-toggle" class="privacy-btn" aria-pressed="false" disabled title="暂停共享画面与声音，保持连接，不影响机身录卡">隐私暂停</button>
     <button id="stream-stop" hidden disabled title="正常停止相机推流并断开连接">停止直播</button>
   </footer>

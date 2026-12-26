@@ -1,5 +1,6 @@
 import {homedir} from 'node:os'
 import {privateInterfaces as enumerate} from './interfaces.mjs'
+export {usbRndisInterfaces} from './interfaces.mjs'
 import {join,resolve} from 'node:path'
 import {execFile,spawn} from 'node:child_process'
 import {promisify} from 'node:util'
@@ -9,6 +10,9 @@ import {randomUUID} from 'node:crypto'
 import {constants,unlinkSync} from 'node:fs'
 import {pickerNetworks, validWifiSsid} from '../lib/wifi-networks.js'
 import {createSavedWifiStore} from './saved-wifi-store.mjs'
+export {normalizePhoto} from './photo.mjs'
+export {createSdMediaFtp} from './sd-media-ftp.mjs'
+export {createPresetStore} from './preset-store.mjs'
 export {createSavedWifiStore, defaultSavedWifiDir} from './saved-wifi-store.mjs'
 import {StartupError} from '../lib/startup-diagnostics.js'
 import {untilAbort} from '../lib/transaction.js'
@@ -212,11 +216,11 @@ async function readWifi(args) {
 
 let cachedWifiPicker = null
 /** Inspect the interface and project only the security class from ipconfig's summary. */
-export async function wifiPicker({platform = process.platform, run = readWifi} = {}) {
+export async function wifiPicker({platform = process.platform, run = readWifi, fresh = false} = {}) {
   const unavailable={networks:[],security:'unknown',currentHidden:false}
   if (platform !== 'darwin') return unavailable
   const useCache = run === readWifi
-  if (useCache && cachedWifiPicker && Date.now() - cachedWifiPicker.at < 10000) {
+  if (!fresh && useCache && cachedWifiPicker && Date.now() - cachedWifiPicker.at < 10000) {
     return cachedWifiPicker.value
   }
   async function read(args) {

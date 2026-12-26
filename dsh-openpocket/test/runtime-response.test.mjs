@@ -293,8 +293,14 @@ test('manualJoystick reports async limit faults and soft-boundary notices, and S
   // Synchronous push deeper into the active limit throws localized message and publishes notice.
   assert.throws(() => app.manualJoystick(-1, 0), /限位/)
 
-  // STA link loss while BLE is still connected invokes graceful stopCameraStream instead of abrupt drop.
+  // A failed control re-handshake exhausts both attempts before graceful BLE stop.
+  let retries = 0
+  media.openStaControl = async () => { retries++; throw Error('offline') }
   fake.lifecycle({ type: 'link', link: 'sta', connected: false })
-  await tick(50)
+  await tick(0)
+  await tick(500)
+  assert.equal(gracefulStops, 0)
+  await tick(1500)
+  assert.equal(retries, 2)
   assert.equal(gracefulStops, 1)
 })

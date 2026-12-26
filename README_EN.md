@@ -48,10 +48,17 @@ node scripts/install.mjs --target antigravity,codex
 
 1. **Launch the Console**:
    - **DeepSeek Harness**: Restart DSH, then enter `/pocket` in chat or open the **OpenPocket** card in the right sidebar.
-   - **MCP Clients (Antigravity / Codex / Claude / Cursor)**: Restart your client, invoke `pocket_console`, and open the returned local URL in a browser.
+   - In **Codex Desktop**, restart the app and select **OpenPocket** in the conversation’s right panel. Choose a connection mode at the top. USB Webcam skips scanning by default. See [Codex setup](docs/INSTALL.md#codex-对话侧栏) (Chinese).
+   - In **Antigravity**, open the OpenPocket side panel. In standard MCP clients such as Claude and Cursor, call `pocket_console` and open the returned local URL in a browser.
    - **Standalone Console (macOS / Windows)**: Run `node dsh-openpocket/bin/openpocket-console.mjs` and open the printed local URL in a browser.
-2. **Establish Device Connection**: Power on Pocket 3, click **Scan**, select the device, enter LAN or hotspot Wi-Fi credentials, and click **Pair & Start** (approve on the camera screen on initial pairing).
+2. **For wireless use**, power on Pocket 3, click **Scan**, choose the camera and network, and click **Pair & Start**. Approve the first pairing on the camera. The Codex panel uses saved Wi-Fi credentials or system lookup where available. Use the standalone console for manual password entry.
 3. **Preview & Control**: Live video appears in the viewfinder automatically. Invoke AI tools in conversation for scene capture, gimbal steering, ActiveTrack 6.0 tracking, or live optical controls, or intervene manually via the console joystick and **Privacy Pause**.
+
+Save up to six named gimbal positions (A–F) locally and recall them by name across sessions. When STA video is still flowing, OpenPocket attempts to restore the control link. Full-session reconnection requires explicit opt-in, the same camera and the same saved network.
+
+**USB live view (experimental)** Connect one Pocket 3 with a data cable, choose Webcam on the camera and select USB Webcam in the local console. The default is silent 720p at 30 fps. We verified local preview, the camera microphone and AI image tools with a Pocket 3 connected to a Mac. With the updated macOS helper, optionally enable read-only Bluetooth telemetry, scan and select the same Pocket 3 to see orientation and battery status. Controls still use USB. This mode does not broadcast to external platforms. When supported by the driver, the console provides position readback, joystick steps, recentering, roll, zoom and six pan/tilt presets for the current connection.
+
+For wired control, connect a USB data cable, select File Transfer on the camera and refresh the interface list in the local console. USB RNDIS appears on a matching subnet. It provides control without live preview. Use `pocket_fetch_media` to request a photo from the card. Privacy Pause cancels active transfers. See [validation status](docs/STATUS.md) for the experimental Pocket 4, HEVC, USB and card access paths.
 
 ## Architecture
 
@@ -67,7 +74,7 @@ OpenPocket wraps Pocket 3's wireless protocol into standardized AI tools, a loca
 
 ```text
 OpenPocket/
-├── dsh-openpocket/   # Zero-dep core plugin (Pure TS / prebuilt ESM / 14 tools / MCP / Web Console)
+├── dsh-openpocket/   # Zero-dep core plugin (Pure TS / prebuilt ESM / 15 tools / MCP / Web Console)
 ├── bridges/          # Native hardware bridges: apple/ (macOS Swift) · windows/ (WinRT + Media Foundation C++17)
 ├── scripts/          # Cross-platform installer (install.mjs), packager (package_openpocket.py) & doc checker
 ├── tools/            # DJI protocol reference & offline CLIs (DUML / UDP Datalink / RNDIS / Livestream)
@@ -78,7 +85,7 @@ OpenPocket/
 ## Documentation
 
 - **Setup & Platforms**: [Install Guide](docs/INSTALL.md) · [macOS](docs/platforms/macos.md) · [Windows](bridges/windows/README.md)
-- **Core & Tools**: [14 AI Tools](dsh-openpocket/README.md) · [Architecture & 5-Primitive Contract](docs/ARCHITECTURE.md) · [Status](docs/STATUS.md) · [Delivery](docs/DELIVERY.md)
+- **Core & Tools**: [15 AI Tools](dsh-openpocket/README.md) · [Architecture & 5-Primitive Contract](docs/ARCHITECTURE.md) · [Status](docs/STATUS.md) · [Delivery](docs/DELIVERY.md)
 - **Protocol Reference**: [DUML Command Table](docs/research/DUML_COMMAND_TABLE.md) · [USB & Display Audit](docs/research/USB_AND_DISPLAY_BOUNDARY.md)
 - **Mobile (Not Yet Integrated / Untested)**: [iOS Integration](docs/platforms/ios.md) (shared Swift/N-API source typechecks; untested on device) · [Android Contract](docs/platforms/android.md) (protocol spec only; native bridge unimplemented)
 

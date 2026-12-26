@@ -1,6 +1,17 @@
 // Livestream configuration contract and validation. Pure: no device I/O, no state machine.
 // Shared by the host, console, workbench and native bridge selection checks.
-export type NetworkMode = 'sta' | 'ap'
+export type NetworkMode = 'sta' | 'ap' | 'usb_rndis' | 'usb_webcam'
+export const AP_PEER = '192.168.2.1'
+export const USB_PEER = '192.168.42.2'
+export type DirectPeer = typeof AP_PEER | typeof USB_PEER
+
+/** A direct socket must use a host address in the peer's own subnet. */
+export function directInterface(address:unknown, peer:unknown):boolean {
+  if (typeof address !== 'string' || (peer !== AP_PEER && peer !== USB_PEER) || address === peer) return false
+  const prefix = peer.slice(0, peer.lastIndexOf('.') + 1)
+  const octet = address.slice(prefix.length)
+  return address.startsWith(prefix) && /^[1-9]\d{0,2}$/.test(octet) && Number(octet) <= 254
+}
 export type StreamResolution = '480p' | '720p' | '1080p'
 export type StreamFps = 25 | 30
 export interface StreamConfig {
@@ -29,6 +40,13 @@ export function validBitrateKbps(value: unknown): value is number {
 }
 
 export function validateStreamConfig(c: StreamConfig): void {
+  if (c.networkMode === 'usb_webcam') {
+    if (c.receiver !== '' || c.ssid !== '' || c.password !== '' || c.requireNewPair ||
+        c.bitrateKbps !== undefined || c.copy2Sd || c.bitrateAdaptive ||
+        (c.resolution !== '720p' && c.resolution !== '1080p') ||
+        (c.fps !== undefined && c.fps !== 25 && c.fps !== 30)) throw Error('Invalid webcam configuration')
+    return
+  }
   const address = typeof c.receiver === 'string' ? c.receiver.split('.') : []
   if (address.length !== 4 || address.some(s => !/^(0|[1-9]\d{0,2})$/.test(s) || Number(s) > 255))
     throw new Error('Expected a private receiver IPv4')
@@ -42,6 +60,11 @@ export function validateStreamConfig(c: StreamConfig): void {
       (c.copy2Sd !== undefined && typeof c.copy2Sd !== 'boolean'))
     throw new Error('Unsupported livestream preset')
   const mode = c.networkMode ?? 'sta'
+  if (mode === 'usb_rndis') {
+    if (!directInterface(c.receiver, USB_PEER) || c.ssid !== '' || c.password !== '' ||
+        c.requireNewPair || c.copy2Sd || c.bitrateAdaptive) throw new Error('Invalid USB direct configuration')
+    return
+  }
   if (mode !== 'sta' && mode !== 'ap') throw new Error('Invalid network mode')
   if (mode === 'ap') {
     if (typeof c.ssid !== 'string' || typeof c.password !== 'string' || c.ssid.length > 0 || c.password.length > 0)

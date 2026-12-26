@@ -9,9 +9,11 @@ import type {
 import type { FrameDiffHotspot } from './observation.js'
 import type { CropRegion, Source, Stamp } from './bridge.js'
 
-export type PresetSlot = 'A' | 'B' | 'C'
+export type PresetSlot = 'A' | 'B' | 'C' | 'D' | 'E' | 'F'
 
 export interface PresetPose {
+  label?: string
+  savedAt?: string
   yawRelativeDeg: number
   pitchDeg: number
   rollDeg: number
@@ -29,7 +31,8 @@ export interface GimbalSettingsInput {
   speed?: GimbalSpeed
   rotationSpeedDegPerSec?: number
   steerCurve?: GimbalSteerCurve
-  preset?: { action: 'save' | 'goto' | 'clear'; slot: PresetSlot }
+  preset?: { action: 'save'; slot: PresetSlot; label?: string }
+    | ({ action: 'goto' | 'clear' } & ({ slot: PresetSlot; label?: string } | { slot?: PresetSlot; label: string }))
 }
 
 export interface FrameCompareInput {
@@ -141,7 +144,7 @@ export interface VelocityGimbalInput {
 }
 
 export interface GimbalPathInput {
-  presets?: readonly PresetSlot[]
+  presets?: readonly string[]
   waypoints?: readonly GimbalWaypoint[]
   speedDegPerSec?: number
   dwellMs?: number
@@ -172,15 +175,21 @@ export type TrackSubjectInput =
 export interface ControlCommandResult {
   applied: readonly string[]
   notes?: readonly string[]
+  webcamMatch?: boolean
   status: Status
 }
 
 export interface Status {
+  webcam?: import('./webcam.js').WebcamInfo
+  webcamState?: import('./webcam.js').WebcamState
+  networkMode?: import('./stream-config.js').NetworkMode
+  sdReadOnly?: boolean
+  deviceProfile?: import('./device-profiles.js').DeviceProfile
   /** Whether this receiver can prove a frame was captured after settling. */
   canConfirmPostMotionFrame?: boolean
   ble: 'disconnected' | 'connected'
   rtmp: 'stopped' | 'streaming'
-  control: 'none' | 'ble' | 'sta'
+  control: 'none' | 'ble' | 'sta' | 'uvc'
   activeInputs: readonly Source[]
   dsh: 'registered'
   modelLink: 'unknown' | 'online' | 'offline'
@@ -277,6 +286,7 @@ export interface PocketSession {
   readonly epoch: string
   status(): Status
   look(view: 'stable' | 'recent', signal: AbortSignal): Promise<Observation>
+  fetchMedia?(input: import('./sd-media.js').MediaInput, signal: AbortSignal): Promise<import('./sd-media.js').MediaResult>
   zoom?(region: CropRegion, signal: AbortSignal): Promise<Observation>
   move(yawDeltaDeg: number, pitchDeltaDeg: number, signal: AbortSignal, speedDegPerSec?: number, options?: MoveGimbalOptions):
     Promise<{ settled: Stamp; frame: Observation }>
@@ -285,6 +295,7 @@ export interface PocketSession {
   moveVelocity?(input: VelocityGimbalInput, signal: AbortSignal):
     Promise<{ settled: Stamp; frame: Observation }>
   recenter(mode: RecenterMode, signal: AbortSignal): Promise<Status>
+  webcamControl?(input:import('./webcam.js').WebcamRequest, signal:AbortSignal): Promise<ControlCommandResult>
   gimbalSettings?(input: GimbalSettingsInput, signal: AbortSignal): Promise<ControlCommandResult>
   cameraControl?(input: CameraControlInput, signal: AbortSignal): Promise<ControlCommandResult>
   trackSubject?(input: TrackSubjectInput, signal: AbortSignal): Promise<ControlCommandResult>

@@ -6,7 +6,7 @@ import type {
 import type { DiagnosticLog } from './diagnostic-log.js'
 import type {
   CameraControlInput, CameraParamsSnapshot, ControlCommandResult, GimbalPathInput, GimbalSettingsInput,
-  PresetSlot, TrackingState, TrackSubjectInput,
+  PresetPose, PresetSlot, TrackingState, TrackSubjectInput,
 } from './types.js'
 import type { PanelWifiNetwork, PanelWifiPicker } from './wifi-networks.js'
 
@@ -21,6 +21,10 @@ export interface PanelCapabilities {
   readonly wifiLookup: boolean
   readonly wifiStore: boolean
   readonly debugAccess: boolean
+  readonly sdReadOnly: boolean
+  readonly usbRndis: boolean
+  readonly usbWebcam: boolean
+  readonly webcamTelemetry: boolean
   /** Fixed instructions for a missing local bridge. Never include local paths or identifiers. */
   readonly setupHint?: string
 }
@@ -39,7 +43,10 @@ export interface PanelOptions {
 export interface PanelConnectInput {
   deviceId: string
   localAddress: string
-  networkMode?: 'sta' | 'ap'
+  networkMode?: import('./stream-config.js').NetworkMode
+  /** Server-supplied only. A browser cannot grant a reader to its own connection. */
+  sdReadOnly?: boolean
+  paired?: boolean
   autoSwitchWifi?: boolean
   restoreSsid?: string
   ssid: string
@@ -52,7 +59,10 @@ export interface PanelConnectInput {
   fps?: 25 | 30
   bitrateAdaptive?: boolean
   copy2Sd?: boolean
-  controlRoute: 'ble' | 'sta'
+  controlRoute: 'ble' | 'sta' | 'uvc'
+  webcamAudio?: boolean
+  /** Explicitly selected for passive notifications in this USB session only. */
+  webcamDeviceId?: string
   publisher?: string
   requireNewPairing: boolean
   maximumDelayMs?: number
@@ -112,14 +122,30 @@ export interface DebugAccessStatus {
   leaseFile: string | null
 }
 
+export interface PanelRecovery {
+  stage: 'sta_control' | 'sta_reconnect'
+  attempt: number
+  maxAttempts: number
+  nextRetryAtMs?: number
+}
+
+export interface PanelRecoveryState {
+  recovery?: PanelRecovery | null
+  autoRecover?: boolean
+}
+
 export interface PanelConnectionController {
   readonly capabilities?: PanelCapabilities
   interfaces(): Promise<readonly { name: string; address: string }[]>
+  /** Further restrict the immutable adapter grant to currently attached wired interfaces. */
+  usbInterfaces?(): readonly {name:string;address:string}[]
   wifiNetworks?(): Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
   scan(): Promise<readonly { id: string; name: string; rssi: number | null }[]>
   connect(input: PanelConnectInput): Promise<void>
-  reconnect?(options?: { source?: 'panel' | 'agent'; signal?: AbortSignal }): Promise<void>
+  reconnect?(options?: { source?: 'panel' | 'agent' | 'auto'; signal?: AbortSignal }): Promise<void>
   stop(): Promise<void>
+  getAutoRecover?(): boolean
+  setAutoRecover?(enabled: boolean): void
   getLocalStream?(): LocalStreamStatus
   setLocalStream?(options: { enabled: boolean; port?: number }): Promise<LocalStreamStatus>
   getDebugAccess?(): DebugAccessStatus
@@ -161,6 +187,7 @@ export interface PanelDeviceTelemetry {
   sdFreeMb?: number | null
   sdTotalMb?: number | null
   presets: readonly PresetSlot[]
+  presetPoses?: Partial<Record<PresetSlot, PresetPose>>
   tracking?: TrackingState | null
   rotationSpeedDegPerSec?: number
   steerCurve?: GimbalSteerCurve
@@ -174,6 +201,7 @@ export interface PanelTelemetry {
 }
 
 export type PanelDeviceControlRequest =
+  | { scope: 'webcam'; input: import('./webcam.js').WebcamRequest }
   | { scope: 'gimbal'; input: GimbalSettingsInput }
   | { scope: 'gimbal'; action: 'stop_gimbal'; stopTracking?: boolean }
   | { scope: 'gimbal'; path: GimbalPathInput }

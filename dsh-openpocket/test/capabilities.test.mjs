@@ -7,7 +7,7 @@ import {createPocketPanel} from '../lib/ui-server.js'
 
 const disabled = {
   bridgeReady:false, cameraAp:false, wifiPicker:false, wifiAutoSwitch:false,
-  wifiLookup:false, wifiStore:false, debugAccess:false,
+  wifiLookup:false, wifiStore:false, debugAccess:false, sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false,
 }
 const manual = {...disabled, bridgeReady:true}
 const flags = Object.keys(disabled)
@@ -18,7 +18,8 @@ test('every capability combination restricts paired users to manual connections'
     const input=Object.fromEntries(flags.map((key,index)=>[key,Boolean(mask & (1<<index))]))
     const projected=panelCapabilities({...input,privateMetadata:'fixture'},true)
     const expected=input.bridgeReady
-      ? {...input,wifiAutoSwitch:input.cameraAp && input.wifiAutoSwitch}
+      ? {...input,wifiAutoSwitch:input.cameraAp && input.wifiAutoSwitch,
+        webcamTelemetry:input.usbWebcam && input.webcamTelemetry}
       : {...disabled,debugAccess:input.debugAccess}
     assert.deepEqual(projected,expected)
     assert.deepEqual(panelCapabilities(projected,false),{
@@ -50,8 +51,8 @@ test('the adapter snapshot is immutable and explicit denials override legacy met
   Object.assign(capabilities,full)
   assert.deepEqual(bound,manual)
   assert.deepEqual(controllerCapabilities({capabilities:{}}),disabled)
-  assert.deepEqual(controllerCapabilities({}),{...full,wifiStore:false,debugAccess:false})
-  assert.deepEqual(controllerCapabilities({clearSavedWifi(){},setDebugAccess(){}}),full)
+  assert.deepEqual(controllerCapabilities({}),{...full,wifiStore:false,debugAccess:false,sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false})
+  assert.deepEqual(controllerCapabilities({clearSavedWifi(){},setDebugAccess(){}}),{...full,sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false})
 })
 
 test('each privileged connection option requires its own grant, including restoration',()=>{
@@ -66,6 +67,10 @@ test('each privileged connection option requires its own grant, including restor
     ['wifiLookup',{useKeychainPassword:true}],
     ['wifiStore',{useSavedWifi:true}],
     ['wifiStore',{rememberWifi:true}],
+    ['sdReadOnly',{sdReadOnly:true}],
+    ['usbRndis',{networkMode:'usb_rndis'}],
+    ['webcamTelemetry',{networkMode:'usb_webcam',deviceId:'usb_webcam',controlRoute:'uvc',localAddress:'',
+      ssid:'',password:'',webcamDeviceId:'00000000-0000-4000-8000-000000000003'}],
   ]){
     assert.equal(allowsConnection(full,request),true,grant)
     assert.equal(allowsConnection({...full,[grant]:false},{...request,capabilities:full}),false,grant)
@@ -95,7 +100,7 @@ test('the in-memory panel rejects forged grants even if the original adapter cha
   const {generation,scanGeneration}=await (await request('scan',{generation:0})).json()
   const form={generation,scanGeneration,deviceId,localAddress:'192.168.2.12',ssid:'fixture',
     password:'',resolution:'720p',controlRoute:'sta',requireNewPairing:false}
-  for(const patch of [{capabilities:full},{bridgeReady:true},{wifiStore:true},{rememberWifi:true},
+  for(const patch of [{capabilities:full},{bridgeReady:true},{sdReadOnly:true},{wifiStore:true},{rememberWifi:true},
     {useKeychainPassword:true},{useSavedWifi:true},{networkMode:'ap',ssid:''},{restoreSsid:'fixture'}]){
     const denied=await request('connect',{...form,...patch})
     assert.equal(denied.status,400)
@@ -120,6 +125,8 @@ test('the packaged workbench and shared logic use capabilities instead of OS det
   for(const file of common){
     const body=await read(file)
     assert.equal(osProbe.test(body),false,file+' contains OS detection')
+    assert.doesNotMatch(body,/\b(?:darwin|win32|ios|macos|android|windows|linux)\b/i,file+' names an OS in shared code')
+    assert.doesNotMatch(body,/\bnode:(?:fs|os)\b/,file+' reads system resources outside the native adapter')
     assert.equal(specificModule.test(body),false,file+' depends on an OS-specific module')
   }
 })

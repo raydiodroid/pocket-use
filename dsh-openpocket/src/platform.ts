@@ -1,7 +1,9 @@
+import type {PresetStore} from './presets.js'
 import type {PcmChunk} from './bridge.js'
+import {directInterface,USB_PEER} from './stream-config.js'
 import {panelCapabilities} from './capabilities.js'
 import type {PanelCapabilities} from './capabilities.js'
-import {launchDesktopBridge} from './desktop-bridge.js'
+import {launchDesktopBridge,openWebcamBle,supportsWebcamBle} from './desktop-bridge.js'
 import type {DiagnosticEntry, DiagnosticRuntime} from './diagnostic-log.js'
 import type {HostPlatform} from './host.js'
 import {isWindowsExePath,platformConfig,validatePlatformConfig} from './platform-config.js'
@@ -46,11 +48,18 @@ export interface ConsoleIO {
   runtimeInfo?(helperPath:string):Promise<Partial<DiagnosticRuntime>>
   diagnosticSink?():((entry?:DiagnosticEntry)=>void) & {clear?:()=>Promise<void>;flush?:()=>Promise<void>}
   createDebugLeaseStore?(): DebugLeaseStore
+  createPresetStore?(): PresetStore
+  createSdMedia?(target: {cameraIp:string; localAddress:string; confirmed:true}): import('./sd-media.js').SdMediaReader
+  openWebcam?(helper:string, profile:import('./webcam.js').WebcamProfile, signal:AbortSignal):Promise<import('./webcam.js').WebcamSource>
+  openWebcamBle?:typeof openWebcamBle
+  cropWebcam?(helper:string, bytes:Uint8Array, region:import('./bridge.js').CropRegion, signal:AbortSignal):Promise<Uint8Array>
+  normalizePhoto?(helper:string, bytes:Uint8Array, signal:AbortSignal): Promise<Uint8Array>
   createSavedWifiStore?(helperPath:string): SavedWifiStore
   debugLeaseTtlMs?: number
   createLocalAvBridge?(opts?: { defaultPort?: number; onChange?: (status: LocalStreamStatus) => void }): LocalAvBridge
   interfaces():{name:string;address:string}[]
-  wifiNetworks?():Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
+  usbInterfaces?():{name:string;address:string}[]
+  wifiNetworks?(options?: {fresh?:boolean}):Promise<readonly PanelWifiNetwork[] | PanelWifiPicker>
   wifiPassword?(ssid:string,signal:AbortSignal,options?:{onOutcome?:(info:{ok:boolean;cancelled?:boolean;exitCode?:number;timedOut?:boolean})=>void}):Promise<string>
   joinCameraWifi?(helperPath:string,ssid:string,password:string,signal:AbortSignal,options:{onPrepared:(plan:WifiRollback)=>void;onOutcome?:(info:Record<string,unknown>)=>void}):Promise<{localAddress:string;interface:string;method:string;joinMs:number;dhcpMs:number}>
   restoreWifi?(helperPath:string,options:WifiRollback,signal?:AbortSignal):Promise<{ok:boolean;method:string;ms:number}>
@@ -93,13 +102,13 @@ async function systemIO(options:ConsolePlatformOptions):Promise<ConsoleIO> {
   if (platform==='win32') {
     const windows='../native/windows.mjs', interfaces='../native/interfaces.mjs'
     const {defaultWindowsHelper,windowsFilesReady,windowsConsoleIO,windowsSavedWifiStore,windowsWifiPickerReady}=await import(windows)
-    const {privateInterfaces}=await import(interfaces)
+    const {privateInterfaces,usbRndisInterfaces}=await import(interfaces)
     const explicitHelper=isWindowsExePath(options.helperPath) ? options.helperPath : undefined
     const explicitLegacy=options.windowsPaths && Object.freeze({...options.windowsPaths})
     const configured=explicitHelper ?? explicitLegacy ?? defaultWindowsHelper()
     const ready=await windowsFilesReady(configured) ? configured : undefined
     const [savedWifiStore,pickerAvailable]=await Promise.all([windowsSavedWifiStore(ready),windowsWifiPickerReady(ready)])
-    return {...shared,...windowsConsoleIO(ready,{savedWifiStore,pickerAvailable}),interfaces:privateInterfaces}
+    return {...shared,...windowsConsoleIO(ready,{savedWifiStore,pickerAvailable}),interfaces:privateInterfaces,usbInterfaces:usbRndisInterfaces}
   }
 
   const native=await import(appleConsole), bridge=await import(appleBridge)
@@ -113,21 +122,28 @@ async function systemIO(options:ConsolePlatformOptions):Promise<ConsoleIO> {
     ...shared,defaultHelper:native.defaultHelper,selectHelper:()=>path,interfaces:native.privateInterfaces,
     runtimeInfo:async()=>runtime,diagnosticSink:native.createDiagnosticFileSink,
     createDebugLeaseStore:native.createDebugLeaseStore,
+    createPresetStore:native.createPresetStore,
+    createSdMedia:native.createSdMediaFtp,
     createSavedWifiStore:native.createSystemSavedWifiStore,
   }
   if (useBinding) {
     return {...common,
       capabilities:{bridgeReady:ready,cameraAp:ready,wifiPicker:false,wifiAutoSwitch:false,wifiLookup:false,
-        wifiStore:typeof embedded?.openPocketSavedWifi==='function',debugAccess:true,
+        sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false,wifiStore:typeof embedded?.openPocketSavedWifi==='function',debugAccess:true,
         ...(!ready ? {setupHint:'当前应用未提供相机桥接组件，请使用已集成 OpenPocket 的版本。'} : {})},
       discover:(_path,signal,onCandidate)=>bridge.discoverEmbedded(signal,onCandidate),
       launch:(_path,choice,signal)=>bridge.launchEmbedded(choice,signal),
     }
   }
-  return {...common,
+  const webcamModule='../native/webcam.mjs', photoModule='../native/photo.mjs'
+  const {openWebcam}=await import(webcamModule)
+  const {cropWebcam}=await import(photoModule)
+  const webcamTelemetry=ready && platform==='darwin' && await supportsWebcamBle(path)
+  return {...common,openWebcam,cropWebcam,...(webcamTelemetry?{openWebcamBle}:{}),
     capabilities:{bridgeReady:ready,cameraAp:ready,wifiPicker:true,wifiAutoSwitch:ready,wifiLookup:true,
-      wifiStore:ready,debugAccess:true,
+      wifiStore:ready,debugAccess:true,sdReadOnly:ready,usbRndis:ready,usbWebcam:ready,webcamTelemetry,
       ...(!ready ? {setupHint:'请安装可执行的相机助手，或检查插件中的 helperPath 设置并重新加载插件。'} : {})},
+    usbInterfaces:native.usbRndisInterfaces,normalizePhoto:native.normalizePhoto,
     wifiNetworks:native.wifiPicker,wifiPassword:native.wifiPassword,
     joinCameraWifi:native.joinCameraWifi,restoreWifi:native.restoreMacWifi,discover:bridge.discoverDesktop,
     launch:launchDesktopBridge,
@@ -164,6 +180,14 @@ function adaptWifi(source:InjectedConsoleIO):ConsoleIO {
 
 /** A declared capability also needs its implementation. Only older injected
  * adapters without a declaration infer support from available methods. */
+export function currentUsbInterfaces(io:ConsoleIO) {
+  try {
+    const rows=io.usbInterfaces ? io.usbInterfaces() : io.interfaces()
+    if (rows.some(row=>row.address===USB_PEER)) return []
+    return rows.filter(row=>directInterface(row.address,USB_PEER))
+  } catch { return [] }
+}
+
 function supportedFeatures(io:ConsoleIO):PanelCapabilities {
   const declared=io.capabilities
   const bridgeReady=typeof io.discover==='function' && typeof io.launch==='function' &&
@@ -177,6 +201,10 @@ function supportedFeatures(io:ConsoleIO):PanelCapabilities {
     wifiPicker:typeof io.wifiNetworks==='function' && (!declared || declared.wifiPicker===true),
     wifiLookup:typeof io.wifiPassword==='function' && (!declared || declared.wifiLookup===true),
     wifiStore:typeof io.createSavedWifiStore==='function' && (!declared || declared.wifiStore===true),
+    usbWebcam:typeof io.openWebcam==='function' && (!declared || declared.usbWebcam===true),
+    webcamTelemetry:typeof io.openWebcamBle==='function' && (!declared || declared.webcamTelemetry===true),
+    usbRndis:bridgeReady && (!declared || declared.usbRndis===true) && currentUsbInterfaces(io).length>0,
+    sdReadOnly:typeof io.createSdMedia==='function' && (!declared || declared.sdReadOnly===true),
     debugAccess:typeof io.createDebugLeaseStore==='function' && (!declared || declared.debugAccess===true),
     ...(!bridgeReady && declared?.setupHint ? {setupHint:declared.setupHint} : {}),
   },true))
@@ -191,5 +219,6 @@ export async function resolveConsoleIO(options:ConsolePlatformOptions,injected?:
   if (typeof path!=='string' || path.includes('\0') ||
       (capabilities.bridgeReady && !path.startsWith('/') && !/^[a-z]:[\\/]/i.test(path)))
     throw Error('Invalid console configuration')
-  return {io,path,capabilities}
+  const usbSupported=capabilities.bridgeReady && (!io.capabilities || io.capabilities.usbRndis===true)
+  return {io,path,capabilities,usbSupported}
 }

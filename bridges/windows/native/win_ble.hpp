@@ -4,7 +4,7 @@
 
 namespace openpocket {
 
-// --select-camera: active 4-second WinRT BLE advertisement scan for Pocket 3 devices.
+// --select-camera: active 4-second WinRT BLE advertisement scan for Pocket candidates.
 int runSelectCamera();
 
 // --private-ble <12-hex-addr>: JSON-line GATT RPC worker on stdin/stdout pipes.

@@ -1,7 +1,7 @@
 // Native bridge port contract: the method/event vocabulary shared by the TypeScript core,
-// the Swift (Apple) and Python/C++ (Windows) bridges, plus its binary field codec.
+// the Swift and C++ bridges, plus its binary field codec.
 // Method names here are wire protocol; never rename them.
-import {validateStreamConfig} from './stream-config.js'
+import {directInterface, USB_PEER, validateStreamConfig} from './stream-config.js'
 
 export const nativeMethods = [
   'ble.scan','ble.connect','ble.arm','ble.write','ble.disconnect',
@@ -29,6 +29,8 @@ export interface BridgeSelection {enable: true; deviceId: string; localAddress: 
 export function checkSelection(s: BridgeSelection) {
   if (s?.enable !== true || typeof s.deviceId !== 'string' || !s.deviceId.trim() || s.deviceId.length > 160)
     throw new Error('Select a device and explicitly enable this bridge.')
+  if (s.deviceId === 'usb_rndis' && !directInterface(s.localAddress, USB_PEER))
+    throw new Error('Select a wired camera interface.')
   validateStreamConfig({receiver:s.localAddress, resolution:'480p', ssid:'validation',password:''})
 }
 export function packBytes(bytes: Uint8Array) {

@@ -33,7 +33,7 @@ function setup(overrides = {}, deps = {}) {
     run: (who, rawInput = '', op = signal()) => command.handler({agent: who, rawInput, signal: op})}
 }
 
-test('Cordis registers fourteen tools and the supported operator commands without device I/O', async () => {
+test('Cordis registers fifteen tools and the supported operator commands without device I/O', async () => {
   let command, register, disposed, host, systemPromptBound = false
   const tools = []
   apply({
@@ -47,7 +47,7 @@ test('Cordis registers fourteen tools and the supported operator commands withou
     on(event, cb) { assert.equal(event, 'dispose'); disposed = cb },
   })
   assert.equal(systemPromptBound, true)
-  assert.equal(tools.length, 14)
+  assert.equal(tools.length, 15)
   assert.equal(host.session('sample'), undefined)
   if (['darwin','ios','win32'].includes(process.platform)) {
     register({commands: {register(c) { command = c }}})
@@ -210,7 +210,7 @@ test('Cordis strict property lookup uses ctx.get for optional services and await
     return target[prop]
   }})
   apply(ctx)
-  assert.equal(tools.length, 14)
+  assert.equal(tools.length, 15)
   if (['darwin','ios','win32'].includes(process.platform)) assert.equal(typeof commandRegistration, 'function')
   assert.ok(host.panel)
   await dispose()

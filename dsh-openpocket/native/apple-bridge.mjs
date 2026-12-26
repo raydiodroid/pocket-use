@@ -63,10 +63,11 @@ export async function checkExecutable(executable) {
     await access(executable,constants.X_OK)
   } catch { throw Error('Configured native executable unavailable') }
 }
-async function launch(executable,args) {
+async function launch(executable,args,signal) {
   const {spawn}=await import('node:child_process')
   if(!['win32','darwin'].includes(process.platform)||typeof executable!=='string'||!isAbsolute(executable))throw Error('Select the native OS broker executable')
   await checkExecutable(executable)
+  signal?.throwIfAborted()
   const token=randomBytes(32).toString('hex')
   const child=spawn(executable,args,{shell:false,windowsHide:true,stdio:['pipe','pipe','ignore','pipe']})
   child.on('error',()=>child.stdout.destroy());child.stdio[3].on('error',()=>{});child.stdio[3].end(token+'\n')
@@ -88,10 +89,42 @@ function validCandidateRow(row) {
   return {id:row.id,name:row.name,rssi:row.rssi}
 }
 
+const webcamBleMode = '--openpocket-webcam-ble-v1'
+const macHelper = path => process.platform === 'darwin' && typeof path === 'string' &&
+  path.startsWith('/') && !path.startsWith('//') && !/[\x00-\x1f\x7f]/.test(path)
+
+// An older helper prints its offline message and exits zero on an unknown flag.
+// Check the exact feature response without a device ID or an IPC session.
+export async function supportsWebcamBle(executable) {
+  if (!macHelper(executable)) return false
+  const {execFile} = await import('node:child_process')
+  return new Promise(resolve => {
+    execFile(executable,[webcamBleMode],{shell:false,timeout:3000,maxBuffer:256,encoding:'utf8'},
+      (error,stdout) => resolve(!error && stdout === 'openpocket-webcam-ble-v1\n'))
+  })
+}
+
+// Pin to the latest operator scan. A selection may interrupt that scan as
+// soon as the operator sees a candidate, before the complete list arrives.
+let webcamScan
+export async function launchWebcamBle(executable,deviceId,signal) {
+  signal.throwIfAborted()
+  const scan=webcamScan
+  if (!macHelper(executable) || scan?.executable!==executable || !scan.ids.has(deviceId))
+    throw new StartupError('BLE_CONNECT_FAILED')
+  const lease=await launch(executable,[webcamBleMode,deviceId],signal)
+  if (signal.aborted || webcamScan!==scan || !scan.ids.has(deviceId)) {
+    lease.wire.close()
+    throw new StartupError(signal.aborted ? 'START_CANCELLED' : 'BLE_CONNECT_FAILED')
+  }
+  return lease
+}
+
 /** Called only by the operator's Scan action. The unbound lease cannot be promoted to a writer. */
 export async function discoverDesktop(executable,signal,onCandidate) {
   signal.throwIfAborted()
   if(process.platform !== 'darwin') throw new StartupError('HELPER_START')
+  const scan=webcamScan={executable,ids:new Set()}
   const {connectBridgeWire}=await import('../lib/remote-bridge.js')
   signal.throwIfAborted()
   let lease,port,offEvent
@@ -104,18 +137,24 @@ export async function discoverDesktop(executable,signal,onCandidate) {
       offEvent = port.onEvent(e => {
         if (e.name !== 'scanCandidate' || lifetime.aborted) return
         const parsed = validCandidateRow(e.data)
-        if (parsed) onCandidate(parsed)
+        if (parsed && scan.ids.size<128) {
+          scan.ids.add(parsed.id)
+          onCandidate(parsed)
+        }
       })
     }
     const rows=await port.request('ble.scan',{},lifetime)
     if(!Array.isArray(rows) || rows.length>128)throw new StartupError('BLE_UNAVAILABLE')
-    return rows.map(row=>{
+    const found=rows.map(row=>{
       const parsed = validCandidateRow(row)
       if (!parsed) throw new StartupError('BLE_UNAVAILABLE')
       return parsed
     })
+    scan.ids=new Set(found.map(row=>row.id))
+    return found
   } catch (error) {
     if(signal.aborted)throw new StartupError('START_CANCELLED')
+    scan.ids.clear()
     if(!port)throw new StartupError('HELPER_START')
     throw startupFailure(error,'BLE_UNAVAILABLE')
   } finally {offEvent?.();port?.close();lease?.wire.close()}

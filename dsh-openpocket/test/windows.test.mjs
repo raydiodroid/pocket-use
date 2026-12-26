@@ -292,7 +292,7 @@ test('optional Windows features require their own helpers and never select the o
   assert.equal(io.wifiNetworks,undefined)
   assert.equal(io.createSavedWifiStore(),savedWifiStore)
   assert.deepEqual(capabilities,{bridgeReady:true,cameraAp:false,wifiPicker:false,wifiAutoSwitch:false,
-    wifiLookup:false,wifiStore:true,debugAccess:false})
+    wifiLookup:false,wifiStore:true,debugAccess:false,sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false})
 })
 
 function fixture(configured=true,auto=false) {
@@ -373,7 +373,7 @@ test('Windows panel opens without local paths and never attempts implicit helper
   assert.equal(initial.connection.windowsBridgeReady,undefined)
   const {setupHint,...features}=initial.connection.capabilities
   assert.deepEqual(features,{bridgeReady:false,cameraAp:false,wifiPicker:false,wifiAutoSwitch:false,
-    wifiLookup:false,wifiStore:false,debugAccess:false})
+    wifiLookup:false,wifiStore:false,debugAccess:false,sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false})
   assert.match(setupHint,/windowsPaths/)
   assert.doesNotMatch(setupHint,/Fixture|[\\/]/)
   assert.equal(initial.connection.available,false)
@@ -394,7 +394,7 @@ test('Windows panel accepts STA with a pinned publisher and manual credentials',
   assert.deepEqual(calls,[])
   const {connection}=await state()
   assert.deepEqual(connection.capabilities,{bridgeReady:true,cameraAp:false,wifiPicker:true,wifiAutoSwitch:false,
-    wifiLookup:false,wifiStore:false,debugAccess:false})
+    wifiLookup:false,wifiStore:false,debugAccess:false,sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false})
   assert.equal(connection.available,true)
   const scan=await (await request('scan',{generation:connection.generation})).json()
   const form={deviceId:scan.candidates[0].id,scanGeneration:scan.scanGeneration,networkMode:'sta',
@@ -590,7 +590,7 @@ test('windowsConsoleIO exposes a stable hashed deviceKey across rotating ephemer
 })
 
 test('Windows unified single-binary mode runs BLE, Wi-Fi, saved credentials, and WIC crop without Python or FFmpeg', async t => {
-  const exe = 'C:\\Users\\alice\\AppData\\Local\\OpenPocket\\bin\\openpocket-win.exe'
+  const exe = 'C:\\Profiles\\sample\\AppData\\Local\\OpenPocket\\bin\\openpocket-win.exe'
   const checked = []
   const inspect = async file => { checked.push(file); return { isFile: () => true } }
   assert.equal(await windowsFilesReady(exe, inspect), true)
@@ -703,19 +703,19 @@ test('binary-resolver prefers bundled npm platform packages and falls back to us
       platform: 'win32',
       arch: 'x64',
       startDir: join(root, 'dsh-openpocket', 'native'),
-      env: { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+      env: { LOCALAPPDATA: 'C:\\Profiles\\sample\\AppData\\Local' },
       isFile: () => false,
     }),
-    join('C:\\Users\\alice\\AppData\\Local', 'OpenPocket', 'bin', 'openpocket-win.exe'),
+    join('C:\\Profiles\\sample\\AppData\\Local', 'OpenPocket', 'bin', 'openpocket-win.exe'),
   )
   assert.equal(
     resolveDefaultHelper({
       platform: 'darwin',
       arch: 'arm64',
       startDir: join(root, 'dsh-openpocket', 'native'),
-      home: '/Users/alice',
+      home: '/fixtures/sample',
       isFile: () => false,
     }),
-    join('/Users/alice', '.local', 'share', 'openpocket', 'bin', 'openpocket-mac'),
+    join('/fixtures/sample', '.local', 'share', 'openpocket', 'bin', 'openpocket-mac'),
   )
 })

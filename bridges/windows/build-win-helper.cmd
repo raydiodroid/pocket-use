@@ -48,9 +48,11 @@ cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /W4 /external:anglebrackets /external
     "%NATIVE_DIR%\win_audio.cpp" ^
     "%NATIVE_DIR%\win_mf_decoder.cpp" ^
     "%NATIVE_DIR%\win_rtmp.cpp" ^
+    "%NATIVE_DIR%\win_webcam.cpp" ^
     "%NATIVE_DIR%\win_main.cpp" ^
     "/Fo%OBJ_DIR%\\" "/Fe:%OUT_EXE%" ^
-    windowsapp.lib ws2_32.lib mfplat.lib mfuuid.lib wmcodecdspuuid.lib windowscodecs.lib ole32.lib bcrypt.lib advapi32.lib
+    windowsapp.lib ws2_32.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib wmcodecdspuuid.lib ^
+    cfgmgr32.lib strmiids.lib uuid.lib windowscodecs.lib ole32.lib bcrypt.lib advapi32.lib
 set "RC=%ERRORLEVEL%"
 
 rmdir /s /q "%OBJ_DIR%" 2>nul

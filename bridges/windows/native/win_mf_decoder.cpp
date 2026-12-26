@@ -27,13 +27,6 @@ uint32_t readBigEndian(const uint8_t* p, size_t n) {
     return v;
 }
 
-int32_t readSigned24BE(const uint8_t* p) {
-    uint32_t raw = (static_cast<uint32_t>(p[0]) << 16) |
-                   (static_cast<uint32_t>(p[1]) << 8) |
-                   static_cast<uint32_t>(p[2]);
-    return (raw & 0x800000u) ? static_cast<int32_t>(raw | 0xFF000000u) : static_cast<int32_t>(raw);
-}
-
 ComPtr<IMFSample> createInputSample(const uint8_t* data, size_t len, int64_t ptsMs) {
     ComPtr<IMFSample> sample;
     if (FAILED(MFCreateSample(sample.put()))) return {};
@@ -178,7 +171,18 @@ void NativeMediaDecoder::workerLoop() {
             MediaTag tag;
             {
                 std::unique_lock<std::mutex> lk(inboxMutex_);
-                inboxCv_.wait(lk, [this] { return stopping_ || !inbox_.empty(); });
+                const auto ready = [this] { return stopping_ || !inbox_.empty(); };
+                if (videoEvents_) {
+                    if (!inboxCv_.wait_for(lk, std::chrono::milliseconds(8), ready)) {
+                        lk.unlock();
+                        if (pumpVideoEvents(false)) continue;
+                        failed_.store(true);
+                        inboxCv_.notify_all();
+                        break;
+                    }
+                } else {
+                    inboxCv_.wait(lk, ready);
+                }
                 if (stopping_) break;
                 tag = std::move(inbox_.front());
                 inbox_.pop_front();
@@ -195,10 +199,7 @@ void NativeMediaDecoder::workerLoop() {
     }
 
     // Release all COM / MFT resources BEFORE MFShutdown / CoUninitialize!
-    if (videoMft_) {
-        (void)videoMft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-        videoMft_.reset();
-    }
+    releaseVideoMft();
     if (audioMft_) {
         (void)audioMft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         audioMft_.reset();
@@ -208,35 +209,116 @@ void NativeMediaDecoder::workerLoop() {
     if (comInit) CoUninitialize();
 }
 
-bool NativeMediaDecoder::initVideoMft() {
+void NativeMediaDecoder::releaseVideoMft() {
+    if (videoMft_) {
+        (void)videoMft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        (void)videoMft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+    videoEvents_.reset();
     videoMft_.reset();
-    ComPtr<IMFTransform> mft;
-    if (FAILED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER,
-                                __uuidof(IMFTransform), mft.putVoid()))) {
-        return false;
+    if (videoActivation_) {
+        (void)videoActivation_->ShutdownObject();
+        videoActivation_.reset();
+    }
+    videoConfigured_ = false;
+    inputCredits_ = 0;
+    videoArrivals_.clear();
+    vidWidth_ = vidHeight_ = vidStride_ = 0;
+    hasStartPts_ = false;
+    prevSlot_ = -1;
+}
+
+bool NativeMediaDecoder::initVideoMft(bool hevc) {
+    releaseVideoMft();
+    if (!hevc) {
+        ComPtr<IMFTransform> mft;
+        if (FAILED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER,
+                                    __uuidof(IMFTransform), mft.putVoid()))) return false;
+        return configureVideoMft(std::move(mft), false);
     }
 
+    // Release every enumerated activation, including untried transforms. Keep the
+    // selected activation until its event source and decoder are shut down.
+    struct Activations {
+        IMFActivate** items = nullptr;
+        UINT32 count = 0;
+        ~Activations() {
+            if (!items) return;
+            for (UINT32 i = 0; i < count; ++i) {
+                if (items[i]) items[i]->Release();
+            }
+            CoTaskMemFree(items);
+        }
+    } available;
+    const MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_HEVC};
+    constexpr UINT32 flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
+                             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, &input, nullptr,
+                         &available.items, &available.count)) || !available.items) return false;
+    for (UINT32 i = 0; i < available.count; ++i) {
+        IMFActivate* item = available.items[i];
+        ComPtr<IMFTransform> candidate;
+        if (!item || FAILED(item->ActivateObject(__uuidof(IMFTransform), candidate.putVoid())) || !candidate) continue;
+        *videoActivation_.put() = item;
+        available.items[i] = nullptr;
+        if (configureVideoMft(std::move(candidate), true)) return true;
+        releaseVideoMft();
+    }
+    return false;
+}
+
+bool NativeMediaDecoder::configureVideoMft(ComPtr<IMFTransform> mft, bool hevc) {
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(mft->GetAttributes(attrs.put())) && attrs) {
+        UINT32 asynchronous = 0;
+        if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asynchronous)) && asynchronous != 0u) {
+            if (FAILED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE)) ||
+                FAILED(mft.as(videoEvents_))) return false;
+        }
         (void)attrs->SetUINT32(kGuidLowLatency, 1u);
     }
-
     ComPtr<IMFMediaType> inType;
     if (FAILED(MFCreateMediaType(inType.put()))) return false;
     if (FAILED(inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video))) return false;
-    if (FAILED(inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264))) return false;
+    if (FAILED(inType->SetGUID(MF_MT_SUBTYPE, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264))) return false;
     (void)inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     if (FAILED(mft->SetInputType(0, inType.get(), 0))) return false;
-
     videoMft_ = std::move(mft);
-    if (!configureVideoOutputType()) {
-        videoMft_.reset();
-        return false;
-    }
-
-    (void)videoMft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-    (void)videoMft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    if (!configureVideoOutputType()) return false;
+    const HRESULT begin = videoMft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    const HRESULT start = videoMft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    if (videoEvents_ && (FAILED(begin) || FAILED(start) || !pumpVideoEvents(true))) return false;
+    hevc_ = hevc;
     return true;
+}
+
+// Asynchronous hardware MFTs cannot be driven with the synchronous output loop.
+// Do not wait on a driver indefinitely or hold the worker queue lock while decoding.
+bool NativeMediaDecoder::pumpVideoEvents(bool needInput) {
+    if (!videoEvents_) return true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    do {
+        ComPtr<IMFMediaEvent> event;
+        const HRESULT hr = videoEvents_->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.put());
+        if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+            if (!needInput || inputCredits_ > 0u) return true;
+            std::unique_lock<std::mutex> lock(inboxMutex_);
+            if (inboxCv_.wait_for(lock, std::chrono::milliseconds(2), [this]{ return stopping_; })) return false;
+            continue;
+        }
+        if (FAILED(hr) || !event) return false;
+        MediaEventType type = MEUnknown;
+        HRESULT status = S_OK;
+        if (FAILED(event->GetType(&type)) || FAILED(event->GetStatus(&status)) ||
+            FAILED(status) || type == MEError) return false;
+        if (type == METransformNeedInput) {
+            if (inputCredits_ >= 128u) return false;
+            ++inputCredits_;
+        } else if (type == METransformHaveOutput && !drainVideoMft(true)) {
+            return false;
+        }
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
 }
 
 bool NativeMediaDecoder::configureVideoOutputType() {
@@ -298,10 +380,25 @@ bool NativeMediaDecoder::configureVideoOutputType() {
 
 bool NativeMediaDecoder::processVideoTag(const MediaTag& tag) {
     const auto& body = tag.body;
-    if (body.size() < 5u || (body[0] & 0x0Fu) != 7u) return false;
-    const uint8_t pktType = body[1];
-    const uint8_t* payload = body.data() + 5u;
-    const size_t payloadLen = body.size() - 5u;
+    const auto parsed = flv::parseVideoTag(body);
+    if (!parsed) return false;
+    const uint8_t pktType = parsed->packet;
+    const uint8_t* payload = body.data() + parsed->offset;
+    const size_t payloadLen = body.size() - parsed->offset;
+
+    if (pktType == 0u && parsed->hevc) {
+        auto config = flv::parseHvcc(payload, payloadLen);
+        if (!config) return false;
+        if ((!videoMft_ || !hevc_) && !initVideoMft(true)) {
+            emitLifecycle_("\"type\":\"rtmpPhase\",\"phase\":\"failed\",\"code\":\"RTMP_HEVC_UNAVAILABLE\"");
+            return false;
+        }
+        nalLengthSize_ = config->nalLength;
+        parametersAnnexB_ = std::move(config->annexB);
+        prependParameters_ = true;
+        videoConfigured_ = true;
+        return true;
+    }
 
     if (pktType == 0u) {
         // Parse AVCDecoderConfigurationRecord into Annex-B SPS/PPS.
@@ -338,52 +435,62 @@ bool NativeMediaDecoder::processVideoTag(const MediaTag& tag) {
         }
 
         nalLengthSize_ = nalLen;
-        spsPpsAnnexB_ = std::move(annexB);
-        needPrependSpsPps_ = true;
-        if (!videoMft_ && !initVideoMft()) return false;
+        parametersAnnexB_ = std::move(annexB);
+        prependParameters_ = true;
+        if ((!videoMft_ || hevc_) && !initVideoMft(false)) return false;
         videoConfigured_ = true;
         return true;
     }
 
+    if (parsed->hevc != hevc_) return false;
     if (pktType == 2u) {
         if (payloadLen != 0u) return false;
         if (videoMft_) {
             (void)videoMft_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-            (void)drainVideoMft();
-            (void)videoMft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if (videoEvents_) (void)pumpVideoEvents(false);
+            else (void)drainVideoMft();
+            releaseVideoMft();
         }
         videoConfigured_ = false;
-        needPrependSpsPps_ = false;
+        prependParameters_ = false;
         return true;
     }
 
     if (pktType != 1u || !videoConfigured_ || !videoMft_ || payloadLen == 0u) return false;
 
-    const int32_t cts = readSigned24BE(body.data() + 2u);
+    const int32_t cts = parsed->compositionMs;
     const int64_t ptsMs = static_cast<int64_t>(tag.stampMs) + static_cast<int64_t>(cts);
     videoArrivals_.record(static_cast<uint32_t>(ptsMs), tag.sourceAtMs);
 
     // Validate length-prefixed NALUs and convert to Annex-B byte stream.
-    bool hasIdr = (body[0] >> 4) == 1u;
+    bool hasIdr = !hevc_ && parsed->keyframe;
     bool hasSps = false;
     std::vector<uint8_t> annexB;
-    annexB.reserve(payloadLen + spsPpsAnnexB_.size() + 32u);
+    annexB.reserve(payloadLen + parametersAnnexB_.size() + 32u);
 
     size_t scan = 0u;
+    size_t nalCount = 0u;
     while (scan < payloadLen) {
+        if (++nalCount > 65536u) return false;
         if (scan + nalLengthSize_ > payloadLen) return false;
         const size_t naluSize = readBigEndian(payload + scan, nalLengthSize_);
         scan += nalLengthSize_;
         if (naluSize == 0u || scan + naluSize > payloadLen) return false;
-        const uint8_t naluType = payload[scan] & 0x1Fu;
-        if (naluType == 5u) hasIdr = true;
-        if (naluType == 7u) hasSps = true;
+        if (hevc_) {
+            const int type = flv::hevcNalType(payload + scan, naluSize);
+            if (type < 0) return false;
+            if (flv::hevcKeyframe(type)) hasIdr = true;
+        } else {
+            const unsigned type = payload[scan] & 0x1Fu;
+            if (type == 5u) hasIdr = true;
+            if (type == 7u) hasSps = true;
+        }
         scan += naluSize;
     }
 
-    if ((needPrependSpsPps_ || hasIdr) && !hasSps && !spsPpsAnnexB_.empty()) {
-        annexB.insert(annexB.end(), spsPpsAnnexB_.begin(), spsPpsAnnexB_.end());
-        needPrependSpsPps_ = false;
+    if ((prependParameters_ || (!hevc_ && hasIdr)) && !hasSps && !parametersAnnexB_.empty()) {
+        annexB.insert(annexB.end(), parametersAnnexB_.begin(), parametersAnnexB_.end());
+        prependParameters_ = false;
     }
 
     size_t off = 0u;
@@ -399,6 +506,13 @@ bool NativeMediaDecoder::processVideoTag(const MediaTag& tag) {
     auto inSample = createInputSample(annexB.data(), annexB.size(), ptsMs);
     if (!inSample) return false;
 
+    if (hevc_ && hasIdr) (void)inSample->SetUINT32(MFSampleExtension_CleanPoint, 1u);
+    if (videoEvents_) {
+        if (!pumpVideoEvents(true) || inputCredits_ == 0u) return false;
+        --inputCredits_;
+        if (FAILED(videoMft_->ProcessInput(0, inSample.get(), 0))) return false;
+        return pumpVideoEvents(false);
+    }
     HRESULT hr = videoMft_->ProcessInput(0, inSample.get(), 0);
     if (hr == MF_E_NOTACCEPTING) {
         if (!drainVideoMft()) return false;
@@ -409,7 +523,7 @@ bool NativeMediaDecoder::processVideoTag(const MediaTag& tag) {
     return drainVideoMft();
 }
 
-bool NativeMediaDecoder::drainVideoMft() {
+bool NativeMediaDecoder::drainVideoMft(bool singleOutput) {
     if (!videoMft_) return false;
     for (;;) {
         MFT_OUTPUT_STREAM_INFO streamInfo{};
@@ -451,6 +565,7 @@ bool NativeMediaDecoder::drainVideoMft() {
             handleDecodedVideoSample(produced);
             if (mftProvides) produced->Release();
         }
+        if (singleOutput) return true;
     }
 }
 

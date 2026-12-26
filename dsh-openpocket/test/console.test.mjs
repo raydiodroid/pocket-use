@@ -5,6 +5,7 @@ import { createPocketConsole } from '../lib/console.js'
 import { consoleSupport, resolveConsoleIO } from '../lib/platform.js'
 import { decodeDuml, encodeDuml } from '../lib/duml.js'
 import { privateInterfaces, wifiPassword } from '../native/apple-console.mjs'
+import { socketPeer } from './fixtures/sta-peer.mjs'
 import { runConsole } from '../bin/openpocket-console.mjs'
 
 const target = '00000000-0000-4000-8000-000000000012'
@@ -112,6 +113,93 @@ async function start(t, camera, overrides = {}, writeDiagnostic, connectForm = f
   return {client, pending, host, count}
 }
 
+test('L1 revokes the active SD transfer and old IDs, then verifies the same publisher without restarting video',async t=>{
+  const camera=syntheticCamera(), host=createPocketHost({}), sockets=[]
+  const peer='172.20.10.7', download=Promise.withResolvers()
+  let downloading, reads=0
+  const {count,io}=injectedIO(camera,{
+    createSdMedia(target){
+      assert.deepEqual(target,{cameraIp:peer,localAddress:address.address,confirmed:true})
+      return {async list(){return [{path:'/DCIM/frame.jpg',extension:'jpg'}]},
+        async fetch(_,signal){reads++;downloading=signal;return download.promise}}
+    },
+  })
+  const launch=io.launch, listen=camera.bridge.rtmp.listen
+  io.launch=async(path,choice,signal)=>{
+    camera.bridge.rtmp.listen=async(...args)=>({...await listen(...args),async openStaControl(s){
+      assert.equal(await choice.confirmPublisher(peer,s),true)
+      assert.equal(await choice.confirmPublisher('172.20.10.9',s),false)
+      const wire=socketPeer()
+      sockets.push(wire)
+      return wire.socket
+    }})
+    return launch(path,choice,signal)
+  }
+  const gui=await createPocketConsole(host,{sessionId:'current',localConsole:true,staRetryDelaysMs:[5,10]},io)
+  t.after(async()=>{download.resolve();await gui.close();await host.dispose()})
+  const client=panelClient(host.panel)
+  const {generation}=await (await client.post('scan',{generation:0})).json()
+  const pending=client.post('connect',{...form,controlRoute:'sta',generation})
+  await until(async()=>(await client.state()).connection.stage==='pairing')
+  camera.approve()
+  await until(async()=>(await client.state()).connection.stage==='waiting')
+  camera.video();camera.audio()
+  assert.equal((await pending).status,204)
+  const session=host.session('current'), signal=new AbortController().signal
+  const list=await session.fetchMedia({action:'list'},signal)
+  const request={action:'fetch_file',file_id:list.files[0].file_id}
+  const aborted=assert.rejects(session.fetchMedia(request,signal))
+  await later()
+  camera.lifecycle({type:'link',link:'sta',connected:false})
+  assert.equal(downloading.aborted,true)
+  assert.equal(session.status().sdReadOnly,false)
+  assert.equal(session.status().rtmp,'streaming')
+  camera.video()
+  await aborted
+  await until(()=>sockets.length===2 && session.status().control==='sta')
+  assert.equal(sockets[0].closed(),true)
+  assert.equal(session.status().sdReadOnly,true)
+  await assert.rejects(session.fetchMedia(request,signal),/最新清单/)
+  assert.equal(reads,1)
+  assert.equal(count.launch,1)
+  assert.equal((await client.state()).connection.detectedPublisher,peer)
+  assert.equal((await client.post('stop',{})).status,204)
+})
+
+test('a real host teardown closes all media sinks without mistaking unexpected loss for an operator pause',async t=>{
+  const camera = syntheticCamera(), host = createPocketHost({})
+  const listen = camera.bridge.rtmp.listen
+  camera.bridge.rtmp.listen = async (...args)=>({...await listen(...args),openStaControl:async()=>socketPeer().socket})
+  const meta = {ssid:form.ssid,hasPassword:true,savedAt:'2026-01-01T00:00:00Z'}
+  const profile = {deviceKey:target,deviceName:device.name,ssidHash:'fixture',savedAt:meta.savedAt,
+    localAddress:address.address,resolution:form.resolution,controlRoute:'sta'}
+  const {count,io} = injectedIO(camera,{
+    createSavedWifiStore:()=>({loadMeta:async()=>meta,loadReconnectProfile:async()=>profile,readPassword:async()=>form.password}),
+    wifiNetworks:async()=>[{ssid:form.ssid,current:true,saved:true}],
+  })
+  const gui = await createPocketConsole(host,{sessionId:'current',localConsole:true,autoRecover:true,reconnectDelaysMs:[1,1,1]},io)
+  t.after(async()=>{await gui.close();await host.dispose()})
+  const client = panelClient(host.panel)
+  const ready = async()=>until(async()=>(await client.state()).connection.stage==='waiting')
+  const {generation} = await (await client.post('scan',{generation:0})).json()
+  const pending = client.post('connect',{...form,password:'',useSavedWifi:true,controlRoute:'sta',generation})
+  await until(async()=>(await client.state()).connection.stage==='pairing')
+  camera.approve()
+  await ready()
+  camera.video();camera.audio()
+  assert.equal((await pending).status,204)
+  camera.lifecycle({type:'link',link:'rtmp',connected:false})
+  await ready()
+  assert.equal(count.launch,2)
+  camera.video();camera.audio()
+  await until(async()=>(await client.state()).connection.stage==='connected')
+  assert.equal(host.session('current').status().privacyPaused,false)
+  assert.equal(host.session('current').status().deviceProfile.id,'unknown')
+  assert.equal((await client.state()).recovery,null)
+  assert.equal((await client.post('stop',{})).status,204)
+  assert.equal(count.release,2)
+})
+
 test('stop cancels a connection while its scan is still releasing the adapter', async t => {
   const finish = Promise.withResolvers()
   let scanSignal
@@ -158,7 +246,7 @@ test('console infers features for injected adapters, forwards helperPath, and li
   const {path,capabilities}=await resolveConsoleIO({helperPath:'/custom/helper'},io)
   assert.equal(path,'/custom/helper')
   assert.deepEqual(capabilities,{bridgeReady:true,cameraAp:true,wifiPicker:true,wifiAutoSwitch:false,
-    wifiLookup:true,wifiStore:false,debugAccess:true})
+    wifiLookup:true,wifiStore:false,debugAccess:true,sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false})
   const features={...capabilities,wifiAutoSwitch:true,wifiStore:true,wifiPicker:false,wifiLookup:false,debugAccess:false}
   const limited=await resolveConsoleIO({},{...io,capabilities:features})
   assert.deepEqual(limited.capabilities,{...features,wifiAutoSwitch:false,wifiStore:false})

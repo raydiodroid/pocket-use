@@ -4,7 +4,7 @@
  * Zero third-party dependencies — uses Node.js built-ins only.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -151,7 +151,7 @@ export function resolveTargets(requested, detect = detectInstalledHosts) {
   return [...out]
 }
 
-export function buildMcpEntry(target, { mcpScript, helperPath, windowsPathsFile, consoleStateFile, platform = process.platform, nodeBin = 'node' }) {
+export function buildMcpEntry(target, { mcpScript, helperPath, windowsPathsFile, consoleStateFile, platform = process.platform, nodeBin }) {
   const args = [mcpScript]
   if (platform === 'darwin' && helperPath) {
     args.push('--helper', helperPath)
@@ -162,7 +162,9 @@ export function buildMcpEntry(target, { mcpScript, helperPath, windowsPathsFile,
   if (consoleStateFile) {
     args.push('--console-state-file', consoleStateFile)
   }
-  const entry = { command: nodeBin, args }
+  // Desktop hosts may launch without the shell's PATH.
+  if (target === 'codex') args.push('--codex-sidebar')
+  const entry = { command: nodeBin ?? (target === 'codex' ? process.execPath : 'node'), args }
   if (target === 'claude-code' || target === 'gemini') {
     return { type: 'stdio', ...entry }
   }
@@ -515,44 +517,104 @@ export function mergeMcpJson(rawText, serverName, entry) {
   return JSON.stringify({ ...doc, mcpServers: servers }, null, 2) + '\n'
 }
 
-export function mergeCodexToml(rawText, serverName, entry) {
-  const headerRe = new RegExp(`^\\[mcp_servers\\.(?:${serverName}|"${serverName}")\\]\\s*(?:#.*)?$`)
-  const anyHeaderRe = /^\s*\[/
-  const block = [
-    `[mcp_servers.${serverName}]`,
-    `command = ${JSON.stringify(entry.command)}`,
-    `args = [${entry.args.map(a => JSON.stringify(a)).join(', ')}]`,
-  ]
-  const source = (rawText ?? '').replace(/\r\n/g, '\n')
-  if (!source.trim()) return block.join('\n') + '\n'
-
-  const lines = source.split('\n')
-  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
-
-  const start = lines.findIndex(line => headerRe.test(line.trim()))
-  if (start === -1) {
-    const out = [...lines]
-    if (out.length > 0 && out[out.length - 1].trim() !== '') out.push('')
-    out.push(...block)
-    return out.join('\n') + '\n'
+// Walk complete statements so multiline arguments and table-like text in a
+// prompt cannot misdirect an edit. Leave all unmanaged TOML bytes untouched.
+function* tomlStatements(source) {
+  let start = 0, end = 0, equals = -1, depth = 0, quote = ''
+  for (let i = 0; i <= source.length; i++) {
+    const ch = source[i]
+    if (quote) {
+      if (ch === '\\' && quote[0] === '"') i++
+      else if (source.startsWith(quote, i)) {
+        i += quote.length - 1
+        if (quote.length === 3) while (source[i + 1] === ch) i++
+        quote = ''
+        end = i + 1
+      }
+      continue
+    }
+    if (ch === '#') {
+      const newline = source.indexOf('\n', i)
+      i = newline < 0 ? source.length : newline
+    }
+    if (i === source.length || source[i] === '\n') {
+      if (depth) continue
+      if (end > start) {
+        const key = source.slice(start, equals < 0 ? end : equals).trim()
+        const path = [...key.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|[\w-]+/g)].map(([part]) =>
+          part.startsWith('"') ? JSON.parse(part) : part.startsWith("'") ? part.slice(1, -1) : part)
+        yield { key, path, equals, end, next: Math.min(i + 1, source.length) }
+      }
+      start = i + 1
+      equals = -1
+    } else if (ch === '"' || ch === "'") {
+      quote = source.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch
+      i += quote.length - 1
+    } else if (!/\s/.test(ch)) {
+      if (ch === '[' || ch === '{') depth++
+      if (ch === ']' || ch === '}') depth--
+      if (ch === '=' && equals < 0) equals = i
+      end = i + 1
+    }
   }
-
-  let end = start + 1
-  while (end < lines.length && !anyHeaderRe.test(lines[end])) end++
-  const trailingBlank = end < lines.length && lines[end - 1]?.trim() === ''
-  const replacement = trailingBlank ? [...block, ''] : block
-  const out = [...lines.slice(0, start), ...replacement, ...lines.slice(end)]
-  return out.join('\n') + '\n'
+  if (quote || depth) throw new Error('Incomplete Codex TOML config. Check the file before registering OpenPocket.')
 }
 
-function writeAtomic(filePath, content) {
+export function mergeCodexToml(rawText, serverName, entry) {
+  const source = rawText ?? ''
+  const newline = source.includes('\r\n') ? '\r\n' : '\n'
+  const values = new Map([
+    ['command', JSON.stringify(entry.command)],
+    ['args', '[' + entry.args.map(a => JSON.stringify(a)).join(', ') + ']'],
+  ])
+  let section = [], insertAt
+  const edits = []
+  for (const { key, path, equals, end, next } of tomlStatements(source)) {
+    if (equals < 0) {
+      section = path
+      if (section.length === 2 && section[0] === 'mcp_servers' && section[1] === serverName) {
+        if (insertAt !== undefined || key.startsWith('[[')) throw new Error('Ambiguous Codex MCP server registration.')
+        insertAt = next
+      }
+      continue
+    }
+    const full = [...section, ...path]
+    if (full[0] !== 'mcp_servers' || (full.length > 1 && full[1] !== serverName)) continue
+    if (section.length < 2) throw new Error('Use a separate [mcp_servers.openpocket] table before running the installer.')
+    if (full.length !== 3) continue
+    const field = full[2]
+    if (field === 'url' || field === 'bearer_token_env_var') throw new Error('Refusing to overwrite a remote Codex MCP server.')
+    if (field !== 'command' && field !== 'args') continue
+    if (!values.has(field)) throw new Error('Duplicate Codex MCP launch setting.')
+    const valueStart = equals + 1 + source.slice(equals + 1, end).search(/\S/)
+    if (valueStart <= equals) throw new Error('Empty Codex MCP launch setting.')
+    edits.push({ start: valueStart, end, text: values.get(field) })
+    values.delete(field)
+  }
+  let result = source
+  for (const { start, end, text } of edits.reverse()) result = result.slice(0, start) + text + result.slice(end)
+  const missing = [...values].map(([name, value]) => name + ' = ' + value + newline).join('')
+  if (insertAt === undefined) {
+    if (result && !result.endsWith('\n')) result += newline
+    if (result && !/\n\r?\n$/.test(result)) result += newline
+    return result + '[mcp_servers.' + serverName + ']' + newline + missing
+  }
+  if (!missing) return result
+  const prefix = result.slice(0, insertAt)
+  return prefix + (prefix.endsWith('\n') ? '' : newline) + missing + result.slice(insertAt)
+}
+
+function writeAtomic(filePath, content, mode) {
   mkdirSync(dirname(filePath), { recursive: true })
   const tmp = `${filePath}.openpocket.${process.pid}.tmp`
   try {
-    writeFileSync(tmp, content, 'utf8')
+    writeFileSync(tmp, content, { encoding: 'utf8', mode, flag: 'wx' })
+    if (mode !== undefined && process.platform !== 'win32') chmodSync(tmp, mode)
     renameSync(tmp, filePath)
   } catch (err) {
-    try { unlinkSync(tmp) } catch {}
+    if (err.code !== 'EEXIST') {
+      try { unlinkSync(tmp) } catch {}
+    }
     throw err
   }
 }
@@ -701,7 +763,11 @@ export function applyMcpTarget(target, configPath, entry, { dryRun = false, vers
   if (dryRun) {
     return { target, configPath, entry, dryRun: true }
   }
-  const existing = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+  const file = lstatSync(configPath, { throwIfNoEntry: false })
+  if (target === 'codex' && file && !file.isFile()) {
+    throw new Error('Refusing to replace a symlink or special file for Codex config.')
+  }
+  const existing = file ? readFileSync(configPath, 'utf8') : ''
   const next = target === 'codex'
     ? mergeCodexToml(existing, 'openpocket', entry)
     : mergeMcpJson(existing, 'openpocket', entry)
@@ -734,7 +800,7 @@ export function applyMcpTarget(target, configPath, entry, { dryRun = false, vers
       }
     }
   }
-  writeAtomic(configPath, next)
+  if (existing !== next) writeAtomic(configPath, next, target === 'codex' ? (file?.mode ?? 0o600) & 0o777 : undefined)
   return { target, configPath, entry, dryRun: false }
 }
 
@@ -883,7 +949,7 @@ export function runInstall(argv, deps = {}) {
     const pkgVersion = JSON.parse(readFileSync(join(repoRoot, 'dsh-openpocket', 'package.json'), 'utf8')).version
     const nodeBin = platform === 'darwin' && (target === 'antigravity' || target === 'claude-desktop')
       ? (resolveCommandPath(['node'], platform) || process.execPath)
-      : 'node'
+      : undefined
     const consoleStateFile = target === 'antigravity' ? paths.antigravityConsoleState : undefined
     const entry = buildMcpEntry(target, {
       mcpScript,

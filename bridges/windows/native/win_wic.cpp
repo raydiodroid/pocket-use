@@ -12,6 +12,7 @@ namespace openpocket {
 namespace {
 
 constexpr size_t kMaxJpegBytes = 1048576u;
+constexpr size_t kMaxPhotoBytes = 25u * 1024u * 1024u;
 constexpr uint64_t kMaxPixels = 2359296ULL;
 
 inline uint8_t clampByte(int v) noexcept {
@@ -237,12 +238,14 @@ bool WicEncoder::cropJpeg(const uint8_t* jpegData,
                           double width,
                           double height,
                           float quality,
-                          std::vector<uint8_t>& outJpeg) {
+                          std::vector<uint8_t>& outJpeg,
+                          bool photo) {
     outJpeg.clear();
-    if (!jpegData || jpegSize < 4u || jpegSize > kMaxJpegBytes ||
-        jpegData[0] != 0xFFu || jpegData[1] != 0xD8u) {
-        return false;
-    }
+    if (!jpegData || jpegSize < 4u || jpegSize > (photo ? kMaxPhotoBytes : kMaxJpegBytes)) return false;
+    const bool jpeg = jpegData[0] == 0xFFu && jpegData[1] == 0xD8u;
+    const bool tiff = (jpegData[0] == 73u && jpegData[1] == 73u && jpegData[2] == 42u && jpegData[3] == 0u) ||
+                      (jpegData[0] == 77u && jpegData[1] == 77u && jpegData[2] == 0u && jpegData[3] == 42u);
+    if (!jpeg && !(photo && tiff)) return false;
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) || !std::isfinite(height) ||
         x < 0.0 || y < 0.0 || width < 0.05 || height < 0.05 || width > 1.0 || height > 1.0 ||
         x + width > 1.001 || y + height > 1.001) {
@@ -266,7 +269,8 @@ bool WicEncoder::cropJpeg(const uint8_t* jpegData,
 
     UINT iw = 0, ih = 0;
     if (FAILED(frame->GetSize(&iw, &ih))) return false;
-    if (iw < 16u || ih < 16u || static_cast<uint64_t>(iw) * ih > kMaxPixels) return false;
+    if (iw < 16u || ih < 16u || iw > 16384u || ih > 16384u ||
+        static_cast<uint64_t>(iw) * ih > (photo ? 100000000ULL : kMaxPixels)) return false;
 
     const int px = std::clamp(static_cast<int>(std::floor(x * static_cast<double>(iw))), 0, static_cast<int>(iw) - 16);
     const int py = std::clamp(static_cast<int>(std::floor(y * static_cast<double>(ih))), 0, static_cast<int>(ih) - 16);
@@ -282,8 +286,9 @@ bool WicEncoder::cropJpeg(const uint8_t* jpegData,
     UINT outW = static_cast<UINT>(pw);
     UINT outH = static_cast<UINT>(ph);
 
-    if (std::max(outW, outH) > 960u) {
-        const double scale = 960.0 / static_cast<double>(std::max(outW, outH));
+    const UINT maxEdge = photo ? 2048u : 960u;
+    if (std::max(outW, outH) > maxEdge) {
+        const double scale = static_cast<double>(maxEdge) / static_cast<double>(std::max(outW, outH));
         outW = std::max<UINT>(16u, static_cast<UINT>(std::lround(outW * scale)));
         outH = std::max<UINT>(16u, static_cast<UINT>(std::lround(outH * scale)));
         ComPtr<IWICBitmapScaler> scaler;
@@ -306,10 +311,16 @@ bool WicEncoder::cropJpeg(const uint8_t* jpegData,
     if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(bgrScratch_.size()), bgrScratch_.data()))) {
         return false;
     }
-    return encodeBgr24ToJpeg(bgrScratch_.data(), outW, outH, stride, quality, outJpeg);
+    if (encodeBgr24ToJpeg(bgrScratch_.data(), outW, outH, stride, quality, outJpeg)) return true;
+    if (photo) {
+        for (float q : {0.72f, 0.52f, 0.35f, 0.20f}) {
+            if (encodeBgr24ToJpeg(bgrScratch_.data(), outW, outH, stride, q, outJpeg)) return true;
+        }
+    }
+    return false;
 }
 
-int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh) {
+int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh, bool photo) {
     if (!isPipeStdio()) return 2;
     double x = 0, y = 0, w = 0, h = 0;
     if (!parseStrictDouble(sx, x) || !parseStrictDouble(sy, y) ||
@@ -318,7 +329,7 @@ int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh) {
     }
 
     std::vector<uint8_t> input;
-    if (!readStdinAllBounded(input, kMaxJpegBytes) || input.size() < 4u) return 1;
+    if (!readStdinAllBounded(input, photo ? kMaxPhotoBytes : kMaxJpegBytes) || input.size() < 4u) return 1;
 
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInit = SUCCEEDED(comHr);
@@ -326,7 +337,7 @@ int runCropCli(const char* sx, const char* sy, const char* sw, const char* sh) {
     {
         WicEncoder wic;
         std::vector<uint8_t> output;
-        if (wic.cropJpeg(input.data(), input.size(), x, y, w, h, 0.88f, output)) {
+        if (wic.cropJpeg(input.data(), input.size(), x, y, w, h, 0.88f, output, photo)) {
             if (writeAllHandle(GetStdHandle(STD_OUTPUT_HANDLE), output.data(), output.size())) {
                 code = 0;
             }

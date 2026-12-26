@@ -558,8 +558,8 @@ test('real loopback debug leases rotate, close existing SSE on revoke or expiry,
 })
 
 test('opt-in Wi-Fi uses only a system vault, round-trips UTF-8/quotes, reconnects without re-entry, and clears cleanly', async t => {
-  assert.ok(defaultSavedWifiDir('win32', { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local' }, 'C:\\Users\\demo').endsWith('openpocket'))
-  assert.ok(defaultSavedWifiDir('linux', { XDG_DATA_HOME: '/tmp/xdg' }, '/home/demo').endsWith('/tmp/xdg/openpocket'))
+  assert.ok(defaultSavedWifiDir('win32', { LOCALAPPDATA: 'C:\\Profiles\\demo\\AppData\\Local' }, 'C:\\Profiles\\demo').endsWith('openpocket'))
+  assert.ok(defaultSavedWifiDir('linux', { XDG_DATA_HOME: '/tmp/xdg' }, '/fixtures/demo').endsWith('/tmp/xdg/openpocket'))
   const dir = await mkdtemp(join(tmpdir(), 'openpocket-saved-wifi-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const store = fakeSavedWifiStore(dir)

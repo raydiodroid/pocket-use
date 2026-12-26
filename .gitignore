@@ -39,6 +39,8 @@ debug-session.json
 antigravity-console.json
 antigravity-console.json.*.tmp
 saved-wifi.json
+gimbal-presets.json
+.gimbal-presets.*.tmp
 reconnect-profile.json
 openpocket-diag*.jsonl
 .saved-wifi.key

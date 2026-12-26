@@ -5,9 +5,11 @@ Windows 提供**单文件纯原生 C++17 硬件桥**（`openpocket-win.exe`）�
 | 能力 | Windows 系统原生 API |
 |---|---|
 | BLE 扫描与 GATT 控制 | C++/WinRT `Windows.Devices.Bluetooth`（`windowsapp.lib`） |
+| HEVC 实时解码 | Media Foundation 使用 `MFTEnumEx` 查找系统或硬件解码器。不可用时返回 `RTMP_HEVC_UNAVAILABLE`。 |
 | H.264 / AAC 实时解码 | Media Foundation（`CLSID_CMSH264DecoderMFT` + `CLSID_CMSAACDecMFT`） |
-| JPEG 编码与局部裁剪（ROI） | Windows Imaging Component（`windowscodecs.lib`） |
+| JPEG 编码、局部裁剪（ROI）和照片缩放 | Windows Imaging Component（`windowscodecs.lib`） |
 | RTMP v3 收流与 STA UDP:9004 | Winsock2（`ws2_32.lib`）+ `BCryptGenRandom` |
+| USB Webcam | Media Foundation 视频、同设备容器 WASAPI 机身麦、按驱动能力开放的 UVC 控制 |
 | 系统音频播放与麦克风采集 | WinMM 动态加载（`winmm.dll`） |
 | 已保存 Wi-Fi 列表 | WLAN API 动态加载（`wlanapi.dll`，零明文密码请求） |
 | 单条 Wi-Fi 凭据保存 | Windows 凭据管理器（`advapi32.dll` `CredReadW` / `CredWriteW`） |
@@ -42,7 +44,13 @@ node scripts/install.mjs --target auto
 cl /nologo /std:c++17 /EHsc /utf-8 /W4 bridges\windows\ble.cpp /Fe:OpenPocketBLE.exe windowsapp.lib
 ~~~
 
-### 控制台连接流程
+### 有线控制与读卡
+
+单文件原生助手提供独立的 USB Webcam 模式。使用一台 `2ca3:0023`，在本机面板选择视频规格和可选机身麦。助手不会选择默认相机或默认麦克风。若驱动未开放手动操作，只提供取景。运行 `openpocket-win.exe --self-test-webcam` 可离线检查参数、控制范围和合成图片，无需连接设备。
+
+单文件原生助手可在 USB 文件传输模式下使用现有 RNDIS 网卡。选择本机 `192.168.42.x` 接口后，控制仅连接 `192.168.42.2:9004`，不启动 BLE 进程或 RTMP 监听。通过身份核验后，插件可按需连接同一主机的只读 FTP 服务，照片通过内存管道交给 WIC。该模式没有实时预览。Pocket 4 系列、HEVC、USB、只读媒体和新助手的完整编译与真机联调仍待验证。
+
+### 无线控制台连接流程
 
 1. 本机面板可选择 Windows 已保存的 Wi-Fi 名称，当前连接优先显示。若没有 WLAN 适配器、系统不允许读取或列表为空，可手填名称。有线连接的电脑也可通过同一路由器收流。首次手填密码，默认仅用于本次连接。配对侧栏无法读取本机网络列表或保存的凭据。
 2. 选择电脑的接收 IPv4。相机推流 IPv4 默认留空。工作台会拒绝起播前连入的推流，收到起播回执后的音视频后，自动核对并回填本次 TCP 连接的来源。断流、取消或启动失败时清除自动地址。已知相机地址也可在高级选项中指定，其他来源会被拒绝。

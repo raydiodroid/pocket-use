@@ -26,7 +26,7 @@ node scripts/install.mjs --target auto
 |---|---|---|
 | **DeepSeek Harness (DSH)** | `node scripts/install.mjs --target dsh` | 生成 `dsh-openpocket-0.1.0.tgz`（有 `dsh` CLI 时自动 `add`，否则在 DSH 插件页导入） |
 | **Antigravity** | `node scripts/install.mjs --target antigravity` | `~/.gemini/config/plugins/openpocket/`（插件包：`plugin.json` + `mcp_config.json` + 侧栏 UI `sidecars/console/`） |
-| **Codex (CLI / Desktop)** | `node scripts/install.mjs --target codex` | `~/.codex/config.toml` |
+| **Codex (CLI / Desktop)** | `node scripts/install.mjs --target codex` | 在 `~/.codex/config.toml` 注册 stdio 服务和桌面对话侧栏 |
 | **Claude Code** | `node scripts/install.mjs --target claude-code` | `~/.claude.json` |
 | **Claude Desktop** | `node scripts/install.mjs --target claude-desktop` | `claude_desktop_config.json` |
 | **Cursor** | `node scripts/install.mjs --target cursor` | `~/.cursor/mcp.json` |
@@ -55,6 +55,15 @@ dsh plugin --profile desktop add ./outputs/release/dsh-openpocket-0.1.0.tgz
 3. Windows 默认自动发现 `openpocket-win.exe`。若只运行了打包脚本，还需按 [Windows 桥说明](../bridges/windows/README.md) 编译助手。自定义安装位置可配置 `helperPath`，旧版桥可填写脚本输出的 `windowsPaths`。
 4. 在任意对话输入 `/pocket`，或点击右侧栏 **OpenPocket** 卡片打开工作台。
 
+## Codex 对话侧栏
+
+1. 在仓库根目录执行 `node scripts/install.mjs --target codex`。安装脚本为 Codex 写入 Node 绝对路径和 `--codex-sidebar`，保留其他服务及已有工具限制。若使用工具白名单，需包含 `pocket_console` 和仅供面板使用的 `pocket_panel_request`。
+2. 重启支持 [MCP Apps 对话入口](https://developers.openai.com/plugins/build/extensions) 的 Codex 桌面端，在本地对话的右侧面板选择 **OpenPocket**。打开面板不会扫描或连接相机。面板与同一 MCP 进程的工具共享状态。
+3. 在顶部选择连接模式。Webcam 默认 720p、30 fps、关闭机身麦。新版 macOS 助手可选「蓝牙只读遥测」，勾选后需扫描并手动选中同一台 Pocket 3，控制仍走 USB。无线连接时，点「已知 Wi-Fi」可加载本机记录。侧栏支持已保存的凭据和可用的系统授权，手动输入密码请使用独立本机控制台。
+4. 使用「断开直连」或「停止直播」结束连接。宿主通知关闭面板时，服务会清理该面板启动的连接。关闭仅用于查看的面板不会断开其他面板的连接。
+
+侧栏模式通过 MCP 传输状态和限速的 JPEG 预览，不监听 HTTP 端口，不生成控制台链接，也不提供本机流输出或调试链接。侧栏刷新率不代表相机采集帧率。Codex CLI 可以使用相机工具，无法显示桌面侧栏。需要浏览器链接时，可移除 `--codex-sidebar` 并重启服务，再调用 `pocket_console`。该参数与 `--open`、`--console-state-file`、`--no-console` 互斥。
+
 ## 各 MCP 客户端手动 / CLI 配置
 
 先运行 `node scripts/install.mjs` 构建核心与原生桥，再任选对应宿主配置：
@@ -66,7 +75,7 @@ dsh plugin --profile desktop add ./outputs/release/dsh-openpocket-0.1.0.tgz
 claude mcp add -s user openpocket -- node /abs/path/to/openpocket/dsh-openpocket/bin/openpocket-mcp.mjs
 
 # Codex (CLI / Desktop)
-codex mcp add openpocket -- node /abs/path/to/openpocket/dsh-openpocket/bin/openpocket-mcp.mjs
+codex mcp add openpocket -- /abs/path/to/node /abs/path/to/openpocket/dsh-openpocket/bin/openpocket-mcp.mjs --codex-sidebar
 
 # Gemini CLI
 gemini mcp add -s user openpocket -- node /abs/path/to/openpocket/dsh-openpocket/bin/openpocket-mcp.mjs
@@ -95,11 +104,11 @@ gemini mcp add -s user openpocket -- node /abs/path/to/openpocket/dsh-openpocket
 
 ```toml
 [mcp_servers.openpocket]
-command = "node"
-args = ["/abs/path/to/openpocket/dsh-openpocket/bin/openpocket-mcp.mjs"]
+command = "/abs/path/to/node"
+args = ["/abs/path/to/openpocket/dsh-openpocket/bin/openpocket-mcp.mjs", "--codex-sidebar"]
 ```
 
-在 MCP 会话中调用 `pocket_console` 可按需获取本机 Web 控制台地址。
+将示例中的两个绝对路径替换为本机路径。侧栏模式下，`pocket_console` 提供面板入口与连接状态。
 
 ## 独立本机控制台与移动端
 

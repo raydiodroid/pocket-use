@@ -67,7 +67,7 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
         return {
           connected: host.session(agentId)?.status().rtmp === 'streaming',
           stage: 'connected',
-          message: '已通过受控 STA 模式重连上次保存的 Pocket 3（未切换本机网络），可以开始查看画面或操控云台。',
+          message: '已通过受控 STA 模式重连上次保存的相机（未切换本机网络），可以开始查看画面或操控云台。',
         }
       } catch (error) {
         if (signal.aborted) throw error
@@ -125,6 +125,7 @@ export { version, buildId } from './release.js'
 export { createPocketHost, validatePluginConfig } from './host.js'
 export type { PluginConfig, HostPlatform, StartOptions } from './host.js'
 export type { PlatformConfig, WindowsPaths } from './platform-config.js'
+export type { MediaInput, MediaResult, SdMediaReader } from './sd-media.js'
 export type { PanelCapabilities } from './capabilities.js'
 export { createPocketConsole } from './console.js'
 export { createPocketPanel, listenPocketPanel } from './ui-server.js'
@@ -136,6 +137,8 @@ export type { Services } from './runtime.js'
 export { createLivestream } from './livestream.js'
 export { validateStreamConfig } from './stream-config.js'
 export type { StreamConfig } from './stream-config.js'
+export { detectDeviceProfile, deviceProfiles } from './device-profiles.js'
+export type { DeviceModel, DeviceProfile } from './device-profiles.js'
 export { openDatalink } from './datalink.js'
 
 // ---- Perception, speech and model providers

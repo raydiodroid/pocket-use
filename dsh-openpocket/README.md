@@ -14,15 +14,21 @@
 
 在 OpenPocket 仓库根目录运行 `sh bridges/apple/macos/build-mac-helper.sh --build-only` 编译 Apple 原生助手（默认路径 `~/.local/share/openpocket/bin/openpocket-mac`）。在官方 Mac DSH 的插件管理页导入核验过的 `dsh-openpocket-0.1.0.tgz` 并启用。
 
-源码用户先在当前目录执行 `node build.mjs`。MCP 的 `pocket_console` 链接在本次服务期间可重复使用，请勿分享。
+源码用户先在当前目录执行 `node build.mjs`。普通 MCP 模式的 `pocket_console` 链接在本次服务期间可重复使用，请勿分享。
 
-在对话中输入 `/pocket`，或在原生右侧栏 Guide 点击 **OpenPocket** 卡片启动面板；关闭标签或 `/pocket close` 自动释放会话。也可直接运行 `node bin/openpocket-console.mjs` 启动独立本机控制台，或运行 `node bin/openpocket-mcp.mjs` 启动零依赖标准 stdio MCP Server（向 Antigravity / Codex / Claude Code / Cursor 暴露全部 14 个 `pocket_*` 工具与 `pocket_console`）。完整仓库中的操作说明见 `docs/platforms/macos.md`。安装包不含 Mac 助手和仓库文档。
+在对话中输入 `/pocket`，或在原生右侧栏 Guide 点击 **OpenPocket** 卡片启动面板；关闭标签或 `/pocket close` 自动释放会话。也可直接运行 `node bin/openpocket-console.mjs` 启动独立本机控制台，或运行 `node bin/openpocket-mcp.mjs` 启动零依赖标准 stdio MCP Server（向 Antigravity / Codex / Claude Code / Cursor 暴露 15 个相机工具及 `pocket_console`，共 16 个工具）。完整仓库中的操作说明见 `docs/platforms/macos.md`。安装包不含 Mac 助手和仓库文档。
+
+## Codex 桌面对话侧栏
+
+在完整仓库根目录运行 `node scripts/install.mjs --target codex`，或为本包的 `openpocket-mcp` 添加 `--codex-sidebar`。重启支持 MCP Apps 的 Codex 桌面端，在对话右侧面板打开 **OpenPocket**。侧栏复用同一进程的会话和相机工具。此模式下 `pocket_console` 返回面板入口，额外的 `pocket_panel_request` 仅供应用调用。没有本机 HTTP 监听或调试地址。
+
+顶部可选择 USB 或无线模式。侧栏通过最新 JPEG 显示预览，切到后台会暂停刷新。手输 Wi-Fi 密码请用独立控制台。使用结束后点击断开，宿主发出关闭通知时也会释放由该面板启动的连接。
 
 ## Windows 桌面 DSH
 
 导入同一 tgz 后，用 `/pocket` 或 Guide 卡片打开侧栏。若尚未安装原生桥，解压 `WindowsOpenPocketBridge-0.1.0-src.zip`，在解压目录运行 `bridges\windows\build-win-helper.cmd`。插件会自动查找 `openpocket-win.exe`，自定义位置可通过 `helperPath` 指定。沿用旧版 Python 和 FFmpeg 桥时，按源码包中的 `bridges/windows/README.md` 配置 `windowsPaths`。缺少关键桥文件时仍可打开面板，扫描和连接保持关闭。
 
-插件与 Windows 桥须配套更新。Windows 使用 STA 模式。本机可选择已保存的 Wi-Fi 名称，也可手填。首次需要手动输入密码，插件不会读取 Windows 保存的 WLAN 密码。勾选「记住此次 Wi-Fi」后，起播成功时保存到 Windows 凭据管理器。点击「清除已保存的 Wi-Fi」即可移除该记录。相机推流 IPv4 留空时工作台自动校验并回填本次推流来源，也可手填固定地址。
+插件与 Windows 桥须配套更新。无线推流使用 STA 模式，单文件原生助手另提供 USB 有线控制和 Webcam 实时取景两种模式。本机可选择已保存的 Wi-Fi 名称，也可手填。首次需要手动输入密码，插件不会读取 Windows 保存的 WLAN 密码。勾选「记住此次 Wi-Fi」后，起播成功时保存到 Windows 凭据管理器。点击「清除已保存的 Wi-Fi」即可移除该记录。相机推流 IPv4 留空时工作台自动校验并回填本次推流来源，也可手填固定地址。
 
 ## 离线构建与测试
 
@@ -45,13 +51,60 @@ node --test test/*.test.mjs
 
 在 STA 模式下，码率菜单的第一项为「自适应」，固定目标精简为 6 档真机实测可稳跑满帧的档位（`1 / 1.5 / 2 / 3 / 4 / 6 Mbps`）。切换分辨率时，480p、720p 和 1080p 的工作台建议值分别为 `1.5`、`3` 和 `4 Mbps`，默认 `720p · 30 fps · 3 Mbps`。底层协议 API 仍支持程序指定 `1000–20000 kbps`，但 5 GHz STA 真机实测吞吐上限约 `10.5 Mbps`、`8 Mbps` 及以上可能掉帧，因此不再在界面菜单暴露。AP 直连时工作台不发送 RTMP 码率、帧率和录卡选项。
 
-## 注册的 14 个 AI 工具
+### 机型与视频格式
 
-`pocket_status.canConfirmPostMotionFrame` 为 `false` 时，`pocket_move_gimbal` 会在移动前拒绝请求。手动控制与预览仍可用。需要移动后取景或主动观察时，请标定接收延迟上界并重新连接。
+候选列表和状态区分 Pocket 3、Pocket 4、Pocket 4 Pro 和未知机型。后三种均为实验性。名称只用于识别候选，蓝牙连接仍需明确选择并核对 GATT，UDP 控制仍需通过 `PP-101` 身份校验。桌面原生助手支持 AVC、FLV HEVC（12）和 Enhanced RTMP `hvc1`。HEVC 依赖可用的系统解码器。若提示 `RTMP_HEVC_UNAVAILABLE`，可使用 H.264 源。
+
+### USB 有线直连 (RNDIS)
+
+1. 用数据线接好相机，选择「文件传输」（`2ca3:0020`），点击本机连接向导中的「刷新网卡」。
+2. 检测到 `192.168.42.0/24` 网卡后选择「USB 有线直连 (RNDIS)」，确认本机地址，点击「连接 USB 相机」。系统只检查现有网卡，不调整网络配置。
+3. 完成 UDP 9004 握手后可操控云台，按需从同一相机 `192.168.42.2` 读取照片。此模式不扫描蓝牙，不读取 Wi-Fi 密码或写入重连记录，不提供实时画面、机身麦或 UVC。状态中 `networkMode` 为 `usb_rndis`，`control` 为 `sta`，`rtmp` 为 `stopped`。需要实时取景时可改用 Webcam 或无线模式。
+
+### USB 实时取景 (Webcam)
+
+桌面原生助手的实验功能，适用于 Pocket 3 的 `2ca3:0023` 模式。两种 USB 模式不能同时使用。切换前先在面板断开当前会话。
+
+1. 用支持数据传输的 USB 线接入一台 Pocket 3，在相机选择「网络摄像头 / Webcam」。关闭其他占用相机的应用。
+2. 在本机工作台选择「USB 实时取景 (Webcam)」，选择 720p 或 1080p、25 或 30 fps。默认 720p、30 fps、无声。需要声音时勾选机身麦。系统可能请求相机和麦克风权限。助手无法唯一匹配相机或勾选的同机麦克风时会拒绝连接。
+3. 点击「开启 USB 实时取景」。收到首帧和已选的音频后才显示连接成功。采集规格与预览分辨率分开，预览 JPEG 长边为 960 像素。面板可预览，DSH 和 MCP 可调用 `pocket_look`、`pocket_zoom`、`pocket_compare_frames`。需要给本机其他应用提供画面或声音时，单独开启本机流。
+4. `pocket_status` 返回 `networkMode=usb_webcam`、`rtmp=stopped` 和实际 `webcam` 规格。面板按 `webcam.controls` 显示水平与俯仰、横滚、变焦。在 `webcam.readback=true` 时，连接后自动读一次，点击刷新可更新 `webcamState.position`。读数中的 `atMs` 是上次查询的时间戳。机身手动操作后请刷新。
+5. 「隐私暂停」停止向预览、AI 和本机流提供媒体，禁止控制，恢复时丢弃旧样本。暂停期间系统可能仍占用设备，断开连接才释放。拔线、持续缺帧或机身麦断流会结束会话，需手动重连。
+
+**手动控制**　方向键点按一步，拖摇杆或按住方向键连续步进。每步先读同机当前位置，按整度取整后计算新目标，每轴 1–5°。水平和俯仰必须一起发送，所以单轴步进时另一轴也会取整。每次按住最多 4 秒、8 步。读回偏差、未确认、失焦或松手即停止追加目标，已发出的动作仍可能继续。A–F 仅保存本次连接的整度水平和俯仰，暂停时隐藏，恢复后保留，断开后清除。与直播机位相互独立。
+
+| 操作 | 工具 | 参数示例 |
+|---|---|---|
+| 刷新当前值 | `pocket_gimbal_settings` | `{"webcam":{"axis":"read"}}` |
+| 步进 | `pocket_gimbal_settings` | `{"webcam":{"axis":"step","pan":2,"tilt":0}}` |
+| 绝对水平与俯仰 | `pocket_gimbal_settings` | `{"webcam":{"axis":"panTilt","pan":2,"tilt":-7}}` |
+| 横滚 | `pocket_gimbal_settings` | `{"webcam":{"axis":"roll","value":1}}` |
+| 保存、回位、清除 | `pocket_gimbal_settings` | `{"webcam":{"axis":"preset","action":"save","slot":"A"}}`，另有 `goto` 和 `clear` |
+| 水平与俯仰归零 | `pocket_recenter` | `{"mode":"pitch_and_yaw"}`，`center` 同义。单独横滚归零用 `roll_only` |
+| 机身变焦 | `pocket_camera_control` | `{"zoom":1.05}`，单独用 `{"sync_params":true}` 可刷新 UVC 读数 |
+
+也可用 `pocket_gimbal_settings` 发送 `{"webcam":{"axis":"zoom","value":105}}`。机身变焦范围为 100–400%，`pocket_zoom` 只裁剪画面。读回使用 UVC 的角度与变焦百分比，不能套用直播 DUML 坐标。控制结果中的 `webcamMatch` 表示本次查询是否与目标一致，省略时没有匹配结论。驱动接受和读回吻合都不能证明物理停稳。调整期间仍可预览，图像工具会拒绝取图、裁剪和比较，调整后需等待新帧。
+
+基础取景无需蓝牙或 Wi-Fi，不发起 RTMP 推流，不读取存储卡。语音输入可用于识别，回复保留字幕，Webcam 助手不播放合成语音。
+
+**可选的蓝牙只读遥测**　使用新版 macOS 助手时，可在开启取景前勾选「蓝牙只读遥测」，扫描并手动选中 USB 连接的同一台 Pocket 3。系统可能请求蓝牙权限。本机面板会在 USB 读回与连续三帧姿态相符后显示航向、俯仰、横滚、电量和充电状态。相近姿态无法唯一识别设备。若读数不匹配，请刷新 USB 读数并核对选机。隐私暂停会断开遥测，恢复时重新核对。蓝牙中断后仍可通过 USB 取景和控制。断开 USB 会话后清除本次选择。
+
+水平正方向与蓝牙航向相反，读数不能用于确认物理停稳。Webcam 控制仍走 UVC。实测蓝牙云台运动和变焦指令均未收到应答，也未观察到相应变化。当前未开放速度制动、巡航、ActiveTrack、曝光、对焦、白平衡或拍照录卡。
+
+**Pocket 3 实测提示**　macOS 上已验证横竖屏取景、同机麦克风和隐私暂停。切换档位后，助手等待约半秒的连续帧再报告就绪，预览可能稍后才出现。实测横滚归零时俯仰也曾归零，1° 的小幅调整可能没有读回变化，1.05× 变焦曾读回 1.04×。请以画面确认构图，勿自动重发。
+
+### STA 断流恢复
+
+视频仍在推送时，控制链路掉线会立刻中止动作，分别等待 0.5 秒、1.5 秒后尝试重新握手。恢复后不重放动作。若视频中断或控制重试耗尽，先结束原会话。本机面板的自动重连默认关闭，只在本次控制台运行期间生效。开启后，系统在 2、5、12 秒的退避间隔后最多尝试三次，要求能核实当前 Wi-Fi、已保存的凭据记录和同一台设备。自动重连不会切换网络或恢复录卡。隐私暂停、手动停止、紧急停止、进入后台、临界高温和直连模式均不会启动自动重连。点击「取消恢复并断开」可中止恢复。
+
+## 注册的 15 个 AI 工具
+
+`pocket_status.canConfirmPostMotionFrame` 为 `false` 时，`pocket_move_gimbal` 会在移动前拒绝请求。无线模式仍可手动控制和预览。需要移动后取景或主动观察时，请标定接收延迟上界并重新连接。
 
 | 工具名 | 能力说明 |
 |---|---|
 | `pocket_status` | 读取链路状态（BLE/RTMP/STA）、电量、温度、SD 剩余容量、云台姿态/模式、`limitAxes`/`gimbalLimits`、预设机位、智能跟随、隐私暂停、只读主动观察状态（`watching`）与连接阶段/最近错误。 |
+| `pocket_fetch_media` | 仅按需读取已验证相机的 microSD。通过 `list` 查看最近 30 条脱敏记录，再用 `fetch_file` 与临时 `file_id`，或直接用 `fetch_latest_photo` 取图。支持 JPEG，DNG 依赖系统解码能力，MP4 仅列出。 |
 | `pocket_reconnect` | 受控 STA 重连上次成功连接的单台 Pocket 3（复用系统凭据库已保存的单条 Wi-Fi，严禁 AP 切网，触发时在面板显示状态提示条且不泄露 URL）。新设备或新 Wi-Fi 需在面板重新输入。 |
 | `pocket_diagnostics` | 只读查看尾部脱敏运行诊断日志（阶段、错误码、耗时与各链路事件），未连接时同样可用。 |
 | `pocket_look` | 获取最新清晰帧（`stable`）或近期变化序列（`recent`）。 |
@@ -60,11 +113,15 @@ node --test test/*.test.mjs
 | `pocket_privacy_pause` | 暂停或恢复向宿主、AI 和本机流提供画面与麦克风音频。机身 SD 卡录制由相机独立控制。 |
 | `pocket_move_gimbal` | 三轴相对转角（yaw ±240° / pitch ±120° / roll ±45°，自动分段）、绝对角度目标或 `04/0C` 定时速度扫拍（5–120°/s），转稳取帧并在触限时返回明确轴向诊断。 |
 | `pocket_stop_gimbal` | 立即刹停当前云台转动（可选同时取消 ActiveTrack），不断直播流。 |
-| `pocket_gimbal_path` | 按已存 A/B/C 机位或自定义航点（含 `roll_deg`）执行多点平滑巡航。 |
+| `pocket_gimbal_path` | 按已存 A–F 槽位、机位名称或自定义航点（含 `roll_deg`）执行多点平滑巡航。 |
 | `pocket_recenter` | `center` 全轴回中、`selfie` 180° 翻转、`pitch_and_yaw` 或单轴复位（`pitch_only`/`yaw_only`/`roll_only`）。 |
-| `pocket_gimbal_settings` | 切换 4 种云台模式（`follow`/`tilt_locked`/`fpv`/`lock`）、手柄跟随速度（`speed`）、远程转速（5–120°/s）、渐进/线性曲线及 A/B/C 机位读写。 |
+| `pocket_gimbal_settings` | 切换 4 种云台模式（`follow`/`tilt_locked`/`fpv`/`lock`）、手柄跟随速度（`speed`）、远程转速（5–120°/s）、渐进/线性曲线及 A–F 机位读写。保存时指定槽位，可选唯一名称（最长 32 个字符）。回到或清除机位时，可按槽位或名称精确查找。默认控制台将角度和名称保存到本机 `gimbal-presets.json`。 |
 | `pocket_camera_control` | 调节或只读回读相机参数。**纯 RTMP 直播态实测生效**：变焦 `1.0–4.0×`（20–80mm 等效焦距）、对焦（AF-C/AF-S）、产品展示、曝光（AE/M + 手动快门/ISO）、EV、ISO 上限、AE 锁、白平衡、抗频闪、`sync_params=true`、录卡（`record_start`/`record_stop`）。**ActiveTrack 6.0 锁定期间互斥（报 `0xe3`，先停跟随即可用）**：`exposure_mode="manual"`、`focus_mode="single"`、`product_showcase=true`。**仅非直播态支持**：`action="photo"`（直播报 `0xd9`）、`med_tele`、`hlg/dlog_m`、`photo_countdown`、`photo_ratio`。 |
 | `pocket_track_subject` | 控制机身原生 ActiveTrack 6.0 目标锁定（`start`）、取消（`stop`）与状态查询（`status`）。 |
+
+### microSD 照片
+
+桌面原生桥在确认相机后按需访问同一私网主机的 FTP 服务。要求相机开放匿名只读访问，实际机型与固件支持情况待验证。单文件上限 25 MiB。大图通过独立内存管道缩放，图片附件为长边不超过 2048 像素、大小不超过 1 MiB 的 JPEG。原始文件不落地。清单中的编号限当前会话和最近一次清单使用。配对侧栏无权授予读取能力。隐私暂停会取消传输并清空编号。
 
 ### 移动与回帧的回执
 

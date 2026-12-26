@@ -31,10 +31,13 @@ struct PocketCandidate {
         // Candidates still require a user selection and subsequent FFF0/FFF4/FFF5 discovery.
         if let selected, id != selected { return nil }
         let names = [advertisedName, cachedName].compactMap { $0 }.filter { !$0.isEmpty }
-        let modelName = names.first { $0.lowercased().filter { $0.isLetter || $0.isNumber }.contains("pocket3") }
+        let modelName = names.first { name in
+            let compact = name.lowercased().filter { $0.isLetter || $0.isNumber }
+            return ["pocket3", "pocket4", "osmopocket"].contains { compact.contains($0) }
+        }
         guard selected != nil || hasFFF0 || modelName != nil else { return nil }
         self.id = id
-        self.name = String((names.first ?? "FFF0 设备").prefix(128))
+        self.name = String((modelName ?? names.first ?? "FFF0 设备").prefix(128))
         self.rssi = (-127...20).contains(rssi) ? rssi : nil
     }
 

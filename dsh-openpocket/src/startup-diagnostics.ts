@@ -4,9 +4,17 @@ const codes = {
   WIFI_KEYCHAIN_UNAVAILABLE:['wifi-keychain','未能从系统读取该网络密码（可能未保存密码、通过 iPhone 自动热点连接，或取消了系统授权），请取消勾选后手动输入密码。'],
   WIFI_SAVED_UNAVAILABLE:['wifi-saved','未能读取已保存的 Wi-Fi 凭据，请重新输入密码或点击「清除已保存」后重试。'],
   START_FAILED:['startup','设备启动未完成，请重新扫描后重试。'],
+  WEBCAM_UNAVAILABLE:['webcam','请用 USB 数据线连接一台 Pocket 3，在相机上选择 Webcam，并关闭占用相机的应用。'],
+  WEBCAM_AMBIGUOUS:['webcam','找到多个候选设备，无法唯一确认相机或机身麦。请只连接一台相机。'],
+  WEBCAM_PERMISSION:['webcam','请检查相机权限。启用机身麦时也需要麦克风权限。'],
+  WEBCAM_FORMAT:['webcam','无法使用所选视频规格，请尝试 720p 和 30 fps。'],
+  WEBCAM_AUDIO:['webcam','无法确认或打开同一台相机的 USB 机身麦。可关闭机身麦后重试。'],
+  WEBCAM_DISCONNECTED:['webcam','USB 相机已断开或停止送出媒体。请检查数据线并手动重连。'],
+  WEBCAM_TIMEOUT:['webcam','等待 USB 相机视频或已选机身麦超时。'],
+  WEBCAM_PROTOCOL:['webcam','相机助手返回的媒体或协议不符合预期，请检查助手版本。'],
   HELPER_START:['helper','无法启动或认证本机助手，请重新编译并检查 helper 路径和执行权限。'],
-  APPLE_BRIDGE_VERSION:['helper','Apple 桥的云台控制版本不匹配。请用配套源码重新编译 macOS 助手或更新 iOS 宿主。'],
-  WINDOWS_WORKER_START:['helper','Windows 媒体助手握手失败。请将 Windows 桥与插件一同升级，并检查 Python、worker.py 和 FFmpeg 路径。'],
+  APPLE_BRIDGE_VERSION:['helper','云台控制版本不匹配。请使用配套源码重新编译助手或更新内嵌宿主。'],
+  WINDOWS_WORKER_START:['helper','媒体助手握手失败。请将原生助手与插件一同升级。使用旧版桥时请检查 Python、worker.py 和 FFmpeg 路径。'],
   BLE_SCAN_TIMEOUT:['scan','蓝牙扫描未在期限内完成，请检查系统蓝牙权限并重试。'],
   BLE_UNAUTHORIZED:['bluetooth','系统未授权蓝牙，请在系统隐私设置中检查本机助手的权限。'],
   BLE_UNAVAILABLE:['bluetooth','系统蓝牙当前不可用，请检查蓝牙状态。'],
@@ -45,14 +53,15 @@ const codes = {
   RTMP_EARLY:['rtmp-receive','相机起播前已收到其他推流连接。请停止旧推流后重试，或填写固定的相机 IPv4。'],
   RTMP_HANDSHAKE:['rtmp-handshake','已收到 TCP 连接，RTMP 握手未通过。'],
   RTMP_COMMAND:['rtmp-publish','RTMP 命令、应用或流名称未通过校验。'],
+  RTMP_HEVC_UNAVAILABLE:['rtmp-media','系统未提供可用的 HEVC 解码器。请安装系统 HEVC 视频扩展，或将相机切换为 H.264。'],
   RTMP_MEDIA:['rtmp-media','RTMP 媒体解析或音视频解码失败。'],
   RTMP_TIMEOUT:['rtmp-receive','RTMP 发布端数据超时。'],
   RTMP_DISCONNECTED:['rtmp-receive','RTMP 发布端已断开。'],
   RTMP_PIPE:['rtmp-receive','桌面接收器与媒体助手之间的传输失败。'],
   MEDIA_WAIT:['waiting','30 秒内未同时收到起播回执之后的 JPEG 和机身麦 PCM。'],
   STA_CONTROL:['sta','无法确认发布者或建立相机 STA 控制通道，请核对发布地址和相机状态。'],
-  STA_HANDSHAKE:['sta','STA UDP:9004 未完成 Datalink 握手（link_ver=1）。请核对已确认的发布者地址和相机状态。'],
-  STA_IDENTITY:['sta','STA UDP:9004 握手已完成，未取得匹配的 PP-101 型号回包，云台控制未启用。'],
+  STA_HANDSHAKE:['sta','UDP:9004 未完成 Datalink 握手（link_ver=1）。请检查连接模式、本机地址与相机状态。'],
+  STA_IDENTITY:['sta','UDP:9004 握手已完成，未取得匹配的 PP-101 型号回包，云台控制未启用。'],
   SESSION_START:['session','未能为当前会话启用控制或声源。'],
   START_CANCELLED:['startup','启动已中止。'],
   RECONNECT_UNAVAILABLE:['reconnect','当前没有可用的已保存重连记录。连接新设备或切换新 Wi-Fi 后需在 OpenPocket 面板重新选择并输入信息；出于安全考虑，插件仅保留最近一次成功连接的单条记录，不会保存所有历史设备或 Wi-Fi 凭据。'],
@@ -108,7 +117,7 @@ function validCode(value:unknown):value is DiagnosticCode {
   return typeof value==='string' && Object.hasOwn(codes,value)
 }
 function nativeCode(value:unknown):value is DiagnosticCode {
-  return validCode(value) && /^(?:BLE_|NATIVE_|RTMP_(?:BIND|HANDSHAKE|COMMAND|MEDIA|TIMEOUT|DISCONNECTED|PIPE))/.test(value)
+  return validCode(value) && /^(?:BLE_|WEBCAM_|NATIVE_|RTMP_(?:BIND|HANDSHAKE|COMMAND|MEDIA|HEVC_UNAVAILABLE|TIMEOUT|DISCONNECTED|PIPE))/.test(value)
 }
 export function nativeFailure(value:unknown):StartupError|undefined {
   const code=(value as {code?:unknown}|null)?.code

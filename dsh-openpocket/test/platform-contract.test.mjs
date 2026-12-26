@@ -33,7 +33,39 @@ test('Apple control refuses an old or mismatched policy before any device calls'
   }
 })
 
-test('the Swift and TypeScript bridges admit the same joystick, brake and angle vectors', {
+// Exercise the actual native allowlists on synthetic strings. No network calls.
+const directVectors = []
+for (const usb of [false,true]) {
+  const deviceId = usb ? 'usb_rndis' : 'selected'
+  const target = usb ? '192.168.42.2' : '192.168.2.1'
+  for (const localAddress of ['192.168.2.1','192.168.2.3','192.168.42.1','192.168.42.2','192.168.42.254',
+    '192.168.42.0','192.168.42.255','192.168.42.02','192.168.42.+3','192.168.42.281','192.168.42.3x','10.0.0.1']) {
+    for (const peer of ['192.168.42.2','192.168.2.1','192.168.42.1','192.168.42.02','127.0.0.1','8.8.8.8']) {
+      const allowed = peer === target && (usb ? ['192.168.42.1','192.168.42.254'].includes(localAddress)
+        : localAddress === '192.168.2.3')
+      assert.equal(checkEdgeCall('ap.open',{peer},{deviceId,localAddress}),allowed)
+      directVectors.push({localAddress,peer,usb,allowed})
+    }
+  }
+}
+
+test('C++ and TypeScript direct UDP policies agree across the AP and USB peer matrix',t=>{
+  const dir = mkdtempSync(join(tmpdir(),'openpocket-udp-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const includes=fileURLToPath(new URL('../../bridges/windows/native/',import.meta.url))
+  const src=join(dir,'main.cpp'),win=process.platform==='win32'
+  const verifier=join(dir,win?'check.exe':'check')
+  const calls=directVectors.map(v=>'    if (openpocket::allowedDirectPeer("'+v.localAddress+'","'+v.peer+'",'+v.usb+') != '+v.allowed+') return 1;')
+  writeFileSync(src,['#include "win_rtmp.hpp"','int main() {',...calls,'    return 0;','}'].join('\n'))
+  const args=win?['/nologo','/std:c++17','/EHsc','/O2','/MT','/W4','/WX','/I'+includes,src,'/Fe:'+verifier]
+    : ['-std=c++17','-Wall','-Wextra','-Wconversion','-Werror','-I'+includes,src,'-o',verifier]
+  const result=spawnSync(win?'cl.exe':'c++',args,{cwd:dir,encoding:'utf8',timeout:30000})
+  if(result.error?.code==='ENOENT')return t.skip('C++17 toolchain unavailable')
+  assert.equal(result.status,0,result.error?.message ?? result.stdout+result.stderr)
+  execFileSync(verifier,[],{timeout:10000})
+})
+
+test('the Swift and TypeScript bridges admit the same direct peers, joystick, brake and angle vectors', {
   skip: process.platform !== 'darwin' || spawnSync('xcrun',['--find','swiftc']).status !== 0,
 }, t => {
   const dir = mkdtempSync(join(tmpdir(), 'openpocket-contract-'))
@@ -42,12 +74,17 @@ test('the Swift and TypeScript bridges admit the same joystick, brake and angle 
   writeFileSync(join(dir,'main.swift'), `
     import Foundation
     while let line = readLine() {
-      print(checkedBLEWrite(line,receiverAddress:"192.168.9.1") != nil)
+      let parts = line.split(separator:" ")
+      if parts.count == 3 {
+        print(checkedDirectPeer(["peer":String(parts[1])],local:String(parts[0]),usb:parts[2] == "true") != nil)
+      } else {
+        print(checkedBLEWrite(line,receiverAddress:"192.168.9.1") != nil)
+      }
     }
   `)
   const verifier = join(dir,'verify')
   execFileSync('swiftc',['-swift-version','5','-module-cache-path',join(dir,'cache'),source,join(dir,'main.swift'),'-o',verifier])
-  const vectors = []
+  const vectors = directVectors.map(v=>({bytes:[v.localAddress,v.peer,v.usb].join(' '),allowed:v.allowed}))
   function add(frame, allowed=true) {
     const bytes=packBytes(frame)
     assert.equal(checkEdgeCall('ble.write',{bytes},{localAddress:'192.168.9.1'}),allowed)

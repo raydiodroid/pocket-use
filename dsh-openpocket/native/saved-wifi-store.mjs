@@ -32,8 +32,8 @@ function sanitizeReconnectProfile(raw, expectedSsidHash) {
   const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt)) ? raw.savedAt : ''
   if (!savedAt) return null
   const deviceName = typeof raw.deviceName === 'string'
-    ? raw.deviceName.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 64) || 'Pocket 3'
-    : 'Pocket 3'
+    ? raw.deviceName.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 64) || 'Pocket'
+    : 'Pocket'
   const out = { deviceKey, deviceName, ssidHash, resolution, controlRoute, savedAt }
   if (raw.localAddress !== undefined) {
     if (!privateAddress(raw.localAddress)) return null

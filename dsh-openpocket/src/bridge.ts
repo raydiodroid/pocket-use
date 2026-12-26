@@ -44,7 +44,7 @@ export interface StaLink {
 }
 
 export interface MediaListener {
-  /** Opaque local preview surface, valid only while this listener owns a publisher. */
+  /** Opaque local preview surface, valid only for the lifetime of this media source. */
   previewId: string
   onFrame(receive: (frame: VideoFrame) => void): Unsubscribe
   onCameraPcm(receive: (chunk: PcmChunk & { source: 'camera_mic' }) => void): Unsubscribe
@@ -61,7 +61,33 @@ export interface CropRegion {
   height: number
 }
 
+export type WebcamControl = {axis:'panTilt';pan:number;tilt:number} | {axis:'roll'|'zoom';value:number}
+export type WebcamReading = Readonly<{panArcsec?:number;tiltArcsec?:number;roll?:number;zoom?:number}>
+export type WebcamInfo = Readonly<{
+  width:number; height:number; fps:25|30; audio:boolean; controls:readonly WebcamControl['axis'][]
+  readback?:true
+}>
+export interface WebcamSource {
+  readonly info: WebcamInfo
+  onFrame(fn:(frame:Pick<VideoFrame,'jpeg'|'ptsMs'> & {lumaGrid:Uint8Array})=>void):Unsubscribe
+  onCameraPcm(fn:(chunk:Pick<PcmChunk,'sampleRateHz'|'channels'|'pcm'>)=>void):Unsubscribe
+  onClose(fn:(cause:unknown)=>void):Unsubscribe
+  setPrivacyPaused(paused:boolean):Promise<void>
+  setControl(command:WebcamControl,signal:AbortSignal):Promise<void>
+  readControl?(signal:AbortSignal):Promise<WebcamReading>
+  stop():Promise<void>
+}
+
+export type WebcamBridge = Pick<WebcamSource,'info'|'onClose'|'setPrivacyPaused'|'setControl'|'readControl'> & {
+  media:MediaListener
+  openTelemetry?:(signal:AbortSignal)=>Promise<import('./webcam-ble.js').WebcamBleSource>
+}
+
 export interface ViewState {
+  webcam?: WebcamInfo
+  webcamState?: import('./webcam.js').WebcamState
+  webcamTelemetry?: import('./webcam-telemetry.js').WebcamTelemetry
+  networkMode?: import('./stream-config.js').NetworkMode
   muted: boolean
   watching: boolean
   layout: 'embodied' | 'viewfinder'
@@ -102,6 +128,7 @@ export type LifecycleEvent =
   | { type: 'audioRoute'; output: 'speaker' | 'headphones'; userMic: 'handset' | 'headset' | 'unavailable' }
 
 export interface HardwareBridge {
+  webcam?: WebcamBridge
   ble: {
     scan(signal: AbortSignal): Promise<readonly { id: string; name: string | null }[]>
     connect(id: string, signal: AbortSignal): Promise<BleLink>
@@ -111,9 +138,9 @@ export interface HardwareBridge {
     listen(bind: { localAddress: string; port: number; app: string; streamKey: string },
       signal: AbortSignal): Promise<MediaListener>
   }
-  /** Optional direct camera AP UDP:9004 Datalink (H.264 liveview + native gimbal control). */
+  /** Direct UDP:9004 Datalink. AP defaults to liveview, a wired session uses control only. */
   ap?: {
-    open(signal: AbortSignal): Promise<MediaListener>
+    open(signal: AbortSignal, peer?: import('./stream-config.js').DirectPeer): Promise<MediaListener>
   }
   audioOut: {
     /** Resolve only once audio drains or stops. Events mark audible playback, including interruptions. */

@@ -85,6 +85,13 @@ std::string normalizeName(const hstring& raw) {
     return normalized;
 }
 
+bool isPocketCandidate(const hstring& raw) {
+    const auto name = normalizeName(raw);
+    return name.find("pocket3") != std::string::npos ||
+           name.find("pocket4") != std::string::npos ||
+           name.find("osmopocket") != std::string::npos;
+}
+
 struct BleLease {
     BluetoothLEDevice device{nullptr};
     GattDeviceService service{nullptr};
@@ -135,7 +142,7 @@ struct BleLease {
     void connect(uint64_t addr) {
         device = BluetoothLEDevice::FromBluetoothAddressAsync(addr).get();
         requireBle(device && device.BluetoothAddress() == addr);
-        requireBle(normalizeName(device.Name()).find("pocket3") != std::string::npos);
+        requireBle(isPocketCandidate(device.Name()));
 
         auto result = device.GetGattServicesForUuidAsync(shortUuid(0xfff0), BluetoothCacheMode::Uncached).get();
         requireBle(result.Status() == GattCommunicationStatus::Success && result.Services().Size() == 1u);
@@ -210,7 +217,7 @@ int runSelectCamera() {
         auto token = watcher.Received([found](const auto&, const BluetoothLEAdvertisementReceivedEventArgs& e) noexcept {
             try {
                 auto name = e.Advertisement().LocalName();
-                if (normalizeName(name).find("pocket3") == std::string::npos) return;
+                if (!isPocketCandidate(name)) return;
                 const auto rssi = e.RawSignalStrengthInDBm();
                 std::lock_guard<std::mutex> lock(found->lock);
                 if (found->entries.size() < 128u && name.size() <= 128u) {

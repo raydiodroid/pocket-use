@@ -16,6 +16,17 @@ enum PocketBLEFault: String, PocketCodedFailure {
     var wireCode: String { rawValue }
 }
 
+// A direct session has a fixed device, subnet and port. The empty legacy form is AP-only.
+func checkedDirectPeer(_ args:[String:Any], local:String, usb:Bool) -> String? {
+    let peer = usb ? "192.168.42.2" : "192.168.2.1"
+    let prefix = usb ? "192.168.42." : "192.168.2."
+    guard (!usb && args.isEmpty) || (args.count == 1 && args["peer"] as? String == peer),
+          local.hasPrefix(prefix), local != peer,
+          let host = UInt8(local.dropFirst(prefix.count)), host > 0, host < 255,
+          local == prefix + String(host) else { return nil }
+    return peer
+}
+
 func checkedBLEWrite(_ encoded: Any?, receiverAddress: String?) -> Data? {
     guard let address = receiverAddress, let text = encoded as? String, text.utf8.count <= 1364,
           let data = Data(base64Encoded:text), let frame = Frame(Array(data)),

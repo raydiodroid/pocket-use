@@ -23,9 +23,9 @@ const setup=(generation,overrides={})=>({generation,deviceId:target,localAddress
   ...sec,controlRoute:'ble',resolution:'720p',requireNewPairing:true,...overrides})
 const sideEffects=()=>({scan:0,start:0,stop:0})
 const basicBridge={bridgeReady:true,cameraAp:false,wifiPicker:false,wifiAutoSwitch:false,
-  wifiLookup:false,wifiStore:false,debugAccess:false}
+  wifiLookup:false,wifiStore:false,debugAccess:false,sdReadOnly:false,usbRndis:false,usbWebcam:false,webcamTelemetry:false}
 const fullBridge={bridgeReady:true,cameraAp:true,wifiPicker:true,wifiAutoSwitch:true,
-  wifiLookup:true,wifiStore:true,debugAccess:true}
+  wifiLookup:true,wifiStore:true,debugAccess:true,sdReadOnly:true,usbRndis:true,usbWebcam:true,webcamTelemetry:true}
 function controller(count,patch={}) {
   return {capabilities:fullBridge,async interfaces(){return [{name:'en0',address:'172.20.10.2'}]},
     async scan(){count.scan++;return [{id:target,name:'Pocket 3',rssi:-43}]},
@@ -268,6 +268,348 @@ test('Wi-Fi picker exposes only names through the exact private GET and never in
     for(const secret of Object.values(sec)) assert.ok(!text.includes(secret))
   }
   await reader.cancel();assert.equal(reads,1);assert.deepEqual(calls,sideEffects())
+})
+
+test('USB wizard selects an attached interface, bypasses discovery and submits no wireless settings', async t=>{
+  const panel=createPocketPanel(), count=sideEffects(), localAddress='192.168.42.3'
+  t.after(()=>panel.close())
+  const usbInterfaces=()=>[{name:'wired',address:localAddress}]
+  let received
+  panel.bindConnection(controller(count,{
+    capabilities:{...basicBridge,usbRndis:true},usbInterfaces,
+    async interfaces(){return [{name:'wifi',address:'10.0.0.2'},...usbInterfaces()]},
+    async connect(data){received={...data};count.start++},
+  }))
+  const {byId,requests,html,refresh}=await openWizard(panel)
+  assert.match(html,/2ca3:0020/)
+  assert.equal(byId('usb-mode-option').hidden,false)
+  assert.equal(byId('ap-mode-option').hidden,true)
+  byId('ssid').value=sec.ssid
+  byId('wifi-password').value=sec.password
+  byId('require-new-pairing').checked=true
+  byId('stream-copy2sd').checked=true
+  byId('publisher').value='10.0.0.3'
+  byId('network-mode').value='usb_rndis'
+  byId('network-mode').fire('change')
+  await new Promise(r=>setImmediate(r))
+  assert.equal(byId('ble-selection').hidden,true)
+  assert.equal(byId('sta-wifi-fields').hidden,true)
+  assert.equal(byId('usb-mode-hint').hidden,false)
+  assert.equal(byId('local-address').value,localAddress)
+  assert.equal(byId('pair').disabled,false)
+  await byId('connection-form').fire('submit')
+  await refresh()
+  assert.deepEqual(received,{deviceId:'usb_rndis',localAddress,networkMode:'usb_rndis',controlRoute:'sta',
+    ssid:'',password:'',resolution:'480p',requireNewPairing:false})
+  assert.equal(count.start,1)
+  assert.equal(count.scan,0)
+  assert.ok(!requests.includes('api/scan') && !requests.includes('api/wifi-networks'))
+  assert.equal(byId('stream-stop').textContent,'断开直连')
+})
+
+test('Webcam wizard sends only the selected profile, exposes reported controls and never requests BLE',async t=>{
+  const panel=createPocketPanel(), count=sideEffects()
+  t.after(()=>panel.close())
+  let received, command
+  const updateControls=controls=>panel.display.update({
+    privacyPaused:false,activeInputs:[],networkMode:'usb_webcam',ble:'disconnected',rtmp:'stopped',
+    previewId:'one',previewVisible:true,webcam:{width:1920,height:1080,fps:25,audio:true,controls},
+  })
+  panel.bindConnection(controller(count,{
+    capabilities:{...basicBridge,usbWebcam:true},
+    async connect(input){
+      received={...input}
+      panel.display.onAction(()=>{})
+      updateControls(['panTilt'])
+      panel.bindDeviceControl(async req=>{command=req;return {applied:['webcam=panTilt'],status:{}}})
+    },
+  }))
+  const {byId,requests,html,refresh}=await openWizard(panel)
+  assert.match(html,/2ca3:0023/)
+  assert.equal(byId('webcam-option').hidden,false)
+  byId('network-mode').value='usb_webcam'
+  byId('ssid').value=sec.ssid
+  byId('wifi-password').value=sec.password
+  byId('local-address').value='192.168.42.3'
+  byId('network-mode').fire('change')
+  for(const id of ['ble-selection','sta-wifi-fields','local-address-field','usb-refresh-row','stream-quality'])
+    assert.equal(byId(id).hidden,true,id)
+  assert.equal(byId('webcam-fields').hidden,false)
+  assert.equal(byId('pair').disabled,false)
+  byId('webcam-resolution').value='1080p'
+  byId('webcam-fps').value='25'
+  byId('webcam-audio').checked=true
+  await byId('connection-form').fire('submit')
+  await refresh()
+  assert.deepEqual(received,{deviceId:'usb_webcam',localAddress:'',networkMode:'usb_webcam',controlRoute:'uvc',
+    ssid:'',password:'',resolution:'1080p',fps:25,webcamAudio:true,requireNewPairing:false})
+  assert.equal(count.scan,0)
+  assert.ok(!requests.includes('api/scan') && !requests.includes('api/wifi-networks'))
+  assert.equal(byId('webcam-block').hidden,false)
+  assert.equal(byId('uvc-readback').hidden,true)
+  assert.equal(byId('uvc-steering').hidden,true)
+  assert.equal(byId('webcam-telemetry-row').hidden,true)
+  assert.equal(byId('uvc-roll').hidden,true)
+  assert.doesNotMatch(byId('webcam-summary').textContent,/横滚/)
+  assert.equal(byId('camera-controls').hidden,true)
+  assert.equal(byId('track-toggle').disabled,true)
+  assert.equal(byId('privacy-toggle').disabled,false)
+  assert.equal(byId('set-panTilt').disabled,false)
+  byId('uvc-pan').value='10'
+  byId('uvc-tilt').value='-3'
+  await byId('set-panTilt').fire('click')
+  assert.deepEqual(command,{scope:'webcam',input:{axis:'panTilt',pan:10,tilt:-3}})
+  updateControls(['panTilt','roll'])
+  await refresh()
+  assert.equal(byId('uvc-roll').hidden,false)
+  assert.match(byId('webcam-summary').textContent,/横滚可能改变俯仰/)
+})
+
+test('Webcam telemetry is opt-in, only submits an explicitly selected Pocket 3 and clears after use',async t=>{
+  const panel=createPocketPanel(),calls=sideEffects(),submitted=[]
+  t.after(()=>panel.close())
+  panel.bindConnection(controller(calls,{capabilities:{...basicBridge,usbWebcam:true},
+    async scan(){calls.scan++;return [{id:target,name:'Pocket 3',rssi:-43},{id:target.slice(0,-1)+'6',name:'Pocket 4',rssi:-32}]}}))
+  const {byId,refresh,requests}=await openWizard({handle:panel.handle,handleLoopback:async req=>{
+    const path=new URL(req.url).pathname
+    if(path==='/api/connect'){
+      submitted.push(await req.json())
+      return new Response(null,{status:204})
+    }
+    const response=await panel.handleLoopback(req)
+    if(path!=='/api/state') return response
+    const state=await response.json()
+    state.connection.capabilities.webcamTelemetry=true
+    if(submitted.length) state.connection.stage='connected'
+    return Response.json(state)
+  }})
+  const telemetry=byId('webcam-telemetry')
+  const submit=()=>byId('connection-form').fire('submit')
+  const mode=value=>{byId('network-mode').value=value;byId('network-mode').fire('change')}
+  const toggle=checked=>{telemetry.checked=checked;telemetry.fire('change')}
+  mode('usb_webcam')
+  byId('webcam-resolution').value='720p'
+  byId('webcam-fps').value='30'
+  assert.equal(telemetry.checked,false)
+  assert.equal(byId('webcam-telemetry-row').hidden,false)
+  assert.equal(byId('pair').disabled,false)
+  assert.equal(byId('scan').disabled,true)
+  toggle(true)
+  assert.equal(calls.scan,0)
+  assert.equal(byId('ble-selection').hidden,false)
+  assert.equal(byId('pair').disabled,true)
+  assert.equal(byId('scan').disabled,false)
+  const choose=async()=>{
+    await byId('scan').fire('click')
+    await refresh()
+    const candidates=byId('candidates').children
+    assert.equal(candidates.length,1)
+    const radio=candidates[0].children[0]
+    assert.equal(radio.checked,false)
+    assert.equal(byId('pair').disabled,true)
+    await submit()
+    assert.equal(submitted.length,0)
+    radio.checked=true
+    radio.fire('change')
+    assert.equal(byId('pair').disabled,false)
+  }
+  await choose()
+  toggle(false)
+  assert.equal(byId('candidates').children.length,0)
+  assert.equal(byId('ble-selection').hidden,true)
+  toggle(true)
+  assert.equal(byId('pair').disabled,true)
+  await choose()
+  await submit()
+  await refresh()
+  assert.deepEqual(submitted,[{generation:2,networkMode:'usb_webcam',webcamDeviceId:target,
+    resolution:'720p',fps:30,webcamAudio:false}])
+  assert.equal(telemetry.checked,false)
+  assert.equal(byId('candidates').children.length,0)
+  assert.ok(!requests.includes('api/wifi-networks'))
+})
+
+async function webcamWizard(t) {
+  const panel=createPocketPanel(), sent=[], timers=new Map(), events={}
+  t.after(()=>panel.close())
+  panel.display.onAction(()=>{})
+  panel.bindConnection(controller(sideEffects()))
+  const state=await (await get(panel,'state')).json()
+  state.connection.stage='connected'
+  Object.assign(state.view,{networkMode:'usb_webcam',rtmp:'stopped',previewVisible:true,
+    webcam:{width:1280,height:720,fps:30,audio:false,controls:['panTilt','roll','zoom'],readback:true},
+    webcamState:{presets:{}}})
+  let now=0, id=0
+  const result={webcamMatch:true,notes:['读回一致']}
+  const ui=await openWizard({handle:panel.handle,handleLoopback:async req=>{
+    const path=new URL(req.url).pathname
+    if(path==='/api/state') return Response.json(state)
+    if(path==='/api/device-control'){
+      const command=await req.json()
+      assert.equal(command.scope,'webcam')
+      assert.equal(command.epoch,state.epoch)
+      sent.push(command.input)
+      await result.delay
+      return Response.json({webcamMatch:result.webcamMatch,notes:result.notes},{status:result.status??200})
+    }
+    return panel.handleLoopback(req)
+  }},{
+    performance:{now:()=>now},window:{addEventListener(k,fn){events[k]=fn}},
+    setTimeout(fn,ms){timers.set(++id,{fn,at:now+ms});return id},clearTimeout(key){timers.delete(key)},
+  })
+  const tick=async ms=>{
+    now+=ms
+    for(const [key,task] of timers)if(task.at<=now){timers.delete(key);task.fn()}
+    await new Promise(resolve=>setImmediate(resolve))
+  }
+  return {...ui,state,sent,result,events,tick,timers,update(){state.revision++;return ui.refresh()}}
+}
+
+test('Webcam telemetry hides stale values during loss, mismatch, privacy and remote access',async t=>{
+  const {byId,state,update}=await webcamWizard(t)
+  state.connection.capabilities.webcamTelemetry=false
+  const output=byId('webcam-telemetry-status')
+  const data=state.view.webcamTelemetry={state:'live',yawDeg:0,pitchDeg:-8.8,rollDeg:1,batteryPercent:39,charging:true}
+  await update()
+  assert.equal(output.hidden,true)
+  state.connection.capabilities.webcamTelemetry=true
+  await update()
+  assert.equal(output.hidden,false)
+  assert.match(output.textContent,/航向 0\.0°.*俯仰 -8\.8°.*横滚 1\.0°.*39%.*充电中.*不能确认 USB 动作/)
+  for(const [status,text] of [['waiting','等待读数'],['lost','连接已中断'],['mismatch','姿态不匹配']]){
+    data.state=status
+    await update()
+    assert.ok(output.textContent.includes(text))
+    assert.doesNotMatch(output.textContent,/39%|俯仰|充电中/)
+    assert.equal(byId('set-panTilt').disabled,false)
+    assert.equal(byId('duml-block').hidden,true)
+    assert.equal(byId('camera-controls').hidden,true)
+  }
+  data.state='live'
+  state.view.privacyPaused=true
+  await update()
+  assert.equal(output.hidden,true)
+  assert.equal(output.textContent,'')
+  state.view.privacyPaused=false
+  state.audience='paired'
+  await update()
+  assert.equal(output.hidden,true)
+  assert.equal(output.textContent,'')
+  assert.equal(byId('webcam-telemetry-row').hidden,true)
+})
+
+test('Webcam readback, center, zoom reset and session slots are scoped to reported controls',async t=>{
+  const {byId,state,update,sent}=await webcamWizard(t)
+  const click=id=>byId(id).fire('click')
+  assert.equal(byId('uvc-steering').hidden,false)
+  assert.equal(byId('uvc-preset-goto').disabled,true)
+  assert.match(byId('uvc-position').textContent,/尚无读数/)
+  await click('uvc-read')
+  state.view.webcamState.position={pan:0,tilt:-8.8,roll:1,zoom:104,atMs:10}
+  await update()
+  assert.equal(byId('webcam-status').textContent,'读回一致')
+  assert.match(byId('uvc-position').textContent,/上次读取.*水平 0°.*俯仰 -8\.8°.*横滚 1°.*1\.04×/)
+  await click('uvc-center')
+  await click('uvc-zoom-reset')
+  byId('uvc-preset-slot').value='C'
+  byId('uvc-preset-slot').fire('change')
+  await click('uvc-preset-save')
+  state.view.webcamState.presets.C={pan:0,tilt:-9}
+  await update()
+  assert.match(byId('uvc-preset-info').textContent,/C.*俯仰 -9°/)
+  await click('uvc-preset-goto')
+  await click('uvc-preset-clear')
+  assert.deepEqual(sent,[{axis:'read'},{axis:'panTilt',pan:0,tilt:0},{axis:'zoom',value:100},
+    ...['save','goto','clear'].map(action=>({axis:'preset',action,slot:'C'}))])
+  state.view.privacyPaused=true
+  await update()
+  for(const id of ['uvc-read','uvc-center','uvc-preset-save','uvc-preset-goto','uvc-preset-clear','uvc-zoom-reset']){
+    assert.equal(byId(id).disabled,true)
+    await click(id)
+  }
+  assert.match(byId('uvc-position').textContent,/尚无读数/)
+  assert.equal(sent.length,6)
+  state.view.privacyPaused=false
+  state.view.webcam.controls=['zoom']
+  state.view.webcamState={presets:{},position:{zoom:200,atMs:20}}
+  await update()
+  assert.equal(byId('uvc-steering').hidden,true)
+  assert.equal(byId('uvc-read').disabled,false)
+  assert.doesNotMatch(byId('uvc-position').textContent,/水平|俯仰|横滚/)
+})
+
+test('Webcam holds serialize steps and stop on release, blur, mismatch, errors and generation changes',async t=>{
+  const {byId,tick,state,update,sent,result,events,timers}=await webcamWizard(t)
+  const key=byId('uvc-pan-plus')
+  key.setPointerCapture=()=>{}
+  const down=()=>key.fire('pointerdown',{pointerId:7,button:0})
+  await down()
+  await tick(399)
+  assert.deepEqual(sent,[{axis:'step',pan:2,tilt:0}])
+  key.fire('pointerup',{pointerId:9})
+  await tick(1)
+  key.fire('pointerup',{pointerId:7})
+  key.fire('click',{detail:1})
+  await tick(500)
+  assert.equal(sent.length,2)
+  const delayed=Promise.withResolvers()
+  result.delay=delayed.promise
+  const pending=down()
+  await tick(600)
+  assert.equal(sent.length,3)
+  key.fire('lostpointercapture',{pointerId:7})
+  delayed.resolve()
+  await pending
+  await tick(500)
+  assert.equal(sent.length,3)
+  result.webcamMatch=false
+  result.notes=['读数有偏差']
+  await down()
+  assert.equal(byId('webcam-status').textContent,'读数有偏差')
+  await tick(500)
+  assert.equal(sent.length,4)
+  result.webcamMatch=true
+  result.status=503
+  await down()
+  await tick(500)
+  assert.equal(sent.length,5)
+  result.status=200
+  for(const cancel of [
+    ()=>events.blur(),
+    ()=>key.fire('pointercancel',{pointerId:7}),
+    async()=>{state.previewGeneration++;await update()},
+    async()=>{state.epoch++;await update()},
+    async()=>{state.view.privacyPaused=true;await update()},
+  ]){
+    const before=sent.length
+    await down()
+    await cancel()
+    await tick(500)
+    assert.equal(sent.length,before+1)
+    assert.equal(timers.size,0)
+  }
+})
+
+test('Webcam joystick uses signed bounded steps and enforces both duration and count limits',async t=>{
+  const {byId,sent,tick,timers}=await webcamWizard(t)
+  const pad=byId('uvc-joystick')
+  pad.getBoundingClientRect=()=>({width:140,height:140,left:0,top:0})
+  pad.setPointerCapture=()=>{}
+  const fire=(ev,x,y)=>pad.fire(ev,{pointerId:9,clientX:x,clientY:y,button:0})
+  byId('uvc-step-size').value='5'
+  fire('pointerdown',70,70)
+  assert.equal(sent.length,0)
+  await fire('pointermove',120,20)
+  assert.deepEqual(sent,[{axis:'step',pan:4,tilt:4}])
+  await fire('pointermove',0,70)
+  for(let i=0;i<10;i++)await tick(400)
+  assert.equal(sent.length,8)
+  assert.deepEqual(sent.at(-1),{axis:'step',pan:-5,tilt:0})
+  assert.equal(timers.size,0)
+  await fire('pointerdown',70,120)
+  await tick(4001)
+  assert.equal(sent.length,9)
+  assert.equal(timers.size,0)
 })
 
 async function openWizard(panel, clock={}) {

@@ -7,12 +7,14 @@ import type { WatchOptions } from './observation.js'
 import { createCordisConversation } from './cordis-session.js'
 import type { CordisSessionContext, MainPart } from './cordis-session.js'
 import type { Observation, Status } from './types.js'
+import { waitForWebcam } from './webcam.js'
 import { createLivestream } from './livestream.js'
-import { validateStreamConfig } from './stream-config.js'
+import { AP_PEER, USB_PEER, validateStreamConfig } from './stream-config.js'
 import type { DeviceConsent } from './livestream.js'
 import type { StreamConfig } from './stream-config.js'
 import { createOpenAICompatibleSpeech, createOpenAICompatibleCaption } from './providers/openai-compat.js'
 import type { OpenAICompatibleSpeechConfig, ProviderTransport } from './providers/openai-compat.js'
+import { mediaAccess } from './sd-media.js'
 import { mountPocket } from './runtime.js'
 import { pcmRms } from './speech.js'
 import { motionLimits } from './commands.js'
@@ -40,6 +42,9 @@ export interface PluginConfig extends PlatformConfig {
   watchOptions?: Partial<WatchOptions>
 }
 export interface HostPlatform {
+  sdMedia?(): import('./sd-media.js').SdMediaReader | undefined
+  normalizePhoto?(bytes:Uint8Array, signal:AbortSignal): Promise<Uint8Array>
+  presetStore?: import('./presets.js').PresetStore
   bridge: HardwareBridge
   acceptsImages(sessionId: string): boolean
   modelLink?(sessionId: string): Status['modelLink']
@@ -60,15 +65,18 @@ export interface HostContext extends CordisSessionContext {
 type Activate = DeviceConsent & {sessionId: string; signal?: AbortSignal}
 export type StartOptions = Activate & Omit<StreamConfig,'resolution'> & {deviceId: string; resolution?: '480p'|'720p'|'1080p'}
 export interface ConnectionHooks {
+  deviceProfile?: Status['deviceProfile']
   autoPublisher?: boolean
-  controlRoute: 'ble'|'sta'
+  controlRoute: 'ble'|'sta'|'uvc'
   localConsole: boolean
   frameDelayMs?: number
   progress(stage: PanelProgress): void
-  closed(): void
+  closed(reason?: 'unexpectedDrop'): void
+  staRetryDelaysMs?: readonly [number, number]
+  onRecovery?(state: import('./panel-types.js').PanelRecovery | null): void
   onVideoFrame?(jpeg: Uint8Array): void
   onCameraAudio?(chunk: PcmChunk): void
-  onPrivacyPauseChanged?(paused: boolean): void
+  onPrivacyPauseChanged?(paused: boolean, teardown?: boolean): void
 }
 type Mounted = Awaited<ReturnType<typeof mountPocket>>
 interface DeviceRun {
@@ -187,27 +195,32 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
       let live: ReturnType<typeof createLivestream> | undefined
       let existingSta: Awaited<ReturnType<typeof openDatalink>> | undefined
       let apDirect = false
+      const wantsWebcam = 'deviceId' in device && device.networkMode === 'usb_webcam'
+      const webcam = wantsWebcam ? bridge.webcam : undefined
+      const usb = 'deviceId' in device && device.networkMode === 'usb_rndis'
       let ownedByRuntime = false, cleaned = false
       let mounted: Mounted | undefined
+      let sd: ReturnType<typeof mediaAccess> | undefined
       let privacyPaused = false
       let privacyEpoch = 0
       let privacyAbort = new AbortController()
       const pictures = new Pictures(bridge.lifecycle.now().epoch, config.watchOptions)
-      const applyPrivacyPause = (paused: boolean) => {
+      const applyPrivacyPause = (paused: boolean, teardown = false) => {
         const next = paused === true
         if (privacyPaused === next) return
         privacyPaused = next
         if (next) {
           privacyEpoch++
+          sd?.clear()
           privacyAbort.abort()
           pictures.clear()
           panel.clearPreview()
           if (gui) panel.telemetry({ dbfs: null })
         } else privacyAbort = new AbortController()
-        gui?.onPrivacyPauseChanged?.(next)
+        gui?.onPrivacyPauseChanged?.(next, teardown)
         diagnostics.record('info', 'session', 'session.privacy_pause', { paused: next })
       }
-      const clear = () => {
+      const clear = (reason?: 'unexpectedDrop') => {
         if (cleaned) return
         cleaned = true
         for (const fn of off.splice(0).reverse()) fn()
@@ -216,7 +229,8 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           panel.telemetry({attitude:null,dbfs:null,device:null})
         }
         if (run === owner) run = undefined
-        gui?.closed()
+        if (gui?.deviceProfile) panel.setDeviceProfile(null)
+        gui?.closed(reason)
       }
       const report = (text: string, source?: 'gimbal') => {
         if (mounted && source !== 'gimbal') mounted.present({subtitle:text})
@@ -233,14 +247,32 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           const cfg = {receiver:device.receiver,networkMode:device.networkMode,ssid:device.ssid,password:device.password,resolution:device.resolution ?? profile,
             bitrateKbps:device.bitrateKbps,fps:device.fps,bitrateAdaptive:device.bitrateAdaptive,copy2Sd:device.copy2Sd,requireNewPair:device.requireNewPair}
           validateStreamConfig(cfg)
-          if (!required(device.deviceId)) throw new Error('Select a Pocket 3 first.')
+          if (!required(device.deviceId)) throw new Error('Select a camera first.')
           actualProfile = cfg.resolution
           const handleStartupAction = (action: UiAction) => {
             if (action === 'emergencyStop') owner.abort.abort()
           }
           off.push(bridge.display.onAction(handleStartupAction), panel.display.onAction(handleStartupAction))
           const startingEpoch = bridge.lifecycle.now().epoch
-          if (cfg.networkMode === 'ap' && bridge.ap) {
+          if (usb && !bridge.ap) throw new StartupError('STA_HANDSHAKE')
+          const unusedLink:BleLink = {
+            async subscribeNotifications() { return () => {} },
+            async armNotifications() {},
+            async writeFFF5() { throw new Error('BLE unused in direct mode') },
+            async disconnect() {},
+          }
+          if (wantsWebcam) {
+            if (!webcam || device.deviceId!=='usb_webcam') throw new StartupError('WEBCAM_UNAVAILABLE')
+            media=webcam.media
+            link=unusedLink
+            off.push(webcam.onClose(error=>{
+              terminal=nativeFailure(error) ?? new StartupError('WEBCAM_DISCONNECTED')
+              diagnostics.record('warn','session','webcam.closed',{code:terminal.code})
+              owner.abort.abort()
+            }))
+            gui?.progress('waiting')
+            await waitForWebcam(webcam,signal)
+          } else if ((cfg.networkMode === 'ap' || usb) && bridge.ap) {
             apDirect = true
             offStartupLifecycle = bridge.lifecycle.onEvent(e => {
               if (ownedByRuntime) return
@@ -251,8 +283,8 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             gui?.progress('connecting')
             failureCode = 'STA_HANDSHAKE'
             const apOpenStart = performance.now()
-            diagnostics.record('info', 'sta', 'ap.open_start', { receiver: cfg.receiver })
-            media = await bridge.ap.open(signal)
+            diagnostics.record('info', 'sta', usb ? 'usb.open_start' : 'ap.open_start', { receiver: cfg.receiver })
+            media = await bridge.ap.open(signal, usb ? USB_PEER : AP_PEER)
             const socket = await media.openStaControl!(signal)
             signal.throwIfAborted()
             gui?.progress('starting')
@@ -265,40 +297,38 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
               existingSta = await openDatalink(socket, consent, opening.signal, () => {},
                 () => owner.abort.abort(), entry => diagnostics.trace(entry))
             } finally { signal.removeEventListener('abort', cancelOpening) }
-            diagnostics.record('info', 'sta', 'ap.datalink_ok', { ms: Math.round(performance.now() - apOpenStart) })
+            diagnostics.record('info', 'sta', usb ? 'usb.datalink_ok' : 'ap.datalink_ok', { ms: Math.round(performance.now() - apOpenStart) })
             signal.throwIfAborted()
-            const epoch = bridge.lifecycle.now().epoch
-            let gotVideo = false, firstFrameReady!: () => void
-            const videoReceived = new Promise<void>(resolve => { firstFrameReady = resolve })
-            const liveviewStart = performance.now()
-            off.push(media.onFrame(f => {
-              if (f.received.epoch === epoch && f.jpeg.length && !gotVideo) {
-                gotVideo = true
-                diagnostics.record('info', 'media', 'ap.first_video', { ms: Math.round(performance.now() - liveviewStart) })
-                firstFrameReady()
+            // File-transfer mode has a verified DUML peer, not an RTMP or webcam stream.
+            if (!usb) {
+              const epoch = bridge.lifecycle.now().epoch
+              let gotVideo = false, firstFrameReady!: () => void
+              const videoReceived = new Promise<void>(resolve => { firstFrameReady = resolve })
+              const liveviewStart = performance.now()
+              off.push(media.onFrame(f => {
+                if (f.received.epoch === epoch && f.jpeg.length && !gotVideo) {
+                  gotVideo = true
+                  diagnostics.record('info', 'media', 'ap.first_video', { ms: Math.round(performance.now() - liveviewStart) })
+                  firstFrameReady()
+                }
+              }))
+              failureCode = 'AP_LIVEVIEW_TIMEOUT'
+              const presenceSeq = 0x7a01
+              diagnostics.record('info', 'duml', 'ap.liveview_tx', { cmd: '00/88', seq: '0x7a01' })
+              await existingSta.write(appPresenceFrame(presenceSeq), signal)
+              off.push(repeatAppPresence(presenceSeq, () => !gotVideo && !signal.aborted && !!existingSta, (frame, seq) => {
+                diagnostics.record('info', 'duml', 'ap.liveview_tx', { cmd: '00/88', seq: '0x' + seq.toString(16), retry: true })
+                return existingSta!.write(frame, signal)
+              }))
+              gui?.progress('waiting')
+              const timeout = AbortSignal.timeout(15000)
+              try { await untilAbort(videoReceived, AbortSignal.any([signal, timeout])) }
+              catch (error) {
+                if (timeout.aborted && !signal.aborted) throw new StartupError('AP_LIVEVIEW_TIMEOUT')
+                throw error
               }
-            }))
-            failureCode = 'AP_LIVEVIEW_TIMEOUT'
-            const presenceSeq = 0x7a01
-            diagnostics.record('info', 'duml', 'ap.liveview_tx', { cmd: '00/88', seq: '0x7a01' })
-            await existingSta.write(appPresenceFrame(presenceSeq), signal)
-            off.push(repeatAppPresence(presenceSeq, () => !gotVideo && !signal.aborted && !!existingSta, (frame, seq) => {
-              diagnostics.record('info', 'duml', 'ap.liveview_tx', { cmd: '00/88', seq: '0x' + seq.toString(16), retry: true })
-              return existingSta!.write(frame, signal)
-            }))
-            gui?.progress('waiting')
-            const timeout = AbortSignal.timeout(15000)
-            try { await untilAbort(videoReceived, AbortSignal.any([signal, timeout])) }
-            catch (error) {
-              if (timeout.aborted && !signal.aborted) throw new StartupError('AP_LIVEVIEW_TIMEOUT')
-              throw error
             }
-            link = {
-              async subscribeNotifications() { return () => {} },
-              async armNotifications() {},
-              async writeFFF5() { throw new Error('BLE unused in AP direct mode') },
-              async disconnect() {},
-            }
+            link = unusedLink
             for (const fn of off.splice(0)) fn()
           } else {
             // A stream already present during BLE setup cannot belong to our start request.
@@ -410,7 +440,8 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             return () => { local(); web() }
           }
         }
-        let ble: Status['ble'] = apDirect ? 'disconnected' : 'connected'
+        if (gui?.deviceProfile) panel.setDeviceProfile(gui.deviceProfile)
+        let ble: Status['ble'] = apDirect || webcam ? 'disconnected' : 'connected'
         off.push(bridge.lifecycle.onEvent(e=>{if(e.epoch===epoch && e.type==='link' && e.link==='ble') ble=e.connected?'connected':'disconnected'}))
         function beginImageOperation(caller: AbortSignal) {
           const startEpoch = privacyEpoch
@@ -432,8 +463,14 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
           }
           return {signal, check, attach}
         }
-        const route = apDirect ? 'sta' : (gui?.controlRoute ?? config.controlRoute ?? 'ble')
-        const canConfirmPostMotionFrame = () => pictures.hasCaptureBound ?? (gui && gui.frameDelayMs !== undefined)
+        // The DUML runtime requires a transport even for image-only sessions.
+        // Its inert link rejects all writes. Only webcam.setControl can reach UVC.
+        const route = webcam ? 'ble' : apDirect ? 'sta' : (gui?.controlRoute==='uvc' ? 'ble' : gui?.controlRoute ?? config.controlRoute ?? 'ble')
+        if (!webcam && platform.sdMedia) {
+          sd = mediaAccess({reader:platform.sdMedia, begin:beginImageOperation,
+            normalize:platform.normalizePhoto, crop:platform.cropImage ?? bridge.display.cropImage})
+        }
+        const canConfirmPostMotionFrame = () => usb || webcam ? false : pictures.hasCaptureBound ?? (gui && gui.frameDelayMs !== undefined)
         function selectPictures(view: 'stable'|'recent', after: number|null, caller: AbortSignal) {
           if (after !== null && canConfirmPostMotionFrame() === false)
             throw Error('无法验证运动后的新画面。请标定接收延迟上界后重新连接，勿重复移动。')
@@ -462,6 +499,8 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
         failureCode=route==='sta'?'STA_CONTROL':'SESSION_START'
         mounted=await mountPocket({...bridge,display},link,media,{
           onOwned(){ ownedByRuntime=true },
+          presetStore:webcam ? undefined : platform.presetStore,
+          invalidatePictures:()=>pictures.clear(),
           cameraInput: gui ? handleGuiAudio : undefined,
           emit(type,value) { ctx.emit?.('openpocket/audio-'+type,value) },
           reply(source,transcript,s) { return conversation.reply([{type:'text',text:'['+source+'] '+transcript}],s) },
@@ -531,10 +570,13 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
               try { fn(f.jpeg) } catch {}
             }
           },
-          stopping: () => applyPrivacyPause(true),
+          fetchMedia:sd?.fetchMedia, revokeMediaAccess:sd?.clear,
+          stopping: () => applyPrivacyPause(true, true),
           isPrivacyPaused: () => privacyPaused,
           setPrivacyPaused: applyPrivacyPause,
-          status:()=>({ble,rtmp:'streaming',control:route,activeInputs:[],dsh:'registered',modelLink:platform.modelLink?.(owner.id)??'unknown',
+          status:()=>({...(sd ? {sdReadOnly:!privacyPaused} : {}),...(gui?.deviceProfile ? {deviceProfile:gui.deviceProfile} : {}),...(usb ? {networkMode:'usb_rndis' as const} : {}),
+            ...(webcam ? {networkMode:'usb_webcam' as const,webcam:webcam.info} : {}),
+            ble,rtmp:usb || webcam ? 'stopped' : 'streaming',control:webcam ? webcam.info.controls.length ? 'uvc' : 'none' : route,activeInputs:[],dsh:'registered',modelLink:platform.modelLink?.(owner.id)??'unknown',
             canConfirmPostMotionFrame:canConfirmPostMotionFrame(),
             model:platform.acceptsImages(owner.id)?'image':vision?'vl-fallback':'text',
             attitude:null,batteryPercent:null,temperatureC:null,overheat:null}),
@@ -562,8 +604,8 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             if (!stream) return
             try { await stream.stop(consent,s) } catch(error) { owner.stopUnconfirmed=true;throw error }
           },
-          quiet:()=>platform.quiet?.()??false,report,trace:entry=>diagnostics.trace(entry),closed:clear,profileChanged:p=>{profile=p}
-        },speech,{...consent,localConsole:gui?.localConsole,controlRoute:route,existingSta,apDirect,input:config.input,
+          quiet:()=>platform.quiet?.()??false,report,trace:entry=>diagnostics.trace(entry),closed:clear,recovery:gui?.onRecovery,profileChanged:p=>{profile=p}
+        },speech,{...consent,localConsole:gui?.localConsole,staRetryDelaysMs:gui?.staRetryDelaysMs,controlRoute:route,existingSta,apDirect,usbRndis:usb,webcam,input:config.input,
           watchOptions:config.watchOptions,profile:actualProfile,delayMs:config.delayMs??2000,jitterMs:config.jitterMs??300,
           ...(gui?.frameDelayMs !== undefined ? { frameDelayMs: gui.frameDelayMs } : {}), signal})
         owner.mounted=mounted
@@ -572,9 +614,11 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             if (req.scope === 'privacy') {
               s.throwIfAborted()
               signal.throwIfAborted()
-              mounted!.setPrivacyPaused(req.paused)
+              await mounted!.setPrivacyPaused(req.paused)
               return { applied: [req.paused ? 'privacy=paused' : 'privacy=resumed'], status: mounted!.session.status() }
             }
+            if (req.scope === 'webcam') return mounted!.session.webcamControl(req.input,s)
+            if (webcam) throw Error('Webcam 仅支持设备已开放的 UVC 控制。')
             if (req.scope === 'gimbal') {
               if ('action' in req) {
                 const res = await mounted!.session.stopGimbal!({ stopTracking: req.stopTracking }, s)
@@ -594,8 +638,8 @@ export function createPocketHost(ctx: HostContext, settings: PluginConfig = {}) 
             return mounted!.session.cameraControl!(req.input, s)
           }))
         }
-        diagnostics.record('info', 'session', 'session.mounted', {route, apDirect, profile:actualProfile, visionFallback:!!vision})
-        if(!gui?.localConsole && !platform.acceptsImages(owner.id)&&!vision)
+        diagnostics.record('info', 'session', 'session.mounted', {route:webcam?'uvc':route, apDirect, profile:actualProfile, visionFallback:!!vision})
+        if(!usb && !gui?.localConsole && !platform.acceptsImages(owner.id)&&!vision)
           report('当前 DSH 主会话模型不支持图像输入；请切换到支持图像输入的模型以使用 pocket_look / pocket_zoom。')
         signal.throwIfAborted()
       } catch (error) {

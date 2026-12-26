@@ -10,11 +10,17 @@ import type {
 import { allowedIsoValues } from './panel-project.js'
 import type { PanelConnectInput, PanelDeviceControlRequest } from './panel-types.js'
 import { validBitrateKbps, validateStreamConfig } from './stream-config.js'
-import type { CameraControlInput, GimbalPathInput, GimbalSettingsInput, PresetSlot } from './types.js'
+import type { CameraControlInput, GimbalPathInput, GimbalSettingsInput } from './types.js'
+import { parsePreset, parsePresetPath } from './presets.js'
+import { validWebcamRequest, validWebcamProfile } from './webcam.js'
 import { validWifiSsid } from './wifi-networks.js'
 
 export function parseDeviceControlPayload(data: Record<string, unknown>): PanelDeviceControlRequest | null {
   const scope = data.scope
+  if (scope === 'webcam') {
+    if (Object.keys(data).some(k=>!['epoch','scope','input'].includes(k)) || !validWebcamRequest(data.input)) return null
+    return {scope,input:data.input}
+  }
   if (scope === 'gimbal') {
     const keys = Object.keys(data)
     if (data.action === 'stop_gimbal') {
@@ -27,9 +33,9 @@ export function parseDeviceControlPayload(data: Record<string, unknown>): PanelD
       const p = data.path as Record<string, unknown>
       if (!p || typeof p !== 'object' || Array.isArray(p)) return null
       if (Object.keys(p).some(k => !['presets', 'dwellMs', 'loops', 'speedDegPerSec'].includes(k))) return null
-      if (!Array.isArray(p.presets) || p.presets.length < 2 || p.presets.length > 6 ||
-          p.presets.some(s => !['A', 'B', 'C'].includes(String(s)))) return null
-      const out: GimbalPathInput = { presets: p.presets as PresetSlot[] }
+      const presets = parsePresetPath(p.presets)
+      if (!presets) return null
+      const out: GimbalPathInput = { presets }
       if (p.dwellMs !== undefined) {
         if (typeof p.dwellMs !== 'number' || !Number.isFinite(p.dwellMs) || p.dwellMs < 0 || p.dwellMs > 10000) return null
         out.dwellMs = Math.round(p.dwellMs)
@@ -75,11 +81,8 @@ export function parseDeviceControlPayload(data: Record<string, unknown>): PanelD
       input.steerCurve = data.steerCurve
     }
     if (data.preset !== undefined) {
-      const p = data.preset as Record<string, unknown>
-      if (!p || typeof p !== 'object' || Array.isArray(p)) return null
-      if (Object.keys(p).some(k => k !== 'action' && k !== 'slot')) return null
-      if (!['save', 'goto', 'clear'].includes(String(p.action)) || !['A', 'B', 'C'].includes(String(p.slot))) return null
-      input.preset = { action: p.action as 'save' | 'goto' | 'clear', slot: p.slot as PresetSlot }
+      input.preset = parsePreset(data.preset)
+      if (!input.preset) return null
     }
     return input.mode || input.speed || input.rotationSpeedDegPerSec !== undefined || input.steerCurve || input.preset
       ? { scope: 'gimbal', input } : null
@@ -207,6 +210,31 @@ export function validConnection(data: Record<string, unknown>, candidates: Set<s
   const keys = ['generation', 'scanGeneration', 'deviceId', 'localAddress', 'networkMode', 'autoSwitchWifi', 'restoreSsid', 'ssid', 'password', 'useKeychainPassword', 'useSavedWifi', 'rememberWifi', 'resolution', 'bitrateKbps', 'fps', 'bitrateAdaptive', 'copy2Sd', 'controlRoute', 'publisher', 'requireNewPairing', 'maximumDelayMs']
   const { deviceId, localAddress, networkMode, autoSwitchWifi, restoreSsid, ssid, password, useKeychainPassword, useSavedWifi, rememberWifi, resolution, bitrateKbps, fps, bitrateAdaptive, copy2Sd, controlRoute, publisher, requireNewPairing, maximumDelayMs } = data
   const mode = networkMode === undefined ? 'sta' : networkMode
+  if (mode === 'usb_webcam') {
+    if (Object.keys(data).some(k=>!['generation','networkMode','resolution','fps','webcamAudio','webcamDeviceId'].includes(k))) return null
+    const peer=data.webcamDeviceId
+    if (peer!==undefined && (typeof peer!=='string' || !candidates.has(peer))) return null
+    const profile = {resolution:resolution===undefined ? '720p' : resolution, fps:fps===undefined ? 30 : fps,
+      audio:data.webcamAudio===undefined ? false : data.webcamAudio}
+    if (!validWebcamProfile(profile)) return null
+    return {deviceId:mode,networkMode:mode,localAddress:'',ssid:'',password:'',controlRoute:'uvc',requireNewPairing:false,
+      resolution:profile.resolution,fps:profile.fps,webcamAudio:profile.audio,...(peer!==undefined?{webcamDeviceId:peer}:{})}
+  }
+  if (mode === 'usb_rndis') {
+    // No candidate or remembered fields are needed. Reject mixed, stale or privileged requests.
+    const allowed = ['generation','scanGeneration','deviceId','localAddress','networkMode','ssid','password',
+      'resolution','controlRoute','requireNewPairing','copy2Sd','autoSwitchWifi']
+    if (Object.keys(data).some(k => !allowed.includes(k)) || typeof localAddress !== 'string' ||
+        (deviceId !== undefined && deviceId !== '' && deviceId !== 'usb_rndis') ||
+        (ssid !== undefined && ssid !== '') || (password !== undefined && password !== '') ||
+        (controlRoute !== undefined && controlRoute !== 'sta') || (requireNewPairing !== undefined && requireNewPairing !== false) ||
+        (copy2Sd !== undefined && copy2Sd !== false) || (autoSwitchWifi !== undefined && autoSwitchWifi !== false) ||
+        (resolution !== undefined && resolution !== '480p' && resolution !== '720p' && resolution !== '1080p')) return null
+    try { validateStreamConfig({receiver:localAddress,networkMode:mode,ssid:'',password:'',resolution:'480p'}) }
+    catch { return null }
+    return {deviceId:'usb_rndis',localAddress,networkMode:mode,ssid:'',password:'',resolution:'480p',
+      controlRoute:'sta',requireNewPairing:false}
+  }
   const autoSwitch = autoSwitchWifi === true
   if (Object.keys(data).some(k => !keys.includes(k)) || typeof deviceId !== 'string' || !candidates.has(deviceId) ||
       typeof localAddress !== 'string' || (mode !== 'sta' && mode !== 'ap') ||

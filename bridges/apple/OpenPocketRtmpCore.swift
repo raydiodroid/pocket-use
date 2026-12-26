@@ -7,6 +7,87 @@ enum PocketRtmpFailure: String, PocketCodedFailure {
     var wireCode: String { rawValue }
 }
 
+// A shared, bounded demux for both the publisher and the decoder. Enhanced
+// CodedFrames carries signed CTS after FourCC, CodedFramesX carries none.
+struct PocketVideoTag {
+    let hevc: Bool
+    let packet: UInt8
+    let payloadOffset: Int
+    let compositionMs: Int
+    let keyframe: Bool
+
+    init(_ body: [UInt8]) throws {
+        guard body.count >= 5 else { throw RTMPFault.malformed }
+        let enhanced = body[0] & 0x80 != 0
+        keyframe = (body[0] >> 4) & 7 == 1
+        let type: UInt8
+        let cts: Int?
+        if enhanced {
+            guard body[1...4].elementsEqual("hvc1".utf8) else { throw RTMPFault.malformed }
+            hevc = true
+            type = body[0] & 15
+            guard type <= 3 else { throw RTMPFault.malformed }
+            packet = type == 3 ? 1 : type
+            cts = type == 1 ? 5 : nil
+            payloadOffset = type == 1 ? 8 : 5
+        } else {
+            let codec = body[0] & 15
+            guard codec == 7 || codec == 12, body[1] <= 2 else { throw RTMPFault.malformed }
+            hevc = codec == 12
+            type = body[1]
+            packet = type
+            cts = type == 1 ? 2 : nil
+            payloadOffset = 5
+        }
+        guard packet == 2 ? body.count == payloadOffset : body.count > payloadOffset else { throw RTMPFault.malformed }
+        if let cts {
+            let raw = word(body, cts, 3)
+            compositionMs = raw >= 0x800000 ? raw - 0x1000000 : raw
+        } else { compositionMs = 0 }
+    }
+}
+
+struct PocketHEVCConfig {
+    let nalLength: Int
+    let parameterSets: [NSData]
+
+    static func nalType(_ bytes: [UInt8], _ offset: Int, _ size: Int) throws -> Int {
+        guard size >= 2, offset >= 0, offset <= bytes.count - size, bytes[offset] & 0x80 == 0,
+              bytes[offset+1] & 7 != 0 else { throw RTMPFault.malformed }
+        return Int((bytes[offset] >> 1) & 63)
+    }
+
+    static func isKeyframe(_ type: Int) -> Bool { type == 19 || type == 20 || type == 21 }
+
+    init(_ bytes: [UInt8]) throws {
+        guard bytes.count >= 23, bytes.count <= 262144, bytes[0] == 1 else { throw RTMPFault.malformed }
+        nalLength = Int(bytes[21] & 3) + 1
+        guard nalLength != 3, bytes[22] <= 64 else { throw RTMPFault.malformed }
+        var offset = 23, total = 0
+        var groups = [[NSData]](repeating:[], count:3)
+        for _ in 0..<Int(bytes[22]) {
+            guard offset + 3 <= bytes.count, bytes[offset] & 0x40 == 0 else { throw RTMPFault.malformed }
+            let type = Int(bytes[offset] & 63)
+            let count = word(bytes,offset + 1,2)
+            offset += 3
+            total += count
+            guard total <= 128 else { throw RTMPFault.limit }
+            for _ in 0..<count {
+                guard offset + 2 <= bytes.count else { throw RTMPFault.malformed }
+                let size = word(bytes,offset,2)
+                offset += 2
+                guard size > 2, try Self.nalType(bytes,offset,size) == type else { throw RTMPFault.malformed }
+                if (32...34).contains(type) {
+                    groups[type-32].append(Data(bytes[offset..<(offset+size)]) as NSData)
+                }
+                offset += size
+            }
+        }
+        guard offset == bytes.count, groups.allSatisfy({ !$0.isEmpty }) else { throw RTMPFault.malformed }
+        parameterSets = groups.flatMap { $0 }
+    }
+}
+
 #if OPENPOCKET_SELF_TEST && os(macOS)
 func testRound6Rtmp() throws {
     func packet(_ type: Int, _ stream: Int, _ payload: [UInt8]) -> Data {
@@ -38,12 +119,51 @@ func testRound6Rtmp() throws {
     let app = property("app",AMF.string("live/").bytes), tcURL = property("tcUrl",AMF.string("rtmp://fixture.invalid/live/").bytes)
     let hints = property("hints",AMF.array([.string("note"),.null]).bytes)
     let fields = [UInt8(8),0,0,0,99] + app + tcURL + tcURL + hints + property("extra",[6]) + [0,0,9]
+    var config = [UInt8](repeating:0, count:23)
+    config[0] = 1; config[21] = 3; config[22] = 3
+    for type: UInt8 in [34, 32, 33] {
+        config += [0x80 | type, 0, 1, 0, 3, type << 1, 1, 0x80]
+    }
+    let fourCC = Array("hvc1".utf8)
+    let sequence = [UInt8(0x90)] + fourCC + config
+    let frame: [UInt8] = [0,0,0,3,0x26,1,0x80]
+    let coded = [UInt8(0x91)] + fourCC + [0xff,0xff,0xfe] + frame
+    let codedX = [UInt8(0x93)] + fourCC + frame
+    let legacy = [UInt8(0x1c),1,0,0,2] + frame
+    let parsed = try PocketHEVCConfig(config)
+    precondition(parsed.nalLength == 4 && parsed.parameterSets.map { ($0 as Data).first! >> 1 } == [32,33,34])
+    for n: UInt8 in [1,2,4] {
+        var variant = config; variant[21] = n-1
+        let sizes = try PocketHEVCConfig(variant)
+        precondition(sizes.nalLength == Int(n))
+    }
+    for (body, packet, skip, delta) in [(sequence,0,5,0),(coded,1,8,-2),(codedX,1,5,0),(legacy,1,5,2)] {
+        let tag = try PocketVideoTag(body)
+        precondition(tag.hevc && Int(tag.packet) == packet && tag.payloadOffset == skip && tag.compositionMs == delta)
+    }
+    for type in 0...63 {
+        let nal = try PocketHEVCConfig.nalType([UInt8(type << 1),1],0,2)
+        precondition(PocketHEVCConfig.isKeyframe(nal) == (19...21).contains(type))
+    }
+    for length in 0..<config.count {
+        precondition((try? PocketHEVCConfig(Array(config.prefix(length)))) == nil)
+    }
+    for (index, value) in [(0,0),(21,2),(22,2),(23,0xe2),(24,255),(27,254),(28,64),(29,0)] {
+        var bad = config; bad[index] = UInt8(value)
+        precondition((try? PocketHEVCConfig(bad)) == nil)
+    }
+    for body in [Array(coded.prefix(7)),[0x90,0,0,0,0,0],[0x94]+fourCC+[0],[0x1c,3,0,0,0]] {
+        precondition((try? PocketVideoTag(body)) == nil)
+    }
     for options: [AMF] in [[.string("pocket")],[.string("pocket"),.null],[.string("pocket?mode=test"),.string("live")]] {
         let transport = try client()
         try transport.feed(command("connect",fields))
         try transport.feed(command("createStream",[5]))
         try transport.feed(command("publish",[5],options,stream:1))
         precondition(transport.published)
+        for body in [sequence, coded, codedX, legacy, [0x17,1,0,0,0,1]] {
+            try transport.feed(packet(9,1,body))
+        }
         try transport.feed(packet(4,0,[0,3,0,0,0,1,0,0,0,10]))  // SetBufferLength
         try transport.feed(packet(4,0,[0,6,0,0,0,32]))            // PingRequest
         try transport.feed(packet(18,1,[AMF.string("@setDataFrame"),.string("onMetaData"),.object([:])].flatMap { $0.bytes }))
@@ -294,7 +414,10 @@ final class RTMPPublisher {
         case 17: guard body.first == 0 else { throw RTMPFault.malformed }; try command(h,Array(body.dropFirst()))
         case 20: try command(h,body)
         case 8,9:
-            guard published, h.stream == 1, h.kind == 8 ? (body.count >= 2 && body[0] >> 4 == 10) : (body.count >= 5 && body[0] & 15 == 7) else { throw RTMPFault.malformed }
+            guard published, h.stream == 1 else { throw RTMPFault.malformed }
+            if h.kind == 8 {
+                guard body.count >= 2, body[0] >> 4 == 10 else { throw RTMPFault.malformed }
+            } else { _ = try PocketVideoTag(body) }
             try media(h.kind,h.time,body)
         default: break
         }

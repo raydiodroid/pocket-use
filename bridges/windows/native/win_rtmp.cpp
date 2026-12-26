@@ -696,8 +696,8 @@ private:
         } else if (msg.kind == 8u || msg.kind == 9u) {
             if (!published_.load() || msg.streamId != 1u) throw ProtocolError("media outside published stream");
             if ((msg.kind == 8u && (msg.body.size() < 2u || (msg.body[0] >> 4) != 10u)) ||
-                (msg.kind == 9u && (msg.body.size() < 5u || (msg.body[0] & 15u) != 7u))) {
-                throw ProtocolError("expected AAC and AVC");
+                (msg.kind == 9u && !flv::parseVideoTag(msg.body))) {
+                throw ProtocolError("expected AAC and AVC/HEVC");
             }
             if (!decoder_ || !decoder_->feed(msg.kind, msg.timestamp, std::move(msg.body), msg.receivedMs)) {
                 throw ProtocolError("decoder failed");
@@ -869,9 +869,20 @@ bool WindowsMedia::openSta(const std::optional<std::string>& confirmedPeer) {
     if (!peer.has_value() || udpSock_ != INVALID_SOCKET) return false;
     const std::optional<std::string>& required = expected_.has_value() ? expected_ : confirmedPeer;
     if (!required.has_value() || *peer != *required) return false;
+    return openUdpLocked(*peer);
+}
 
+bool WindowsMedia::openDirect(const std::string& peer, bool usb) {
+    std::lock_guard<std::recursive_mutex> lk(lock_);
+    if (closed_ || used_ || expected_.has_value() || udpSock_ != INVALID_SOCKET ||
+        !allowedDirectPeer(local_, peer, usb)) return false;
+    used_ = true;
+    return openUdpLocked(peer);
+}
+
+bool WindowsMedia::openUdpLocked(const std::string& peer) {
     uint32_t peerNet = 0;
-    if (!parsePrivateIPv4(*peer, &peerNet)) return false;
+    if (!parsePrivateIPv4(peer, &peerNet)) return false;
 
     SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return false;
