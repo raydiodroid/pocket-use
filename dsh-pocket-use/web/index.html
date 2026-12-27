@@ -16,9 +16,9 @@
       <span id="device-model" class="hint" hidden></span>
     </div>
     <div id="links" class="hud-links" aria-label="链路状态">
-      <span data-pill="ble" title="蓝牙控制链路：用于扫描、配对、Wi-Fi 入网与 RTMP 起停播"><i></i>BLE <b id="ble">离线</b></span>
-      <span data-pill="rtmp" title="实时画面和可选的机身麦音频"><i></i><span id="video-link">RTMP</span> <b id="rtmp">未起播</b></span>
-      <span data-pill="sta" title="局域网 UDP:9004 双向控制链路：负责云台转动、参数调节、姿态遥测与智能跟随"><i></i>STA <b id="sta">离线</b></span>
+      <span id="pill-ble" data-pill="ble" title="蓝牙控制链路：用于扫描、配对、Wi-Fi 入网与 RTMP 起停播"><i></i>BLE <b id="ble">离线</b></span>
+      <span id="pill-video" data-pill="rtmp" title="实时画面和可选的机身麦音频"><i></i><span id="video-link">RTMP</span> <b id="rtmp">未起播</b></span>
+      <span id="pill-sta" data-pill="sta" title="局域网 UDP:9004 双向控制链路：负责云台转动、参数调节、姿态遥测与智能跟随"><i></i>STA <b id="sta">离线</b></span>
     </div>
   </header>
   <p id="session-scope" class="hint" role="status" hidden></p>
@@ -50,7 +50,7 @@
         <div id="webcam-fields" class="sta-wifi-fields" hidden>
           <p class="hint" id="webcam-hint">用 USB 数据线连接一台 Pocket 3，在相机选择「网络摄像头 / Webcam」（2ca3:0023）。无需配对或联网。云台控制取决于驱动，不能同时读卡。</p>
           <div class="uvc-row">
-            <label>采集分辨率<select id="webcam-resolution"><option selected>720p</option><option>1080p</option></select></label>
+            <label>采集分辨率<select id="webcam-resolution"><option value="1080p" selected>1080p（推荐）</option><option value="720p">720p</option></select></label>
             <label>采集帧率<select id="webcam-fps"><option value="30" selected>30 fps</option><option value="25">25 fps</option></select></label>
           </div>
           <label class="toggle"><input type="checkbox" id="webcam-audio">使用这台相机的 USB 机身麦</label>
@@ -151,9 +151,9 @@
     <div class="stage-bar">
       <div class="stage-meta">
         <span class="meta-chip" id="battery-chip" title="相机当前电池剩余电量与充电状态（≤15% 且未充电时标红提醒）">电量 <b id="battery">—</b></span>
-        <span class="meta-chip" title="相机电池/机身温度（过热时标红提醒）">温度 <b id="temperature">—</b></span>
-        <span class="meta-chip" title="相机当前上报的云台工作模式（俯仰锁属于跟随模式的子状态）">模式 <b id="gimbal-mode">—</b></span>
-        <span class="meta-chip" title="由相机上报。隐私暂停期间机身仍可录卡">机身状态 <b id="camera-state">—</b></span>
+        <span class="meta-chip" id="temperature-chip" title="相机电池/机身温度（过热时标红提醒）">温度 <b id="temperature">—</b></span>
+        <span class="meta-chip" id="mode-chip" title="相机当前上报的云台工作模式（俯仰锁属于跟随模式的子状态）">模式 <b id="gimbal-mode">—</b></span>
+        <span class="meta-chip" id="camera-chip" title="由相机上报。隐私暂停期间机身仍可录卡">机身状态 <b id="camera-state">—</b></span>
         <span class="meta-chip" id="sd-chip" hidden title="相机内 microSD 卡当前剩余可用容量">SD <b id="sd-free">—</b></span>
       </div>
       <div class="stage-actions">
@@ -202,59 +202,134 @@
   <section class="control-workbench" aria-label="云台与相机控制">
     <div id="webcam-block" class="workbench-block" hidden>
       <div class="block-head">
-        <span class="block-title">USB 实时取景</span>
+        <span class="block-title">USB 云台与取景</span>
         <span id="webcam-status" class="status-pill" role="status"></span>
       </div>
       <p class="hint" id="webcam-summary"></p>
       <div id="webcam-telemetry-status" hidden></div>
       <div id="uvc-readback" hidden>
         <output id="uvc-position" aria-live="polite"></output>
-        <button type="button" id="uvc-read" disabled>刷新读数</button>
+        <button type="button" id="uvc-read" class="ghost-btn" disabled>刷新读数</button>
       </div>
       <div id="uvc-steering" hidden>
-        <div class="uvc-cockpit">
-          <div class="gimbal-dial" role="group" aria-label="USB 云台步进">
-            <button type="button" class="dial-dir dir-up" id="uvc-tilt-plus" disabled>俯仰 +</button>
-            <button type="button" class="dial-dir dir-down" id="uvc-tilt-minus" disabled>俯仰 −</button>
-            <button type="button" class="dial-dir dir-left" id="uvc-pan-minus" disabled>水平 −</button>
-            <button type="button" class="dial-dir dir-right" id="uvc-pan-plus" disabled>水平 +</button>
-            <div id="uvc-joystick" class="joystick-core" role="application" aria-label="拖拽步进，向右水平加，向上俯仰加" data-disabled="true">
-              <div class="joystick-crosshair" aria-hidden="true"></div>
-              <div id="uvc-thumb" class="joystick-thumb"></div>
+        <div class="dial-stage">
+          <div class="dial-cockpit">
+            <div class="cockpit-wing wing-left" aria-label="快捷动作">
+              <button type="button" id="uvc-center" title="水平、俯仰均设为 0°（正前）" disabled>回中</button>
+              <button type="button" id="uvc-flip" title="在水平 0°（正前）与 180°（自拍）间切换" disabled>180° 翻转</button>
+              <button type="button" id="uvc-roll-zero" title="将横滚角归零（0°）" hidden disabled>横滚归零</button>
+            </div>
+            <div class="gimbal-dial" role="group" aria-label="USB 云台操控盘（中心拖拽步进，外圈方向点按微调、长按连续步进）">
+              <button type="button" class="dial-dir dir-up" id="uvc-tilt-plus" title="向上（俯仰 +）" aria-label="向上（俯仰 +）" disabled>↑</button>
+              <button type="button" class="dial-dir dir-right" id="uvc-pan-plus" title="向右（水平 +）" aria-label="向右（水平 +）" disabled>→</button>
+              <button type="button" class="dial-dir dir-down" id="uvc-tilt-minus" title="向下（俯仰 −）" aria-label="向下（俯仰 −）" disabled>↓</button>
+              <button type="button" class="dial-dir dir-left" id="uvc-pan-minus" title="向左（水平 −）" aria-label="向左（水平 −）" disabled>←</button>
+              <div id="uvc-joystick" class="joystick-core" role="application" aria-label="拖拽步进，向右水平加，向上俯仰加" data-disabled="true">
+                <div class="joystick-crosshair" aria-hidden="true"></div>
+                <div id="uvc-thumb" class="joystick-thumb"></div>
+              </div>
+            </div>
+            <div class="cockpit-wing wing-right" role="group" aria-label="步进幅度">
+              <button type="button" id="uvc-step-1" data-uvc-step="1" aria-pressed="false" title="每步 1° 精细微调" disabled>1° 微调</button>
+              <button type="button" id="uvc-step-2" data-uvc-step="2" aria-pressed="true" title="每步 2° 标准步进" disabled>2° 标准</button>
+              <button type="button" id="uvc-step-5" data-uvc-step="5" aria-pressed="false" title="每步 5° 快速步进" disabled>5° 快速</button>
+              <select id="uvc-step-size" class="inline-select" aria-label="每步角度" disabled>
+                <option value="1">1°</option><option value="2" selected>2°</option>
+                <option value="3">3°</option><option value="4">4°</option><option value="5">5°</option>
+              </select>
             </div>
           </div>
-          <div class="cockpit-wing">
-            <label for="uvc-step-size">每步角度</label>
-            <select id="uvc-step-size" disabled>
-              <option value="1">1°</option><option value="2" selected>2°</option>
-              <option value="3">3°</option><option value="4">4°</option><option value="5">5°</option>
-            </select>
-            <button type="button" id="uvc-center" title="水平、俯仰均设为 0°" disabled>回中</button>
+          <span id="uvc-readout" class="joystick-readout">拖拽步进 · 外圈微调 · 滑块快速定位</span>
+        </div>
+
+        <div class="uvc-sliders" aria-label="快速角度定位">
+          <div class="uvc-slider-row">
+            <label for="uvc-pan-slider">水平</label>
+            <input type="range" id="uvc-pan-slider" min="-35" max="215" step="1" value="0" aria-label="水平角（−35° 至 215°）" disabled>
+            <output id="uvc-pan-readout" class="uvc-slider-readout">—</output>
+          </div>
+          <div class="uvc-slider-row">
+            <label for="uvc-tilt-slider">俯仰</label>
+            <input type="range" id="uvc-tilt-slider" min="-90" max="90" step="1" value="0" aria-label="俯仰角（−90° 至 90°）" disabled>
+            <output id="uvc-tilt-readout" class="uvc-slider-readout">—</output>
           </div>
         </div>
-        <p class="hint">点按微调，拖摇杆或长按连续步进，最多 4 秒、8 步。松手停止追加目标，已发动作仍可能继续。</p>
-        <div class="uvc-row">
-          <label>本次机位<select id="uvc-preset-slot" disabled><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select></label>
-          <button type="button" id="uvc-preset-save" disabled>保存</button>
-          <button type="button" id="uvc-preset-goto" disabled>回位</button>
-          <button type="button" id="uvc-preset-clear" disabled>清除</button>
+
+        <div class="compact-rows">
+          <div class="ctrl-row">
+            <span class="ctrl-label" title="本次连接内有效，点击已存机位立即回位">机位</span>
+            <div class="preset-bar">
+              <button type="button" id="uvc-preset-btn-A" data-uvc-preset="A" disabled>A · 空</button>
+              <button type="button" id="uvc-preset-btn-B" data-uvc-preset="B" disabled>B · 空</button>
+              <button type="button" id="uvc-preset-btn-C" data-uvc-preset="C" disabled>C · 空</button>
+              <button type="button" id="uvc-preset-btn-D" data-uvc-preset="D" disabled>D · 空</button>
+              <button type="button" id="uvc-preset-btn-E" data-uvc-preset="E" disabled>E · 空</button>
+              <button type="button" id="uvc-preset-btn-F" data-uvc-preset="F" disabled>F · 空</button>
+              <div class="preset-editor">
+                <select id="uvc-preset-slot" class="inline-select" aria-label="选择本次机位槽位" disabled><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select>
+                <button type="button" id="uvc-preset-save" disabled>保存</button>
+                <button type="button" id="uvc-preset-goto" disabled>回位</button>
+                <button type="button" id="uvc-preset-clear" disabled>清除</button>
+              </div>
+            </div>
+          </div>
         </div>
         <p class="hint" id="uvc-preset-info"></p>
       </div>
-      <div class="uvc-row" id="uvc-panTilt" hidden>
-        <label>水平角 (°)<input type="number" id="uvc-pan" min="-35" max="215" step="1" placeholder="−35 至 215"></label>
-        <label>俯仰角 (°)<input type="number" id="uvc-tilt" min="-90" max="90" step="1" placeholder="−90 至 90"></label>
-        <button type="button" id="set-panTilt" disabled>转到目标</button>
+
+      <div id="uvc-zoom" class="uvc-control-group" hidden>
+        <div class="ctrl-row">
+          <span class="ctrl-label" title="UVC 变焦（100%–400%，对应 1×–4×）">变焦</span>
+          <div class="seg-group zoom-group">
+            <button type="button" id="uvc-zoom-100" data-uvc-zoom="100" aria-pressed="false" disabled>1×</button>
+            <button type="button" id="uvc-zoom-150" data-uvc-zoom="150" aria-pressed="false" disabled>1.5×</button>
+            <button type="button" id="uvc-zoom-200" data-uvc-zoom="200" aria-pressed="false" disabled>2×</button>
+            <button type="button" id="uvc-zoom-300" data-uvc-zoom="300" aria-pressed="false" disabled>3×</button>
+            <button type="button" id="uvc-zoom-400" data-uvc-zoom="400" aria-pressed="false" disabled>4×</button>
+          </div>
+        </div>
+        <div class="uvc-slider-row">
+          <label for="uvc-zoom-slider">平滑</label>
+          <input type="range" id="uvc-zoom-slider" min="100" max="400" step="5" value="100" aria-label="变焦滑块（100% 至 400%）" disabled>
+          <output id="uvc-zoom-readout" class="uvc-slider-readout">1.00×</output>
+          <button type="button" id="uvc-zoom-reset" class="ghost-btn" disabled>恢复 1×</button>
+        </div>
       </div>
-      <div class="uvc-row" id="uvc-roll" hidden>
-        <label>横滚角 (°)<input type="number" id="uvc-roll-value" min="-30" max="30" step="1" placeholder="−30 至 30"></label>
-        <button type="button" id="set-roll" disabled>设置横滚</button>
+
+      <div id="uvc-roll" class="uvc-control-group" hidden>
+        <div class="ctrl-row">
+          <span class="ctrl-label" title="UVC 横滚角（−30° 至 +30°，横滚可能轻微影响俯仰）">横滚</span>
+          <div class="seg-group">
+            <button type="button" id="uvc-roll-m15" data-uvc-roll="-15" aria-pressed="false" disabled>−15°</button>
+            <button type="button" id="uvc-roll-0" data-uvc-roll="0" aria-pressed="false" disabled>0° 回正</button>
+            <button type="button" id="uvc-roll-p15" data-uvc-roll="15" aria-pressed="false" disabled>+15°</button>
+          </div>
+        </div>
+        <div class="uvc-slider-row">
+          <label for="uvc-roll-slider">角度</label>
+          <input type="range" id="uvc-roll-slider" min="-30" max="30" step="1" value="0" aria-label="横滚角滑块（−30° 至 30°）" disabled>
+          <output id="uvc-roll-readout" class="uvc-slider-readout">0°</output>
+        </div>
       </div>
-      <div class="uvc-row" id="uvc-zoom" hidden>
-        <label>变焦 (%)<input type="number" id="uvc-zoom-value" min="100" max="400" step="1" placeholder="100 至 400"></label>
-        <button type="button" id="set-zoom" disabled>设置变焦</button>
-        <button type="button" id="uvc-zoom-reset" disabled>恢复 1×</button>
-      </div>
+
+      <details id="uvc-exact-details" class="camera-advanced">
+        <summary><span>精确数值定位（高级）</span></summary>
+        <div class="camera-advanced-body">
+          <div class="uvc-row" id="uvc-panTilt" hidden>
+            <label>水平角 (°)<input type="number" id="uvc-pan" min="-35" max="215" step="1" placeholder="−35 至 215"></label>
+            <label>俯仰角 (°)<input type="number" id="uvc-tilt" min="-90" max="90" step="1" placeholder="−90 至 90"></label>
+            <button type="button" id="set-panTilt" disabled>转到目标</button>
+          </div>
+          <div class="uvc-row" id="uvc-roll-exact" hidden>
+            <label>横滚角 (°)<input type="number" id="uvc-roll-value" min="-30" max="30" step="1" placeholder="−30 至 30"></label>
+            <button type="button" id="set-roll" disabled>设置横滚</button>
+          </div>
+          <div class="uvc-row" id="uvc-zoom-exact" hidden>
+            <label>变焦 (%)<input type="number" id="uvc-zoom-value" min="100" max="400" step="1" placeholder="100 至 400"></label>
+            <button type="button" id="set-zoom" disabled>设置变焦</button>
+          </div>
+        </div>
+      </details>
     </div>
     <div id="duml-block" class="workbench-block">
       <div class="block-head">

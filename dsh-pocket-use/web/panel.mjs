@@ -16,6 +16,11 @@ let privacyBusy = false, controlSequence = 0, autoPublisher = ''
 let uvcHold
 const uvcStick = byId('uvc-joystick'), uvcSlot = byId('uvc-preset-slot')
 const uvcDirections = [['uvc-pan-minus',-1,0],['uvc-pan-plus',1,0],['uvc-tilt-minus',0,-1],['uvc-tilt-plus',0,1]]
+const uvcStepButtons = [['uvc-step-1',1],['uvc-step-2',2],['uvc-step-5',5]]
+const uvcZoomPresets = [['uvc-zoom-100',100],['uvc-zoom-150',150],['uvc-zoom-200',200],['uvc-zoom-300',300],['uvc-zoom-400',400]]
+const uvcRollPresets = [['uvc-roll-m15',-15],['uvc-roll-0',0],['uvc-roll-p15',15]]
+const uvcPresetSlots = ['A','B','C','D','E','F']
+let uvcSliderDragging = null
 let savedWifiMeta = null, savedWifiHydrated = false, userEditedSsid = false, reconnectProfile = null
 let access = {}, lookupBlocked = false, switchBlocked = false
 const RATE_MIN = 5, RATE_MAX = 120, RATE_DEFAULT = 60
@@ -286,6 +291,32 @@ function renderWebcamTelemetry() {
     }
     parts.push('独立读数，不能确认 USB 动作')
   }
+  if (latest?.view?.webcam) {
+    const pillBle = byId('pill-ble'), bleEl = byId('ble')
+    if (pillBle) {
+      pillBle.hidden = !data
+      if (data && pillBle.dataset) pillBle.dataset.state = data.state === 'live' ? 'ok' : 'warn'
+    }
+    if (bleEl && data) {
+      bleEl.textContent = data.state === 'live' ? '遥测' : data.state === 'waiting' ? '等待' : '中断'
+    }
+    const batEl = byId('battery'), batChip = byId('battery-chip')
+    if (batEl && latest.telemetry?.device?.batteryPercent == null) {
+      const hasPct = data?.state === 'live' && Number.isFinite(data.batteryPercent)
+      const charging = hasPct && data.charging === true
+      batEl.textContent = hasPct ? (charging ? '⚡ ' + data.batteryPercent + '%' : data.batteryPercent + '%') : '—'
+      if (batEl.dataset) {
+        batEl.dataset.charging = String(charging)
+        batEl.dataset.alarm = String(hasPct && data.batteryPercent <= 15 && !charging)
+      }
+      if (batChip) {
+        batChip.hidden = !hasPct
+        batChip.title = hasPct
+          ? `相机电池：${charging ? '充电中' : '电池供电'} (${data.batteryPercent}%) · 蓝牙只读遥测`
+          : '相机当前电池剩余电量与充电状态'
+      }
+    }
+  }
   const text = parts.join(' · ')
   if (status.textContent === text && status.hidden === !text) return
   status.textContent = text
@@ -298,6 +329,9 @@ function renderWebcam(webcam) {
   const enabled = uvcEnabled()
   const readback = access.usbWebcam && webcam?.readback === true && webcam.controls.length > 0
   const steering = readback && webcam.controls.includes('panTilt')
+  const hasRoll = access.usbWebcam && !!webcam?.controls.includes('roll')
+  const hasZoom = access.usbWebcam && !!webcam?.controls.includes('zoom')
+  const hasPanTilt = access.usbWebcam && !!webcam?.controls.includes('panTilt')
   if (uvcHold && (!enabled || !steering || uvcHold.epoch !== latest.epoch ||
       uvcHold.generation !== latest.previewGeneration)) endUvcHold()
   const locked = !enabled || deviceCtrlBusy || !!uvcHold
@@ -306,7 +340,12 @@ function renderWebcam(webcam) {
     byId('uvc-'+axis).hidden = !allowed
     byId('set-'+axis).disabled = !allowed || locked
   }
-  byId('uvc-zoom-reset').disabled = locked || !webcam?.controls.includes('zoom')
+  const rollExact = byId('uvc-roll-exact'), zoomExact = byId('uvc-zoom-exact'), exactDetails = byId('uvc-exact-details')
+  if (rollExact) rollExact.hidden = !hasRoll
+  if (zoomExact) zoomExact.hidden = !hasZoom
+  if (exactDetails) exactDetails.hidden = !hasPanTilt && !hasRoll && !hasZoom
+
+  byId('uvc-zoom-reset').disabled = locked || !hasZoom
   byId('uvc-readback').hidden = !readback
   byId('uvc-read').disabled = !readback || locked
   byId('uvc-steering').hidden = !steering
@@ -316,14 +355,74 @@ function renderWebcam(webcam) {
     button.disabled = !steering || (locked && uvcHold?.target !== button)
   }
   uvcStick.dataset.disabled = String(!steering || (locked && uvcHold?.target !== uvcStick))
+  const currentStep = Number(byId('uvc-step-size').value) || 2
   byId('uvc-center').disabled = byId('uvc-step-size').disabled = uvcSlot.disabled = !steering || locked
+  const flipBtn = byId('uvc-flip'), rollZeroBtn = byId('uvc-roll-zero')
+  if (flipBtn) flipBtn.disabled = !steering || locked
+  if (rollZeroBtn) {
+    rollZeroBtn.hidden = !hasRoll
+    rollZeroBtn.disabled = !hasRoll || locked
+  }
+  for (const [id, step] of uvcStepButtons) {
+    const btn = byId(id)
+    if (!btn) continue
+    btn.disabled = !steering || locked
+    btn.setAttribute('aria-pressed', String(currentStep === step))
+  }
   const state = enabled && readback ? latest.view.webcamState : undefined
+  const pos = state?.position
+  const panSlider = byId('uvc-pan-slider'), tiltSlider = byId('uvc-tilt-slider')
+  const zoomSlider = byId('uvc-zoom-slider'), rollSlider = byId('uvc-roll-slider')
+  if (panSlider) {
+    panSlider.disabled = !steering || locked
+    if (uvcSliderDragging !== 'pan' && Number.isFinite(pos?.pan)) panSlider.value = String(Math.round(pos.pan))
+    const out = byId('uvc-pan-readout')
+    if (out && uvcSliderDragging !== 'pan') out.textContent = Number.isFinite(pos?.pan) ? Math.round(pos.pan) + '°' : '—'
+  }
+  if (tiltSlider) {
+    tiltSlider.disabled = !steering || locked
+    if (uvcSliderDragging !== 'tilt' && Number.isFinite(pos?.tilt)) tiltSlider.value = String(Math.round(pos.tilt))
+    const out = byId('uvc-tilt-readout')
+    if (out && uvcSliderDragging !== 'tilt') out.textContent = Number.isFinite(pos?.tilt) ? Math.round(pos.tilt) + '°' : '—'
+  }
+  for (const [id, val] of uvcZoomPresets) {
+    const btn = byId(id)
+    if (!btn) continue
+    btn.disabled = !hasZoom || locked
+    btn.setAttribute('aria-pressed', String(Number.isFinite(pos?.zoom) && Math.abs(pos.zoom - val) <= 3))
+  }
+  if (zoomSlider) {
+    zoomSlider.disabled = !hasZoom || locked
+    if (uvcSliderDragging !== 'zoom' && Number.isFinite(pos?.zoom)) zoomSlider.value = String(Math.round(pos.zoom))
+    const out = byId('uvc-zoom-readout')
+    if (out && uvcSliderDragging !== 'zoom') out.textContent = Number.isFinite(pos?.zoom) ? (pos.zoom / 100).toFixed(2) + '×' : '—'
+  }
+  for (const [id, val] of uvcRollPresets) {
+    const btn = byId(id)
+    if (!btn) continue
+    btn.disabled = !hasRoll || locked
+    btn.setAttribute('aria-pressed', String(Number.isFinite(pos?.roll) && Math.round(pos.roll) === val))
+  }
+  if (rollSlider) {
+    rollSlider.disabled = !hasRoll || locked
+    if (uvcSliderDragging !== 'roll' && Number.isFinite(pos?.roll)) rollSlider.value = String(Math.round(pos.roll))
+    const out = byId('uvc-roll-readout')
+    if (out && uvcSliderDragging !== 'roll') out.textContent = Number.isFinite(pos?.roll) ? Math.round(pos.roll) + '°' : '—'
+  }
+
+  for (const slot of uvcPresetSlots) {
+    const btn = byId('uvc-preset-btn-' + slot)
+    if (!btn) continue
+    const savedPose = state?.presets?.[slot]
+    btn.disabled = !steering || locked || !savedPose
+    btn.textContent = savedPose ? `${slot} · ${savedPose.pan}°/${savedPose.tilt}°` : `${slot} · 空`
+    btn.classList?.toggle('saved', !!savedPose)
+  }
   const pose = state?.presets?.[uvcSlot.value]
   byId('uvc-preset-save').disabled = !steering || locked
   byId('uvc-preset-goto').disabled = byId('uvc-preset-clear').disabled = !steering || locked || !pose
   const saved = pose ? `水平 ${pose.pan}° · 俯仰 ${pose.tilt}°` : '空'
   byId('uvc-preset-info').textContent = steering && enabled ? `${uvcSlot.value} · ${saved} · 断开后清除` : ''
-  const pos = state?.position
   const values = []
   for (const [key,label] of [['pan','水平'],['tilt','俯仰'],['roll','横滚']]) {
     if (Number.isFinite(pos?.[key])) values.push(label + ' ' + Number(pos[key].toFixed(2)) + '°')
@@ -331,6 +430,10 @@ function renderWebcam(webcam) {
   if (Number.isFinite(pos?.zoom)) values.push('变焦 ' + (pos.zoom / 100).toFixed(2) + '×')
   const time = Number.isFinite(pos?.atMs) ? ' ' + new Date(pos.atMs).toTimeString().slice(0,8) : ''
   byId('uvc-position').textContent = values.length ? '上次读取' + time + ' · ' + values.join(' · ') : '尚无读数'
+  const uvcReadout = byId('uvc-readout')
+  if (uvcReadout && !uvcHold) {
+    uvcReadout.textContent = values.length ? values.join(' · ') : '拖拽步进 · 外圈微调 · 滑块快速定位'
+  }
 }
 
 function controlPermissions() {
@@ -346,9 +449,9 @@ function controlPermissions() {
   if (webcam) {
     const audio = webcam.audio ? '机身麦' : '无声'
     const help = webcam.controls.includes('roll')
-      ? '输入绝对目标值。横滚可能改变俯仰，请核对画面。'
-      : webcam.controls.length ? '输入绝对目标值，实际位置请核对画面。' : '当前仅可取景。'
-    byId('webcam-summary').textContent = `${webcam.width} × ${webcam.height} · ${webcam.fps} fps · ${audio}。${help}`
+      ? '支持摇杆步进、滑块定位、变焦与横滚。横滚可能改变俯仰，请核对画面。'
+      : webcam.controls.length ? '支持摇杆步进与滑块定位，实际位置请核对画面。' : '当前仅可取景。'
+    byId('webcam-summary').textContent = `${webcam.width} × ${webcam.height} · ${webcam.fps} fps · ${audio} · ${help}`
   }
   renderWebcam(webcam)
   const savedPresets = new Set(latest?.telemetry?.device?.presets || [])
@@ -998,9 +1101,19 @@ function render(state, force = false) {
   main.dataset.privacyPaused = String(paused)
   byId('collapse').textContent = view.previewVisible ? '收起' : '展开'
   byId('collapse').setAttribute('aria-expanded', String(view.previewVisible))
+  const isWebcam = Boolean(view.webcam)
+  const bleTelemetry = isWebcam && access.webcamTelemetry && view.webcamTelemetry
+  const pillBle = byId('pill-ble'), pillSta = byId('pill-sta')
+  if (pillSta) pillSta.hidden = isWebcam
+  if (pillBle) pillBle.hidden = isWebcam && !bleTelemetry
   for (const id of ['ble', 'rtmp', 'sta', 'dsh', 'model']) {
     const el = byId(id)
-    if (el) el.textContent = (id === 'rtmp' && streamStatusText()) || statusText[view[id]] || '未知'
+    if (!el) continue
+    if (id === 'ble' && bleTelemetry) {
+      el.textContent = bleTelemetry.state === 'live' ? '遥测' : bleTelemetry.state === 'waiting' ? '等待' : '中断'
+    } else {
+      el.textContent = (id === 'rtmp' && streamStatusText()) || statusText[view[id]] || '未知'
+    }
   }
   for (const pill of document.querySelectorAll('[data-pill]') || []) {
     const key = pill.dataset?.pill
@@ -1008,6 +1121,7 @@ function render(state, force = false) {
     if (!pill.dataset) continue
     if (key === 'rtmp') pill.dataset.state = paused || ['unconfirmed','interrupted'].includes(view.streamOutcome) ? 'warn'
       : livePreviewSession() ? 'live' : val === 'listening' ? 'warn' : 'off'
+    else if (key === 'ble' && bleTelemetry) pill.dataset.state = bleTelemetry.state === 'live' ? 'ok' : 'warn'
     else if (key === 'model') pill.dataset.state = val === 'available' || val === 'image' ? 'ok' : val === 'unavailable' ? 'warn' : 'off'
     else pill.dataset.state = val === 'connected' ? 'ok' : 'off'
   }
@@ -1219,9 +1333,19 @@ function renderReadings({dbfs, attitude, device}, previous) {
     if (output.textContent !== text) output.textContent = text
   }
   const before = previous?.attitude
+  const webcam = latest?.view?.webcam
+  const webcamTelem = webcam && !latest?.view?.privacyPaused && latest?.view?.webcamTelemetry?.state === 'live'
+    ? latest.view.webcamTelemetry : null
+  const webcamPos = webcam && !latest?.view?.privacyPaused ? latest?.view?.webcamState?.position : null
   for (const axis of ['yaw', 'pitch', 'roll']) {
-    const value = attitude?.[axis + 'Deg']
-    if (previous && value === before?.[axis + 'Deg']) continue
+    let value = attitude?.[axis + 'Deg']
+    if (value == null && webcam) {
+      if (webcamTelem && Number.isFinite(webcamTelem[axis + 'Deg'])) value = webcamTelem[axis + 'Deg']
+      else if (webcamPos) {
+        const key = axis === 'yaw' ? 'pan' : axis === 'pitch' ? 'tilt' : 'roll'
+        if (Number.isFinite(webcamPos[key])) value = webcamPos[key]
+      }
+    }
     const output = byId(axis), text = value == null ? '—' : value.toFixed(1) + '°'
     if (output.textContent !== text) output.textContent = text
   }
@@ -1329,7 +1453,7 @@ function renderConnection(state) {
   renderLocalStream(state.localStream, access.local)
   renderSavedWifi(state.savedWifi)
   reconnectProfile = access.local && access.wifiStore && state.reconnectProfile ? state.reconnectProfile : null
-  const model = modelLabel(state.connection.deviceProfile)
+  const model = modelLabel(state.connection.deviceProfile) || (state.view.webcam ? 'USB Webcam' : '')
   byId('device-model').hidden = !model
   byId('device-model').textContent = model
   const canRecover = access.local && typeof state.autoRecover === 'boolean'
@@ -1359,28 +1483,41 @@ function renderConnection(state) {
   renderDiagnosticsMeta(state.diagnostics)
   if (byId('clear-diagnostics')) byId('clear-diagnostics').hidden = state.audience !== 'main'
   const dev = state.telemetry.device
+  const webcam = state.view.webcam
+  const webcamTelem = webcam && !state.view.privacyPaused && state.view.webcamTelemetry?.state === 'live'
+    ? state.view.webcamTelemetry : null
   const batEl = byId('battery'), tempEl = byId('temperature'), modeEl = byId('gimbal-mode'), camEl = byId('camera-state')
+  const batChip = byId('battery-chip'), tempChip = byId('temperature-chip')
   const sdChip = byId('sd-chip'), sdFreeEl = byId('sd-free')
   if (batEl) {
-    const hasPct = dev && typeof dev.batteryPercent === 'number'
-    const charging = dev?.batteryCharging === true
-    batEl.textContent = hasPct ? (charging ? '⚡ ' + dev.batteryPercent + '%' : dev.batteryPercent + '%') : '—'
+    const pct = dev && typeof dev.batteryPercent === 'number' ? dev.batteryPercent
+      : webcamTelem && Number.isFinite(webcamTelem.batteryPercent) ? webcamTelem.batteryPercent : null
+    const hasPct = pct !== null
+    const charging = dev?.batteryCharging === true || (dev?.batteryPercent == null && webcamTelem?.charging === true)
+    batEl.textContent = hasPct ? (charging ? '⚡ ' + pct + '%' : pct + '%') : '—'
     batEl.dataset.charging = String(charging)
-    batEl.dataset.alarm = String(hasPct && dev.batteryPercent <= 15 && !charging)
-    const batChip = byId('battery-chip')
+    batEl.dataset.alarm = String(hasPct && pct <= 15 && !charging)
     if (batChip) {
+      batChip.hidden = Boolean(webcam) && !hasPct
       const parts = []
-      if (hasPct) parts.push(charging ? `充电中 (${dev.batteryPercent}%)` : `电池供电 (${dev.batteryPercent}%)`)
+      if (hasPct) parts.push(charging ? `充电中 (${pct}%)` : `电池供电 (${pct}%)`)
       if (typeof dev?.voltageMv === 'number') parts.push((dev.voltageMv / 1000).toFixed(2) + ' V')
       if (typeof dev?.currentMa === 'number') parts.push((dev.currentMa > 0 ? '+' : '') + dev.currentMa + ' mA')
+      if (webcamTelem && dev?.batteryPercent == null) parts.push('蓝牙只读遥测')
       batChip.title = parts.length ? '相机电池：' + parts.join(' · ') : '相机当前电池剩余电量与充电状态（≤15% 且未充电时标红提醒）'
     }
   }
   if (tempEl) {
-    tempEl.textContent = dev && typeof dev.temperatureC === 'number' ? dev.temperatureC.toFixed(1) + '°C' : '—'
+    const hasTemp = dev && typeof dev.temperatureC === 'number'
+    tempEl.textContent = hasTemp ? dev.temperatureC.toFixed(1) + '°C' : '—'
     tempEl.dataset.alarm = String(dev?.overheat === true)
+    if (tempChip) tempChip.hidden = Boolean(webcam) && !hasTemp
   }
-  if (modeEl) modeEl.textContent = dev?.gimbalMode ? (gimbalModeText[dev.gimbalMode] || dev.gimbalMode) : '—'
+  if (modeEl) {
+    modeEl.textContent = webcam
+      ? (webcam.controls.length ? 'USB · UVC' : 'USB · 仅取景')
+      : (dev?.gimbalMode ? (gimbalModeText[dev.gimbalMode] || dev.gimbalMode) : '—')
+  }
   if (dev?.gimbalMode) {
     for (const btn of document.querySelectorAll('button[data-dev-scope="gimbal"][data-dev-key="mode"]') || []) {
       const val = btn.dataset?.devVal
@@ -1390,10 +1527,16 @@ function renderConnection(state) {
     }
   }
   if (camEl) {
-    const mode = dev?.playback ? '回放中' : (captureModeText[dev?.captureMode] || dev?.captureMode)
-    const sdRecording = dev?.recording === true ? 'SD 卡录制中' : dev?.recording === false ? 'SD 卡未录制' : ''
-    camEl.textContent = [mode, sdRecording].filter(Boolean).join(' · ') || '—'
-    camEl.dataset.alarm = String(dev?.recording === true)
+    if (webcam) {
+      const resLabel = Math.min(webcam.width, webcam.height) + 'p'
+      camEl.textContent = `${resLabel} · ${webcam.fps}fps` + (webcam.audio ? ' · 机身麦' : '')
+      camEl.dataset.alarm = 'false'
+    } else {
+      const mode = dev?.playback ? '回放中' : (captureModeText[dev?.captureMode] || dev?.captureMode)
+      const sdRecording = dev?.recording === true ? 'SD 卡录制中' : dev?.recording === false ? 'SD 卡未录制' : ''
+      camEl.textContent = [mode, sdRecording].filter(Boolean).join(' · ') || '—'
+      camEl.dataset.alarm = String(dev?.recording === true)
+    }
   }
   if (sdChip && sdFreeEl) {
     const hasSd = typeof dev?.sdFreeMb === 'number'
@@ -1410,7 +1553,7 @@ function renderConnection(state) {
     confirmedFollowSpeed = initialSelectValues.get('ctrl-follow-speed')
     if (byId('ctrl-follow-speed')) byId('ctrl-follow-speed').value = confirmedFollowSpeed
   }
-  if (connected && latest?.interactive) {
+  if (connected && latest?.interactive && !latest.view?.webcam) {
     const needRateSync = lastSyncedRateEpoch !== latest.epoch
     const needCurveSync = lastSyncedCurveEpoch !== latest.epoch
     if (needRateSync || needCurveSync) {
@@ -2204,6 +2347,12 @@ async function sendUvcStep(hold) {
     void sendUvcStep(hold)
   },hold.count === 1 ? 400 : 200)
 }
+function formatUvcStepReadout(pan, tilt) {
+  const parts = []
+  if (pan) parts.push(`水平 ${pan > 0 ? '+' : ''}${pan}°`)
+  if (tilt) parts.push(`俯仰 ${tilt > 0 ? '+' : ''}${tilt}°`)
+  return parts.length ? `步进中 · ${parts.join(' · ')}` : '拖拽步进 · 外圈微调 · 滑块快速定位'
+}
 function moveUvcStick(event) {
   const hold = uvcHold
   if (hold?.target !== uvcStick || event.pointerId !== hold.pointerId) return
@@ -2213,6 +2362,8 @@ function moveUvcStick(event) {
   const delta = v => mag < 0.25 ? 0 : Math.sign(v) * Math.round(Math.abs(v) * hold.step)
   hold.pan = delta(x)
   hold.tilt = delta(y)
+  const uvcReadout = byId('uvc-readout')
+  if (uvcReadout) uvcReadout.textContent = formatUvcStepReadout(hold.pan, hold.tilt)
   return sendUvcStep(hold)
 }
 function beginUvcHold(event, target, x, y) {
@@ -2227,6 +2378,8 @@ function beginUvcHold(event, target, x, y) {
     step, count:0, pan:x*step, tilt:y*step,
     deadline:setTimeout(endUvcHold,4000), until:performance.now()+4000,
   }
+  const uvcReadout = byId('uvc-readout')
+  if (uvcReadout && target !== uvcStick) uvcReadout.textContent = formatUvcStepReadout(hold.pan, hold.tilt)
   if (target === uvcStick) {
     uvcStick.dataset.dragging = 'true'
     renderWebcam(latest.view.webcam)
@@ -2254,6 +2407,75 @@ for (const [id,x,y] of [...uvcDirections,['uvc-joystick',0,0]]) {
 }
 uvcStick.addEventListener('pointermove', moveUvcStick)
 uvcSlot.addEventListener('change',()=>renderWebcam(latest?.view.webcam))
+byId('uvc-step-size').addEventListener('change',()=>renderWebcam(latest?.view.webcam))
+for (const [id, step] of uvcStepButtons) {
+  byId(id)?.addEventListener('click',()=>{
+    if (byId(id).disabled) return
+    byId('uvc-step-size').value = String(step)
+    renderWebcam(latest?.view.webcam)
+  })
+}
+byId('uvc-flip')?.addEventListener('click',()=>{
+  if (byId('uvc-flip').disabled) return
+  const pos = latest?.view?.webcamState?.position
+  const pan = Number.isFinite(pos?.pan) && pos.pan >= 90 ? 0 : 180
+  const tilt = Number.isFinite(pos?.tilt) ? Math.max(-90, Math.min(90, Math.round(pos.tilt))) : 0
+  return sendDeviceControl({scope:'webcam',input:{axis:'panTilt',pan,tilt}}, pan === 180 ? '180° 自拍翻转' : '180° 前朝翻转')
+})
+byId('uvc-roll-zero')?.addEventListener('click',()=>{
+  if (byId('uvc-roll-zero').disabled) return
+  return sendDeviceControl({scope:'webcam',input:{axis:'roll',value:0}},'横滚归零')
+})
+for (const [id, val] of uvcZoomPresets) {
+  byId(id)?.addEventListener('click',()=>{
+    if (byId(id).disabled) return
+    return sendDeviceControl({scope:'webcam',input:{axis:'zoom',value:val}}, `变焦 ${(val / 100).toFixed(val % 100 === 0 ? 0 : 1)}×`)
+  })
+}
+for (const [id, val] of uvcRollPresets) {
+  byId(id)?.addEventListener('click',()=>{
+    if (byId(id).disabled) return
+    return sendDeviceControl({scope:'webcam',input:{axis:'roll',value:val}}, `横滚 ${val}°`)
+  })
+}
+for (const slot of uvcPresetSlots) {
+  byId('uvc-preset-btn-' + slot)?.addEventListener('click',()=>{
+    const btn = byId('uvc-preset-btn-' + slot)
+    if (!btn || btn.disabled) return
+    uvcSlot.value = slot
+    return sendDeviceControl({scope:'webcam',input:{axis:'preset',action:'goto',slot}}, '机位 ' + slot)
+  })
+}
+function bindUvcSlider(id, kind, readoutId, fmt, commit) {
+  const slider = byId(id)
+  if (!slider) return
+  slider.addEventListener('input',()=>{
+    uvcSliderDragging = kind
+    const out = byId(readoutId)
+    if (out) out.textContent = fmt(Number(slider.value))
+  })
+  slider.addEventListener('change',()=>{
+    uvcSliderDragging = null
+    if (slider.disabled) return
+    const v = Math.round(Number(slider.value))
+    if (!Number.isInteger(v)) return
+    return commit(v)
+  })
+}
+bindUvcSlider('uvc-pan-slider', 'pan', 'uvc-pan-readout', v => Math.round(v) + '°', pan => {
+  const pos = latest?.view?.webcamState?.position
+  const tilt = Number.isFinite(pos?.tilt) ? Math.max(-90, Math.min(90, Math.round(pos.tilt))) : Math.round(Number(byId('uvc-tilt-slider')?.value) || 0)
+  return sendDeviceControl({scope:'webcam',input:{axis:'panTilt',pan,tilt}}, `水平 ${pan}°`)
+})
+bindUvcSlider('uvc-tilt-slider', 'tilt', 'uvc-tilt-readout', v => Math.round(v) + '°', tilt => {
+  const pos = latest?.view?.webcamState?.position
+  const pan = Number.isFinite(pos?.pan) ? Math.max(-35, Math.min(215, Math.round(pos.pan))) : Math.round(Number(byId('uvc-pan-slider')?.value) || 0)
+  return sendDeviceControl({scope:'webcam',input:{axis:'panTilt',pan,tilt}}, `俯仰 ${tilt}°`)
+})
+bindUvcSlider('uvc-zoom-slider', 'zoom', 'uvc-zoom-readout', v => (v / 100).toFixed(2) + '×', value =>
+  sendDeviceControl({scope:'webcam',input:{axis:'zoom',value}}, `变焦 ${(value / 100).toFixed(2)}×`))
+bindUvcSlider('uvc-roll-slider', 'roll', 'uvc-roll-readout', v => Math.round(v) + '°', value =>
+  sendDeviceControl({scope:'webcam',input:{axis:'roll',value}}, `横滚 ${value}°`))
 for (const [id,input] of [
   ['uvc-read',{axis:'read'}],
   ['uvc-center',{axis:'panTilt',pan:0,tilt:0}],

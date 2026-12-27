@@ -612,6 +612,72 @@ test('Webcam joystick uses signed bounded steps and enforces both duration and c
   assert.equal(timers.size,0)
 })
 
+test('Webcam unifies header pills, stage status, attitude strip and cockpit sliders/pills/presets',async t=>{
+  const {byId,state,update,sent}=await webcamWizard(t)
+  // Header hides irrelevant STA/BLE pills when no BLE telemetry is active
+  assert.equal(byId('pill-sta').hidden,true)
+  assert.equal(byId('pill-ble').hidden,true)
+  assert.equal(byId('device-model').textContent,'USB Webcam')
+  assert.equal(byId('track-toggle').hidden,true)
+  // Stage meta shows clean USB mode & format, hiding empty battery/temperature chips
+  assert.equal(byId('gimbal-mode').textContent,'USB · UVC')
+  assert.equal(byId('camera-state').textContent,'720p · 30fps')
+  assert.equal(byId('battery-chip').hidden,true)
+  assert.equal(byId('temperature-chip').hidden,true)
+
+  // UVC readback populates unified attitude strip, sliders and zoom/roll pills
+  state.view.webcamState.position={pan:12,tilt:-9,roll:15,zoom:200,atMs:100}
+  state.view.webcamState.presets.C={pan:12,tilt:-9}
+  await update()
+  assert.equal(byId('yaw').textContent,'12.0°')
+  assert.equal(byId('pitch').textContent,'-9.0°')
+  assert.equal(byId('roll').textContent,'15.0°')
+  assert.equal(byId('uvc-pan-slider').value,'12')
+  assert.equal(byId('uvc-tilt-slider').value,'-9')
+  assert.equal(byId('uvc-zoom-slider').value,'200')
+  assert.equal(byId('uvc-zoom-200').getAttribute('aria-pressed'),'true')
+  assert.equal(byId('uvc-roll-p15').getAttribute('aria-pressed'),'true')
+  assert.equal(byId('uvc-preset-btn-C').disabled,false)
+  assert.equal(byId('uvc-preset-btn-C').textContent,'C · 12°/-9°')
+
+  // Live BLE read-only telemetry upgrades BLE pill, battery chip and attitude strip
+  state.connection.capabilities.webcamTelemetry=true
+  state.view.webcamTelemetry={state:'live',yawDeg:-2.5,pitchDeg:-7.7,rollDeg:0.2,batteryPercent:88,charging:true}
+  await update()
+  assert.equal(byId('pill-ble').hidden,false)
+  assert.equal(byId('ble').textContent,'遥测')
+  assert.equal(byId('battery-chip').hidden,false)
+  assert.equal(byId('battery').textContent,'⚡ 88%')
+  assert.equal(byId('yaw').textContent,'-2.5°')
+  assert.equal(byId('pitch').textContent,'-7.7°')
+
+  // Step preset pills, 180 flip, roll zero, zoom pill, sliders, and one-click preset button
+  await byId('uvc-step-5').fire('click')
+  assert.equal(byId('uvc-step-size').value,'5')
+  assert.equal(byId('uvc-step-5').getAttribute('aria-pressed'),'true')
+  await byId('uvc-flip').fire('click')
+  state.view.webcamState.position={pan:180,tilt:-9,roll:0,zoom:200,atMs:200}
+  await update()
+  await byId('uvc-flip').fire('click')
+  await byId('uvc-roll-zero').fire('click')
+  await byId('uvc-zoom-300').fire('click')
+  byId('uvc-pan-slider').value='45'
+  await byId('uvc-pan-slider').fire('change')
+  byId('uvc-roll-slider').value='-10'
+  await byId('uvc-roll-slider').fire('change')
+  await byId('uvc-preset-btn-C').fire('click')
+
+  assert.deepEqual(sent,[
+    {axis:'panTilt',pan:180,tilt:-9},
+    {axis:'panTilt',pan:0,tilt:-9},
+    {axis:'roll',value:0},
+    {axis:'zoom',value:300},
+    {axis:'panTilt',pan:45,tilt:-9},
+    {axis:'roll',value:-10},
+    {axis:'preset',action:'goto',slot:'C'},
+  ])
+})
+
 async function openWizard(panel, clock={}) {
   const {readFile}=await import('node:fs/promises'),{runInNewContext}=await import('node:vm')
   class Element {

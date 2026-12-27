@@ -753,13 +753,56 @@ main {
   overflow-wrap: anywhere;
 }
 #webcam-telemetry-status[data-warning="true"] { background: var(--warn-soft); color: var(--warn-fg); }
-#uvc-steering { display: grid; gap: 7px; min-width: 0; }
-.uvc-cockpit { display: flex; gap: 12px; align-items: center; justify-content: center; flex-wrap: wrap; }
-.uvc-cockpit .gimbal-dial { width: 176px; height: 176px; }
-.uvc-cockpit .dial-dir { font-size: 11px; width: 44px; height: 32px; }
-.uvc-cockpit :is(.dir-left, .dir-right) { width: 34px; height: 46px; white-space: normal; }
-.uvc-cockpit .cockpit-wing { min-width: 68px; font-size: 12px; }
-.uvc-cockpit .cockpit-wing select { min-width: 0; }
+#uvc-steering { display: grid; gap: 10px; min-width: 0; }
+.uvc-sliders {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--bg-layer-3);
+  border: 1px solid var(--border-l1);
+}
+.uvc-control-group {
+  display: grid;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-l1);
+}
+.uvc-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.uvc-slider-row label {
+  min-width: 32px;
+  font-weight: 600;
+  color: var(--label-secondary);
+}
+.uvc-slider-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.uvc-slider-readout {
+  min-width: 44px;
+  text-align: right;
+  font-family: var(--dsw-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--label-secondary);
+}
+#webcam-block .cockpit-wing select { width: 100%; min-width: 0; }
+#webcam-block .cockpit-wing button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
 .brake-btn { color: var(--warn-fg); border-color: var(--warn-border); background: var(--warn-soft); }
 
 /* Speed Slider with Calibrated Clickable Scale Ticks */
