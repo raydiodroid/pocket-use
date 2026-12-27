@@ -304,6 +304,39 @@ main {
   background: var(--bg-layer-3);
   border: 1px solid var(--border-l1);
 }
+.ev-slider-row button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+.param-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.preset-row { align-items: flex-start; }
+.preset-empty { font-size: 11px; color: var(--label-tertiary); line-height: 26px; padding-inline: 2px; }
+.preset-add-btn {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 11px;
+  border-style: dashed;
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.preset-manage { flex: 1 0 100%; margin-top: 2px; }
+.preset-manage > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 11px;
+  color: var(--label-tertiary);
+  user-select: none;
+}
+.preset-manage > summary::-webkit-details-marker { display: none; }
+.preset-manage > summary:hover { color: var(--label-secondary); }
+.preset-manage[open] > summary { color: var(--accent); margin-bottom: 6px; }
+#preview-frame:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .wizard label {
   font-size: 12px;

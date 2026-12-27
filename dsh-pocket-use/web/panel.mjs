@@ -471,14 +471,21 @@ function renderWebcam(webcam) {
     if (out && uvcSliderDragging !== 'roll') out.textContent = Number.isFinite(pos?.roll) ? Math.round(pos.roll) + '°' : '—'
   }
 
+  let uvcSavedCount = 0
   for (const slot of uvcPresetSlots) {
     const btn = byId('uvc-preset-btn-' + slot)
-    if (!btn) continue
     const savedPose = state?.presets?.[slot]
+    if (savedPose) uvcSavedCount++
+    if (!btn) continue
+    btn.hidden = !savedPose
     btn.disabled = !steering || locked || !savedPose
     btn.textContent = savedPose ? `${slot} · ${savedPose.pan}°/${savedPose.tilt}°` : `${slot} · 空`
     btn.classList?.toggle('saved', !!savedPose)
   }
+  const uvcEmpty = byId('uvc-preset-empty')
+  if (uvcEmpty) uvcEmpty.hidden = uvcSavedCount > 0
+  const uvcQuickSave = byId('uvc-preset-quick-save')
+  if (uvcQuickSave) uvcQuickSave.disabled = !steering || locked || uvcSavedCount >= uvcPresetSlots.length
   const pose = state?.presets?.[uvcSlot.value]
   byId('uvc-preset-save').disabled = !steering || locked
   byId('uvc-preset-goto').disabled = byId('uvc-preset-clear').disabled = !steering || locked || !pose
@@ -531,6 +538,7 @@ function controlPermissions() {
       const slot = el.dataset.presetSlot
       const has = savedPresets.has(slot)
       const label = poses[slot]?.label
+      el.hidden = !has
       el.textContent = slot + ' · ' + (has ? label || '回到机位' : '空')
       el.title = has ? '转到机位 ' + slot + (label ? ' · ' + label : '') : '机位 ' + slot + ' 尚未保存'
       el.disabled = !canDevCtrl || !has
@@ -541,8 +549,25 @@ function controlPermissions() {
       el.disabled = !canDevCtrl
     }
   }
+  for (const slot of uvcPresetSlots) {
+    const btn = byId('preset-goto-' + slot)
+    if (!btn) continue
+    const has = savedPresets.has(slot)
+    const label = poses[slot]?.label
+    btn.hidden = !has
+    btn.textContent = slot + ' · ' + (has ? label || '回到机位' : '空')
+    btn.disabled = !canDevCtrl || !has
+    btn.classList?.toggle('saved', has)
+  }
+  const presetEmpty = byId('preset-empty')
+  if (presetEmpty) presetEmpty.hidden = savedPresets.size > 0
+  const presetQuickSave = byId('preset-quick-save')
+  if (presetQuickSave) presetQuickSave.disabled = !canDevCtrl || savedPresets.size >= uvcPresetSlots.length
   if (gimbalBrake) gimbalBrake.disabled = !canInterrupt || !!webcam
-  if (presetPatrol) presetPatrol.disabled = !canDevCtrl || savedPresets.size < 2
+  if (presetPatrol) {
+    presetPatrol.hidden = savedPresets.size < 2
+    presetPatrol.disabled = !canDevCtrl || savedPresets.size < 2
+  }
   if (cameraSyncBtn) cameraSyncBtn.disabled = !canDevCtrl
   if (btnShowcase) btnShowcase.disabled = !canDevCtrl
   if (btnAeLock) btnAeLock.disabled = !canDevCtrl
@@ -1272,6 +1297,14 @@ function syncEvSlider(evRaw) {
   if (slider) slider.value = String(bestIdx)
   if (out) out.textContent = formatEvLabel(EV_STEPS[bestIdx])
 }
+function syncWbSlider(wbRaw) {
+  const slider = byId('ctrl-wb-slider'), out = byId('ctrl-wb-value'), autoBtn = byId('ctrl-wb-auto')
+  const isAuto = wbRaw === 'auto' || wbRaw == null || wbRaw === ''
+  const kelvin = !isAuto && Number.isFinite(Number(wbRaw)) ? Math.max(2000, Math.min(10000, Math.round(Number(wbRaw)))) : null
+  if (slider && kelvin !== null) slider.value = String(kelvin)
+  if (out) out.textContent = kelvin !== null ? kelvin + 'K' : '自动'
+  if (autoBtn) autoBtn.setAttribute('aria-pressed', String(kelvin === null))
+}
 function renderParameters(params = {}) {
   for (const [key, id] of Object.entries(cameraSelects)) {
     const field = byId(id)
@@ -1280,6 +1313,7 @@ function renderParameters(params = {}) {
       ? String(Math.round(params.ev * 10) / 10)
       : String(params[key] ?? initialSelectValues.get(id) ?? '')
     if (key === 'ev') syncEvSlider(value)
+    if (key === 'whiteBalance') syncWbSlider(value)
     if (field.value === value) continue
     if (params[key] != null && field.options && !Array.from(field.options).some(o => o.value === value)) {
       const option = document.createElement('option')
@@ -2522,6 +2556,24 @@ for (const slot of uvcPresetSlots) {
     return sendDeviceControl({scope:'webcam',input:{axis:'preset',action:'goto',slot}}, '机位 ' + slot)
   })
 }
+byId('uvc-preset-quick-save')?.addEventListener('click',()=>{
+  const btn = byId('uvc-preset-quick-save')
+  if (!btn || btn.disabled) return
+  const presets = latest?.view?.webcamState?.presets || {}
+  const nextSlot = uvcPresetSlots.find(s => !presets[s])
+  if (!nextSlot) return
+  uvcSlot.value = nextSlot
+  return sendDeviceControl({scope:'webcam',input:{axis:'preset',action:'save',slot:nextSlot}}, '保存机位 ' + nextSlot)
+})
+byId('preset-quick-save')?.addEventListener('click',()=>{
+  const btn = byId('preset-quick-save')
+  if (!btn || btn.disabled) return
+  const saved = new Set(latest?.telemetry?.device?.presets || [])
+  const nextSlot = uvcPresetSlots.find(s => !saved.has(s))
+  if (!nextSlot) return
+  if (presetSlot) presetSlot.value = nextSlot
+  return sendDeviceControl({scope:'gimbal',preset:{action:'save',slot:nextSlot}}, '保存机位 ' + nextSlot)
+})
 function bindUvcSlider(id, kind, readoutId, fmt, commit) {
   const slider = byId(id)
   if (!slider) return
@@ -2703,7 +2755,78 @@ byId('ctrl-iso-max')?.addEventListener('change', event => {
 })
 byId('ctrl-wb')?.addEventListener('change', event => {
   const raw = event.target.value
+  syncWbSlider(raw)
   void sendDeviceControl({ scope: 'camera', whiteBalance: raw === 'auto' ? 'auto' : Number(raw) }, '白平衡')
+})
+byId('ctrl-wb-slider')?.addEventListener('input', event => {
+  const k = Math.max(2000, Math.min(10000, Math.round(Number(event.target.value))))
+  const out = byId('ctrl-wb-value')
+  if (out && Number.isFinite(k)) out.textContent = k + 'K'
+  byId('ctrl-wb-auto')?.setAttribute('aria-pressed', 'false')
+})
+byId('ctrl-wb-slider')?.addEventListener('change', event => {
+  const slider = byId('ctrl-wb-slider')
+  if (!slider || slider.disabled) return
+  const k = Math.max(2000, Math.min(10000, Math.round(Number(event.target.value))))
+  if (!Number.isFinite(k)) return
+  syncWbSlider(k)
+  void sendDeviceControl({ scope: 'camera', whiteBalance: k }, `白平衡 ${k}K`)
+})
+byId('ctrl-wb-auto')?.addEventListener('click', () => {
+  if (byId('ctrl-wb-auto')?.disabled) return
+  if (byId('ctrl-wb')) byId('ctrl-wb').value = 'auto'
+  syncWbSlider('auto')
+  void sendDeviceControl({ scope: 'camera', whiteBalance: 'auto' }, '自动白平衡')
+})
+
+// Unified desktop keyboard shortcuts when focused on preview frame or idle background.
+const WIRELESS_ZOOM_STEPS = [1, 1.5, 2, 3, 4]
+document.addEventListener?.('keydown', event => {
+  if (!connected || !latest?.interactive || deviceCtrlBusy || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return
+  const tag = event.target?.tagName?.toUpperCase?.() || ''
+  if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag) || event.target?.isContentEditable) return
+  const webcam = latest.view?.webcam
+  if (webcam) {
+    if (!uvcEnabled() || uvcHold) return
+    const step = Number(byId('uvc-step-size')?.value) || 2
+    const dirMap = { ArrowUp: [0, step], ArrowDown: [0, -step], ArrowRight: [step, 0], ArrowLeft: [-step, 0] }
+    if (dirMap[event.key] && webcam.readback && webcam.controls.includes('panTilt')) {
+      event.preventDefault()
+      const [pan, tilt] = dirMap[event.key]
+      void sendDeviceControl({ scope: 'webcam', input: { axis: 'step', pan, tilt } }, '键盘步进')
+    } else if (event.key === '0' && webcam.controls.includes('panTilt')) {
+      event.preventDefault()
+      void sendDeviceControl({ scope: 'webcam', input: { axis: 'panTilt', pan: 0, tilt: 0 } }, '回中')
+    } else if ((event.key === '+' || event.key === '=' || event.key === '-') && webcam.controls.includes('zoom')) {
+      event.preventDefault()
+      const cur = Number.isFinite(latest.view?.webcamState?.position?.zoom) ? latest.view.webcamState.position.zoom : 100
+      const delta = event.key === '-' ? -50 : 50
+      const next = Math.max(100, Math.min(400, Math.round((cur + delta) / 10) * 10))
+      if (next !== cur) void sendDeviceControl({ scope: 'webcam', input: { axis: 'zoom', value: next } }, `变焦 ${(next / 100).toFixed(1)}×`)
+    }
+    return
+  }
+  const nudgeMap = { ArrowUp: 'nudgeUp', ArrowDown: 'nudgeDown', ArrowLeft: 'nudgeLeft', ArrowRight: 'nudgeRight' }
+  if (nudgeMap[event.key]) {
+    event.preventDefault()
+    void sendAction(nudgeMap[event.key])
+  } else if (event.key === '0') {
+    event.preventDefault()
+    void sendAction('center')
+  } else if (event.key === ' ' && document.activeElement === previewFrame) {
+    event.preventDefault()
+    endSteering(false); endJoystick(false)
+    void sendDeviceControl({ scope: 'gimbal', action: 'stop_gimbal' }, '云台刹停')
+  } else if (event.key === '+' || event.key === '=' || event.key === '-') {
+    event.preventDefault()
+    const cur = Number(latest.telemetry?.device?.cameraParams?.zoom) || 1
+    let idx = WIRELESS_ZOOM_STEPS.findIndex(z => z >= cur - 0.05)
+    if (idx < 0) idx = 0
+    const nextIdx = Math.max(0, Math.min(WIRELESS_ZOOM_STEPS.length - 1, idx + (event.key === '-' ? -1 : 1)))
+    if (WIRELESS_ZOOM_STEPS[nextIdx] !== cur) {
+      void sendDeviceControl({ scope: 'camera', zoom: WIRELESS_ZOOM_STEPS[nextIdx] }, `变焦 ${WIRELESS_ZOOM_STEPS[nextIdx]}×`)
+    }
+  }
 })
 byId('resolution').addEventListener('change', event => selectQuality(event.target.value))
 byId('ctrl-follow-speed')?.addEventListener('change', event => {

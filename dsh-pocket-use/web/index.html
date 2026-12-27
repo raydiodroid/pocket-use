@@ -170,7 +170,7 @@
         <button data-action="togglePreview" id="collapse" class="chip-btn" aria-expanded="true" title="折叠或展开实时取景画面（不断开推流）">收起</button>
       </div>
     </div>
-    <div class="frame" id="preview-frame">
+    <div class="frame" id="preview-frame" tabindex="0" title="点击画面可用键盘操控：方向键微调云台，+ / − 变焦，0 回中，空格急停">
       <span id="preview-message" role="status">等待取景</span>
       <div id="preview-surface">
         <img id="preview" hidden alt="相机实时取景" draggable="false">
@@ -265,25 +265,30 @@
         </div>
 
         <div class="compact-rows">
-          <div class="ctrl-row">
+          <div class="ctrl-row preset-row">
             <span class="ctrl-label" title="本次连接内有效，点击已存机位立即回位">机位</span>
             <div class="preset-bar">
-              <button type="button" id="uvc-preset-btn-A" data-uvc-preset="A" disabled>A · 空</button>
-              <button type="button" id="uvc-preset-btn-B" data-uvc-preset="B" disabled>B · 空</button>
-              <button type="button" id="uvc-preset-btn-C" data-uvc-preset="C" disabled>C · 空</button>
-              <button type="button" id="uvc-preset-btn-D" data-uvc-preset="D" disabled>D · 空</button>
-              <button type="button" id="uvc-preset-btn-E" data-uvc-preset="E" disabled>E · 空</button>
-              <button type="button" id="uvc-preset-btn-F" data-uvc-preset="F" disabled>F · 空</button>
-              <div class="preset-editor">
-                <select id="uvc-preset-slot" class="inline-select" aria-label="选择本次机位槽位" disabled><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select>
-                <button type="button" id="uvc-preset-save" disabled>保存</button>
-                <button type="button" id="uvc-preset-goto" disabled>回位</button>
-                <button type="button" id="uvc-preset-clear" disabled>清除</button>
-              </div>
+              <span id="uvc-preset-empty" class="preset-empty">尚无机位</span>
+              <button type="button" id="uvc-preset-btn-A" data-uvc-preset="A" hidden disabled>A · 空</button>
+              <button type="button" id="uvc-preset-btn-B" data-uvc-preset="B" hidden disabled>B · 空</button>
+              <button type="button" id="uvc-preset-btn-C" data-uvc-preset="C" hidden disabled>C · 空</button>
+              <button type="button" id="uvc-preset-btn-D" data-uvc-preset="D" hidden disabled>D · 空</button>
+              <button type="button" id="uvc-preset-btn-E" data-uvc-preset="E" hidden disabled>E · 空</button>
+              <button type="button" id="uvc-preset-btn-F" data-uvc-preset="F" hidden disabled>F · 空</button>
+              <button type="button" id="uvc-preset-quick-save" class="preset-add-btn" title="将当前位置存到下一个空机位" disabled>+ 存当前机位</button>
+              <details id="uvc-preset-manage" class="preset-manage">
+                <summary>管理</summary>
+                <div class="preset-editor">
+                  <select id="uvc-preset-slot" class="inline-select" aria-label="选择本次机位槽位" disabled><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select>
+                  <button type="button" id="uvc-preset-save" disabled>保存</button>
+                  <button type="button" id="uvc-preset-goto" disabled>回位</button>
+                  <button type="button" id="uvc-preset-clear" disabled>清除</button>
+                </div>
+                <p class="hint" id="uvc-preset-info"></p>
+              </details>
             </div>
           </div>
         </div>
-        <p class="hint" id="uvc-preset-info"></p>
       </div>
 
       <div id="uvc-zoom" class="uvc-control-group" hidden>
@@ -405,22 +410,27 @@
       </div>
 
       <div class="compact-rows">
-        <div class="ctrl-row">
-          <span class="ctrl-label" title="按槽位回到该机位，或依次巡航已存机位">机位</span>
+        <div class="ctrl-row preset-row">
+          <span class="ctrl-label" title="点击已存机位一键回位，至少两个机位可巡航">机位</span>
           <div class="preset-bar">
-            <button type="button" id="preset-goto-A" data-preset-action="goto" data-preset-slot="A" disabled>A · 空</button>
-            <button type="button" id="preset-goto-B" data-preset-action="goto" data-preset-slot="B" disabled>B · 空</button>
-            <button type="button" id="preset-goto-C" data-preset-action="goto" data-preset-slot="C" disabled>C · 空</button>
-            <button type="button" id="preset-goto-D" data-preset-action="goto" data-preset-slot="D" disabled>D · 空</button>
-            <button type="button" id="preset-goto-E" data-preset-action="goto" data-preset-slot="E" disabled>E · 空</button>
-            <button type="button" id="preset-goto-F" data-preset-action="goto" data-preset-slot="F" disabled>F · 空</button>
-            <div class="preset-editor">
-              <select id="preset-slot" aria-label="选择保存或清除的机位" class="inline-select"><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select>
-              <input id="preset-label" aria-label="机位名称" type="text" placeholder="机位名称（可选）" autocomplete="off" maxlength="64">
-              <button type="button" data-preset-action="save" title="将当前角度保存到所选机位">保存</button>
-              <button type="button" data-preset-action="clear" title="清除所选机位">清除</button>
-              <button type="button" id="preset-patrol" class="patrol-btn" disabled title="至少保存两个机位后，按 A–F 顺序巡航">巡航</button>
-            </div>
+            <span id="preset-empty" class="preset-empty">尚无机位</span>
+            <button type="button" id="preset-goto-A" data-preset-action="goto" data-preset-slot="A" hidden disabled>A · 空</button>
+            <button type="button" id="preset-goto-B" data-preset-action="goto" data-preset-slot="B" hidden disabled>B · 空</button>
+            <button type="button" id="preset-goto-C" data-preset-action="goto" data-preset-slot="C" hidden disabled>C · 空</button>
+            <button type="button" id="preset-goto-D" data-preset-action="goto" data-preset-slot="D" hidden disabled>D · 空</button>
+            <button type="button" id="preset-goto-E" data-preset-action="goto" data-preset-slot="E" hidden disabled>E · 空</button>
+            <button type="button" id="preset-goto-F" data-preset-action="goto" data-preset-slot="F" hidden disabled>F · 空</button>
+            <button type="button" id="preset-quick-save" class="preset-add-btn" title="将当前云台角度存到下一个空机位" disabled>+ 存当前机位</button>
+            <button type="button" id="preset-patrol" class="patrol-btn" hidden disabled title="至少保存两个机位后，按已存顺序巡航">巡航</button>
+            <details id="preset-manage" class="preset-manage">
+              <summary>管理</summary>
+              <div class="preset-editor">
+                <select id="preset-slot" aria-label="选择保存或清除的机位" class="inline-select"><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select>
+                <input id="preset-label" aria-label="机位名称" type="text" placeholder="机位名称（可选）" autocomplete="off" maxlength="64">
+                <button type="button" data-preset-action="save" title="将当前角度保存到所选机位">保存</button>
+                <button type="button" data-preset-action="clear" title="清除所选机位">清除</button>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -460,18 +470,24 @@
             <output id="ctrl-ev-value" class="uvc-slider-readout">0.0</output>
             <button type="button" id="ctrl-ev-reset" class="ghost-btn" title="恢复 EV 0.0">归零</button>
           </div>
-          <div class="param-grid">
+          <div class="uvc-slider-row ev-slider-row">
+            <label for="ctrl-wb-slider" title="色温白平衡：低 K 偏冷蓝、高 K 偏暖黄（2000K–10000K）">白平衡</label>
+            <input type="range" id="ctrl-wb-slider" min="2000" max="10000" step="100" value="5600" aria-label="白平衡色温滑块（2000K 至 10000K）">
+            <output id="ctrl-wb-value" class="uvc-slider-readout">自动</output>
+            <button type="button" id="ctrl-wb-auto" class="ghost-btn" aria-pressed="true" title="切换为自动白平衡">自动</button>
+          </div>
+          <select id="ctrl-ev" hidden aria-hidden="true">
+            <option value="-3">-3.0</option><option value="-2">-2.0</option><option value="-1.3">-1.3</option>
+            <option value="-1">-1.0</option><option value="-0.7">-0.7</option><option value="-0.3">-0.3</option>
+            <option value="0" selected>0.0</option><option value="0.3">+0.3</option><option value="0.7">+0.7</option>
+            <option value="1">+1.0</option><option value="1.3">+1.3</option><option value="2">+2.0</option><option value="3">+3.0</option>
+          </select>
+          <select id="ctrl-wb" hidden aria-hidden="true">
+            <option value="auto" selected>自动</option><option value="3200">3200K</option><option value="4500">4500K</option>
+            <option value="5600">5600K</option><option value="6500">6500K</option><option value="7500">7500K</option>
+          </select>
+          <div class="param-grid param-grid-2">
             <label title="自动曝光（AE）由机身自动控光；手动（M）可固定 ISO 与快门">曝光<select id="ctrl-exposure-mode"><option value="auto">自动 (AE)</option><option value="manual">手动 (M)</option></select></label>
-            <label title="曝光补偿（仅自动曝光下明显生效）：正值提亮、负值压暗">EV 补偿<select id="ctrl-ev">
-              <option value="-3">-3.0</option><option value="-2">-2.0</option><option value="-1.3">-1.3</option>
-              <option value="-1">-1.0</option><option value="-0.7">-0.7</option><option value="-0.3">-0.3</option>
-              <option value="0" selected>0.0</option><option value="0.3">+0.3</option><option value="0.7">+0.7</option>
-              <option value="1">+1.0</option><option value="1.3">+1.3</option><option value="2">+2.0</option><option value="3">+3.0</option>
-            </select></label>
-            <label title="色温白平衡：低 K 偏冷蓝、高 K 偏暖黄">白平衡<select id="ctrl-wb">
-              <option value="auto" selected>自动</option><option value="3200">3200K</option><option value="4500">4500K</option>
-              <option value="5600">5600K</option><option value="6500">6500K</option><option value="7500">7500K</option>
-            </select></label>
             <label title="感光度（手动曝光下固定；自动曝光下由机身在上限内调节）">ISO<select id="ctrl-iso">
               <option value="auto" selected>自动</option><option value="50">50</option><option value="100">100</option>
               <option value="200">200</option><option value="400">400</option><option value="800">800</option>

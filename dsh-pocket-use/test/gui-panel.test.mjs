@@ -625,10 +625,18 @@ test('Webcam unifies header pills, stage status, attitude strip and cockpit slid
   assert.equal(byId('battery-chip').hidden,true)
   assert.equal(byId('temperature-chip').hidden,true)
 
+  // Empty preset slots are hidden until saved; quick-save picks first free slot
+  assert.equal(byId('uvc-preset-empty').hidden,false)
+  assert.equal(byId('uvc-preset-btn-A').hidden,true)
+  assert.equal(byId('uvc-preset-btn-C').hidden,true)
+
   // UVC readback populates unified attitude strip, sliders and zoom/roll pills
   state.view.webcamState.position={pan:12,tilt:-9,roll:15,zoom:200,atMs:100}
   state.view.webcamState.presets.C={pan:12,tilt:-9}
   await update()
+  assert.equal(byId('uvc-preset-empty').hidden,true)
+  assert.equal(byId('uvc-preset-btn-A').hidden,true)
+  assert.equal(byId('uvc-preset-btn-C').hidden,false)
   assert.equal(byId('yaw').textContent,'12.0°')
   assert.equal(byId('pitch').textContent,'-9.0°')
   assert.equal(byId('roll').textContent,'15.0°')
@@ -639,6 +647,10 @@ test('Webcam unifies header pills, stage status, attitude strip and cockpit slid
   assert.equal(byId('uvc-roll-p15').getAttribute('aria-pressed'),'true')
   assert.equal(byId('uvc-preset-btn-C').disabled,false)
   assert.equal(byId('uvc-preset-btn-C').textContent,'C · 12°/-9°')
+
+  // Quick-save picks first free slot (A, since only C is occupied)
+  await byId('uvc-preset-quick-save').fire('click')
+  assert.deepEqual(sent.splice(0),[{axis:'preset',action:'save',slot:'A'}])
 
   // Live BLE read-only telemetry upgrades BLE pill, battery chip and attitude strip
   state.connection.capabilities.webcamTelemetry=true
