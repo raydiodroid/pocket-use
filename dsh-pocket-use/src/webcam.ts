@@ -5,7 +5,9 @@ import type {WebcamReading} from './bridge.js'
 import {untilAbort} from './transaction.js'
 import type {HardwareBridge, MediaListener, Unsubscribe, WebcamControl, WebcamInfo, WebcamSource, WebcamBridge} from './bridge.js'
 
-export type WebcamProfile = { resolution:'720p'|'1080p'; fps:25|30; audio:boolean }
+export type WebcamResolution = '720p' | '1080p' | '4k'
+export type WebcamFps = 24 | 25 | 30
+export type WebcamProfile = { resolution:WebcamResolution; fps:WebcamFps; audio:boolean }
 export type WebcamRequest = WebcamControl | {axis:'read'} | {axis:'step';pan:number;tilt:number}
   | {axis:'preset';action:'save'|'goto'|'clear';slot:PresetSlot}
 export type WebcamPosition = Readonly<{pan?:number;tilt?:number;roll?:number;zoom?:number;atMs:number}>
@@ -69,17 +71,22 @@ export function webcamMatches(pos:WebcamPosition,goal:WebcamControl) {
 }
 
 export function validWebcamProfile(v:unknown):v is WebcamProfile {
-  return record(v) && exact(v,['resolution','fps','audio']) && (v.resolution==='720p' || v.resolution==='1080p') &&
-    (v.fps===25 || v.fps===30) && typeof v.audio==='boolean'
+  if (!record(v) || !exact(v,['resolution','fps','audio'])) return false
+  if (v.resolution!=='720p' && v.resolution!=='1080p' && v.resolution!=='4k') return false
+  if (v.fps!==24 && v.fps!==25 && v.fps!==30) return false
+  if (v.resolution==='720p' && v.fps===24) return false
+  return typeof v.audio==='boolean'
 }
 
 export function validWebcamInfo(v:unknown):v is WebcamInfo {
   if (!record(v) || !exact(v,['width','height','fps','audio','controls',...(v.readback===true?['readback']:[])]) ||
-      typeof v.audio!=='boolean' || (v.fps!==25 && v.fps!==30) || !Array.isArray(v.controls) ||
+      typeof v.audio!=='boolean' || (v.fps!==24 && v.fps!==25 && v.fps!==30) || !Array.isArray(v.controls) ||
       (v.readback===true && !v.controls.length) || v.controls.length>3 || new Set(v.controls).size!==v.controls.length ||
       !v.controls.every(c=>['panTilt','roll','zoom'].includes(c))) return false
   const {width:w,height:h}=v
-  return w===1280 && h===720 || w===720 && h===1280 || w===1920 && h===1080 || w===1080 && h===1920
+  const is720 = w===1280 && h===720 || w===720 && h===1280
+  if (is720 && v.fps===24) return false
+  return is720 || w===1920 && h===1080 || w===1080 && h===1920 || w===3840 && h===2160 || w===2160 && h===3840
 }
 
 export function hasLiveVideo(state:{rtmp:string;networkMode?:string;webcam?:WebcamInfo}) {
@@ -108,9 +115,10 @@ export async function waitForWebcam(webcam:WebcamBridge,signal:AbortSignal) {
 export async function webcamLease(source:WebcamSource,profile:WebcamProfile,
     cropImage?:HardwareBridge['display']['cropImage'],openTelemetry?:WebcamBridge['openTelemetry']) {
   const data=source.info
+  const expectedShortEdge = profile.resolution === '4k' ? 2160 : parseInt(profile.resolution, 10)
   if (!validWebcamProfile(profile) || !validWebcamInfo(data) || data.audio!==profile.audio ||
       (data.readback && typeof source.readControl!=='function') ||
-      data.fps!==profile.fps || Math.min(data.width,data.height)!==parseInt(profile.resolution,10)) {
+      data.fps!==profile.fps || Math.min(data.width,data.height)!==expectedShortEdge) {
     await source.stop().catch(()=>{})
     throw new StartupError('WEBCAM_FORMAT')
   }

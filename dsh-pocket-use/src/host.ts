@@ -63,7 +63,7 @@ export interface HostContext extends CordisSessionContext {
   emit?(event: string, payload: object): unknown
 }
 type Activate = DeviceConsent & {sessionId: string; signal?: AbortSignal}
-export type StartOptions = Activate & Omit<StreamConfig,'resolution'> & {deviceId: string; resolution?: '480p'|'720p'|'1080p'}
+export type StartOptions = Activate & Omit<StreamConfig,'resolution'> & {deviceId: string; resolution?: '480p'|'720p'|'1080p'|'4k'}
 export interface ConnectionHooks {
   deviceProfile?: Status['deviceProfile']
   autoPublisher?: boolean

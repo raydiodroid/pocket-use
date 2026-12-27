@@ -48,10 +48,10 @@
         <span id="network-title" class="section-title">2. 网络与画质</span>
         <label>连接模式<select id="network-mode" disabled><option value="sta">热点 / 路由器（STA · 画面 + Mic）</option><option id="ap-mode-option" value="ap" hidden disabled>相机直连（AP · 免个人热点）</option><option id="usb-mode-option" value="usb_rndis" hidden disabled>USB 有线直连 (RNDIS)</option><option id="webcam-option" value="usb_webcam" hidden disabled>USB 实时取景 (Webcam)</option></select></label>
         <div id="webcam-fields" class="sta-wifi-fields" hidden>
-          <p class="hint" id="webcam-hint">用 USB 数据线连接一台 Pocket 3，在相机选择「网络摄像头 / Webcam」（2ca3:0023）。无需配对或联网。云台控制取决于驱动，不能同时读卡。</p>
+          <p class="hint" id="webcam-hint">用 USB 数据线连接一台 Pocket 3，在相机选择「网络摄像头 / Webcam」（2ca3:0023）。无需配对或联网。默认推荐 1080p · 30 fps（4K 与 1080p 支持 24/25/30 fps，720p 支持 25/30 fps）。</p>
           <div class="uvc-row">
-            <label>采集分辨率<select id="webcam-resolution"><option value="1080p" selected>1080p（推荐）</option><option value="720p">720p</option></select></label>
-            <label>采集帧率<select id="webcam-fps"><option value="30" selected>30 fps</option><option value="25">25 fps</option></select></label>
+            <label>采集分辨率<select id="webcam-resolution"><option value="4k">4K (2160p)</option><option value="1080p" selected>1080p（推荐）</option><option value="720p">720p</option></select></label>
+            <label>采集帧率<select id="webcam-fps"><option value="30" selected>30 fps（推荐）</option><option value="25">25 fps</option><option id="webcam-fps-24" value="24">24 fps</option></select></label>
           </div>
           <label class="toggle"><input type="checkbox" id="webcam-audio">使用这台相机的 USB 机身麦</label>
           <div id="webcam-telemetry-row" class="sta-wifi-fields" hidden>
@@ -94,32 +94,41 @@
           </details>
         </div>
 
-        <div id="stream-quality" class="stream-quality-row">
-          <label title="RTMP 推流分辨率（下次起播生效）">分辨率<select id="resolution">
-            <option value="1080p">1080p</option>
-            <option value="720p" selected>720p（推荐）</option>
-            <option value="480p">480p（省流）</option>
-          </select></label>
-          <label title="RTMP 推流帧率（下次起播生效）">帧率<select id="stream-fps">
-            <option value="30" selected>30 fps</option>
-            <option value="25">25 fps</option>
-          </select></label>
-          <label title="RTMP 目标码率（下次起播生效；1–6 Mbps 实机稳跑满帧）">码率<select id="stream-bitrate">
-            <option value="auto">自适应</option>
-            <optgroup label="固定目标">
-              <option value="1000">1 Mbps</option>
-              <option value="1500">1.5 Mbps</option>
-              <option value="2000">2 Mbps</option>
-              <option value="3000" selected>3 Mbps</option>
-              <option value="4000">4 Mbps</option>
-              <option value="6000">6 Mbps</option>
-            </optgroup>
-          </select></label>
+        <div id="stream-quality" class="stream-quality-wrap">
+          <div class="stream-quality-row">
+            <label title="RTMP 推流分辨率（下次起播生效）">分辨率<select id="resolution">
+              <option value="1080p" selected>1080p（推荐）</option>
+              <option value="720p">720p</option>
+              <option value="480p">480p（省流）</option>
+            </select></label>
+            <label title="RTMP 推流帧率（下次起播生效）">帧率<select id="stream-fps">
+              <option value="30" selected>30 fps</option>
+              <option value="25">25 fps</option>
+            </select></label>
+          </div>
+          <div id="bitrate-bar" class="gimbal-speed-bar bitrate-bar" aria-label="推流码率设置">
+            <div class="gimbal-speed-head">
+              <label for="stream-bitrate">码率</label>
+              <output id="stream-bitrate-value" for="stream-bitrate">4 Mbps</output>
+              <div class="curve-switch" id="bitrate-mode-group" role="group" aria-label="码率模式">
+                <button type="button" id="bitrate-mode-fixed" aria-pressed="true" title="按设定的固定目标码率推流">固定</button>
+                <button type="button" id="bitrate-mode-adaptive" aria-pressed="false" title="相机按实时 Wi-Fi 链路在目标码率附近自适应调节">自适应</button>
+              </div>
+            </div>
+            <div class="slider-with-ticks">
+              <input id="stream-bitrate" type="range" min="1000" max="20000" step="500" value="4000" aria-label="推流目标码率（1 至 20 Mbps）">
+              <div class="bitrate-ticks" role="group" aria-label="常用码率快捷档位">
+                <button type="button" id="bitrate-tick-1500" data-bitrate-preset="1500" aria-pressed="false" title="1.5 Mbps（适合 480p 省流）">1.5M</button>
+                <button type="button" id="bitrate-tick-3000" data-bitrate-preset="3000" aria-pressed="false" title="3 Mbps（适合 720p）">3M</button>
+                <button type="button" id="bitrate-tick-4000" data-bitrate-preset="4000" aria-pressed="true" title="4 Mbps（1080p 默认推荐）">4M 推荐</button>
+                <button type="button" id="bitrate-tick-6000" data-bitrate-preset="6000" aria-pressed="false" title="6 Mbps（1080p 高画质稳态上限）">6M</button>
+                <button type="button" id="bitrate-tick-10000" data-bitrate-preset="10000" aria-pressed="false" title="10 Mbps（仅近距强 5 GHz 链路）">10M</button>
+                <button type="button" id="bitrate-tick-20000" data-bitrate-preset="20000" aria-pressed="false" title="20 Mbps（最高开放上限）">20M</button>
+              </div>
+            </div>
+            <p class="hint" id="bitrate-hint">1–6 Mbps 实机稳跑满帧；切换分辨率会自动联动建议码率。</p>
+          </div>
         </div>
-        <label id="adaptive-target-field" hidden>自适应目标码率
-          <select id="adaptive-target" aria-describedby="adaptive-hint"></select>
-          <span class="hint" id="adaptive-hint">切换分辨率会自动更新建议目标，实际码率由相机按链路调节。</span>
-        </label>
 
         <label id="local-address-field">本机接收 IPv4<input id="local-address" required list="private-interfaces" inputmode="decimal" spellcheck="false" placeholder="选择或输入私有 IPv4"></label>
         <datalist id="private-interfaces"></datalist>
@@ -445,6 +454,12 @@
             </div>
           </div>
 
+          <div class="uvc-slider-row ev-slider-row">
+            <label for="ctrl-ev-slider" title="曝光补偿（自动曝光下生效）：向右提亮、向左压暗">EV</label>
+            <input type="range" id="ctrl-ev-slider" min="0" max="12" step="1" value="6" aria-label="曝光补偿滑块（−3.0 至 +3.0）">
+            <output id="ctrl-ev-value" class="uvc-slider-readout">0.0</output>
+            <button type="button" id="ctrl-ev-reset" class="ghost-btn" title="恢复 EV 0.0">归零</button>
+          </div>
           <div class="param-grid">
             <label title="自动曝光（AE）由机身自动控光；手动（M）可固定 ISO 与快门">曝光<select id="ctrl-exposure-mode"><option value="auto">自动 (AE)</option><option value="manual">手动 (M)</option></select></label>
             <label title="曝光补偿（仅自动曝光下明显生效）：正值提亮、负值压暗">EV 补偿<select id="ctrl-ev">

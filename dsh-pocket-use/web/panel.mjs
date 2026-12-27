@@ -39,21 +39,80 @@ let presetEditKey
 const presetPatrol = byId('preset-patrol'), cameraSyncBtn = byId('camera-sync-params')
 const btnAeLock = byId('btn-ae-lock'), btnShowcase = byId('btn-showcase')
 const joystickPad = byId('gimbal-joystick'), joystickThumb = byId('joystick-thumb'), joystickReadout = byId('joystick-readout')
-const bitrate = byId('stream-bitrate'), adaptiveTarget = byId('adaptive-target')
+const bitrate = byId('stream-bitrate'), bitrateValue = byId('stream-bitrate-value'), bitrateHint = byId('bitrate-hint')
+const bitrateModeFixed = byId('bitrate-mode-fixed'), bitrateModeAdaptive = byId('bitrate-mode-adaptive')
+const bitrateTickButtons = [1500, 3000, 4000, 6000, 10000, 20000].map(v => [v, byId('bitrate-tick-' + v)])
 const recoveryRow = byId('recovery-row'), autoRecover = byId('auto-recover')
 const reconnectBanner = byId('reconnect-banner'), quickReconnect = byId('quick-reconnect')
 const suggestedRate = { '480p':'1500', '720p':'3000', '1080p':'4000' }
-for (const option of bitrate.querySelectorAll('optgroup option')) adaptiveTarget.append(option.cloneNode(true))
+let bitrateAdaptiveMode = false
+const clampBitrateKbps = raw => {
+  const n = Math.round(Number(raw))
+  if (!Number.isFinite(n)) return 4000
+  return Math.max(1000, Math.min(20000, n))
+}
+const formatMbps = kbps => {
+  const mbps = kbps / 1000
+  return (Number.isInteger(mbps) ? String(mbps) : mbps.toFixed(1).replace(/\.0$/, '')) + ' Mbps'
+}
+function renderBitrateControls() {
+  const kbps = clampBitrateKbps(bitrate?.value || 4000)
+  if (bitrate && !bitrate.value) bitrate.value = String(kbps)
+  if (bitrateValue) bitrateValue.textContent = (bitrateAdaptiveMode ? '自适应 ' : '') + formatMbps(kbps)
+  if (bitrateModeFixed) bitrateModeFixed.setAttribute('aria-pressed', String(!bitrateAdaptiveMode))
+  if (bitrateModeAdaptive) bitrateModeAdaptive.setAttribute('aria-pressed', String(bitrateAdaptiveMode))
+  for (const [val, btn] of bitrateTickButtons) {
+    if (btn) btn.setAttribute('aria-pressed', String(kbps === val))
+  }
+  if (bitrateHint) {
+    const high = kbps > 6000
+    bitrateHint.dataset.warning = String(high)
+    bitrateHint.textContent = high
+      ? '> 6 Mbps 需近距强 5 GHz 链路（实测吞吐上限约 10.5 Mbps，远距易掉帧）；1–6 Mbps 最稳。'
+      : bitrateAdaptiveMode
+        ? '自适应模式：相机按实时链路在目标码率附近自动调节；切换分辨率会自动更新建议值。'
+        : '1–6 Mbps 实机稳跑满帧；切换分辨率会自动联动建议码率。'
+  }
+}
 function selectQuality(profile) {
   const value = suggestedRate[profile]
-  if (!value) return
-  if (bitrate.value !== 'auto') bitrate.value = value
-  adaptiveTarget.value = value
+  if (!value || !bitrate) return
+  bitrate.value = value
+  renderBitrateControls()
 }
-bitrate.addEventListener('change', () => {
-  if (bitrate.value !== 'auto') adaptiveTarget.value = bitrate.value
+function syncWebcamFpsOptions() {
+  const res = byId('webcam-resolution')?.value
+  const fpsSelect = byId('webcam-fps')
+  const fps24 = byId('webcam-fps-24')
+  const disallow24 = res === '720p'
+  if (fps24) fps24.disabled = disallow24
+  if (disallow24 && fpsSelect && fpsSelect.value === '24') fpsSelect.value = '30'
+}
+byId('webcam-resolution')?.addEventListener('change', syncWebcamFpsOptions)
+bitrate?.addEventListener('input', renderBitrateControls)
+bitrate?.addEventListener('change', () => { renderBitrateControls(); permissions() })
+bitrateModeFixed?.addEventListener('click', () => {
+  if (bitrateModeFixed.disabled) return
+  bitrateAdaptiveMode = false
+  renderBitrateControls()
   permissions()
 })
+bitrateModeAdaptive?.addEventListener('click', () => {
+  if (bitrateModeAdaptive.disabled) return
+  bitrateAdaptiveMode = true
+  renderBitrateControls()
+  permissions()
+})
+for (const [val, btn] of bitrateTickButtons) {
+  btn?.addEventListener('click', () => {
+    if (btn.disabled || !bitrate) return
+    bitrate.value = String(val)
+    renderBitrateControls()
+    permissions()
+  })
+}
+renderBitrateControls()
+syncWebcamFpsOptions()
 function setCtrlStatus(text, pin = true) {
   const el = byId(latest?.view?.webcam ? 'webcam-status' : 'device-ctrl-status')
   if (!el) return
@@ -232,11 +291,13 @@ function wizardPermissions(connection) {
     controlRouteField.value = 'sta'
     controlRouteField.disabled = true
   }
-  const adaptive = !direct && bitrate.value === 'auto'
-  bitrate.disabled = fieldsLocked || direct
+  if (bitrate) bitrate.disabled = fieldsLocked || direct
+  if (bitrateModeFixed) bitrateModeFixed.disabled = fieldsLocked || direct
+  if (bitrateModeAdaptive) bitrateModeAdaptive.disabled = fieldsLocked || direct
+  for (const [, btn] of bitrateTickButtons) if (btn) btn.disabled = fieldsLocked || direct
   byId('stream-fps').disabled = fieldsLocked || direct
-  byId('adaptive-target-field').hidden = !adaptive
-  adaptiveTarget.disabled = fieldsLocked || !adaptive
+  renderBitrateControls()
+  syncWebcamFpsOptions()
   const copy2SdEl = byId('stream-copy2sd')
   if (copy2SdEl) { if (direct) copy2SdEl.checked = false; copy2SdEl.disabled = fieldsLocked || direct }
   if (direct || !canLookupWifi()) useKeychain.checked = false
@@ -465,7 +526,7 @@ function controlPermissions() {
       presetLabel.value = selectedPose?.label || ''
     }
   }
-  for (const el of document.querySelectorAll('button[data-dev-scope], button[data-preset-action], #camera-controls button, #camera-controls select, #ctrl-follow-speed') || []) {
+  for (const el of document.querySelectorAll('button[data-dev-scope], button[data-preset-action], #camera-controls button, #camera-controls select, #camera-controls input, #ctrl-follow-speed') || []) {
     if (el.dataset?.presetAction === 'goto') {
       const slot = el.dataset.presetSlot
       const has = savedPresets.has(slot)
@@ -1194,6 +1255,23 @@ const paramLabels = {
 }
 const initialSelectValues = new Map([...Object.values(cameraSelects), 'ctrl-follow-speed'].map(id => [id, byId(id)?.value]))
 let confirmedFollowSpeed = initialSelectValues.get('ctrl-follow-speed')
+const EV_STEPS = [-3, -2, -1.3, -1, -0.7, -0.3, 0, 0.3, 0.7, 1, 1.3, 2, 3]
+function formatEvLabel(v) {
+  if (!Number.isFinite(v)) return '0.0'
+  return (v > 0 ? '+' : '') + v.toFixed(1)
+}
+function syncEvSlider(evRaw) {
+  const slider = byId('ctrl-ev-slider'), out = byId('ctrl-ev-value')
+  const val = Number(evRaw)
+  if (!Number.isFinite(val)) return
+  let bestIdx = 6, bestDiff = Infinity
+  for (let i = 0; i < EV_STEPS.length; i++) {
+    const diff = Math.abs(EV_STEPS[i] - val)
+    if (diff < bestDiff) { bestDiff = diff; bestIdx = i }
+  }
+  if (slider) slider.value = String(bestIdx)
+  if (out) out.textContent = formatEvLabel(EV_STEPS[bestIdx])
+}
 function renderParameters(params = {}) {
   for (const [key, id] of Object.entries(cameraSelects)) {
     const field = byId(id)
@@ -1201,6 +1279,7 @@ function renderParameters(params = {}) {
     const value = key === 'ev' && Number.isFinite(params.ev)
       ? String(Math.round(params.ev * 10) / 10)
       : String(params[key] ?? initialSelectValues.get(id) ?? '')
+    if (key === 'ev') syncEvSlider(value)
     if (field.value === value) continue
     if (params[key] != null && field.options && !Array.from(field.options).some(o => o.value === value)) {
       const option = document.createElement('option')
@@ -1528,7 +1607,8 @@ function renderConnection(state) {
   }
   if (camEl) {
     if (webcam) {
-      const resLabel = Math.min(webcam.width, webcam.height) + 'p'
+      const shortEdge = Math.min(webcam.width, webcam.height)
+      const resLabel = shortEdge === 2160 ? '4K' : shortEdge + 'p'
       camEl.textContent = `${resLabel} · ${webcam.fps}fps` + (webcam.audio ? ' · 机身麦' : '')
       camEl.dataset.alarm = 'false'
     } else {
@@ -2021,14 +2101,10 @@ byId('connection-form').addEventListener('submit', async event => {
   const remember = access.wifiStore && !ap && !usb && !rememberWifi.disabled && rememberWifi.checked
   const resolutionVal = byId('resolution').value
   const fpsRaw = byId('stream-fps')?.value
-  const adaptiveOn = !usb && !ap && bitrate.value === 'auto'
-  const bitrateRaw = adaptiveOn ? adaptiveTarget.value : bitrate.value
+  const adaptiveOn = !usb && !ap && bitrateAdaptiveMode
+  const bitrateRaw = bitrate?.value
   const fpsVal = fpsRaw === '25' || fpsRaw === '30' ? Number(fpsRaw) : undefined
   const bitrateVal = bitrateRaw && Number.isInteger(Number(bitrateRaw)) ? Number(bitrateRaw) : undefined
-  if (adaptiveOn && bitrateVal === undefined) {
-    wizardNotice.textContent = '请选择自适应目标码率。'
-    return
-  }
   const copy2SdOn = !ap && !!byId('stream-copy2sd')?.checked
   const fields = webcam ? {
     generation:requestGeneration,networkMode:'usb_webcam',
@@ -2596,7 +2672,27 @@ byId('ctrl-shutter')?.addEventListener('change', event => {
   void sendDeviceControl({ scope: 'camera', shutterSpeed: event.target.value }, '快门 ' + event.target.value)
 })
 byId('ctrl-ev')?.addEventListener('change', event => {
+  syncEvSlider(event.target.value)
   void sendDeviceControl({ scope: 'camera', ev: Number(event.target.value) }, 'EV 补偿')
+})
+byId('ctrl-ev-slider')?.addEventListener('input', event => {
+  const v = EV_STEPS[Number(event.target.value)] ?? 0
+  const out = byId('ctrl-ev-value')
+  if (out) out.textContent = formatEvLabel(v)
+})
+byId('ctrl-ev-slider')?.addEventListener('change', event => {
+  const slider = byId('ctrl-ev-slider')
+  if (!slider || slider.disabled) return
+  const v = EV_STEPS[Number(event.target.value)] ?? 0
+  if (byId('ctrl-ev')) byId('ctrl-ev').value = String(v)
+  syncEvSlider(v)
+  void sendDeviceControl({ scope: 'camera', ev: v }, 'EV ' + formatEvLabel(v))
+})
+byId('ctrl-ev-reset')?.addEventListener('click', () => {
+  if (byId('ctrl-ev-reset')?.disabled) return
+  if (byId('ctrl-ev')) byId('ctrl-ev').value = '0'
+  syncEvSlider(0)
+  void sendDeviceControl({ scope: 'camera', ev: 0 }, 'EV 0.0')
 })
 byId('ctrl-iso')?.addEventListener('change', event => {
   const raw = event.target.value

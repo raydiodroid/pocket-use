@@ -207,7 +207,8 @@ export async function openWebcam(helper, profile, signal, spawnImpl=spawn) {
       const {event,protocol,...description} = msg
       if (event !== 'ready' || protocol !== 1 || !validWebcamInfo(description)) throw failure()
       if (description.audio !== audio) return finish('audio')
-      if (description.fps !== fps || Math.min(description.width,description.height)+'p' !== resolution)
+      const expectedShortEdge = resolution === '4k' ? 2160 : parseInt(resolution, 10)
+      if (description.fps !== fps || Math.min(description.width,description.height) !== expectedShortEdge)
         return finish('format')
       Object.freeze(description.controls)
       info = Object.freeze(description)

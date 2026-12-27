@@ -43,7 +43,9 @@ test('Webcam grants require a local worker and a dedicated wireless-free profile
     assert.equal(check(patch),null,Object.keys(patch)[0])
   const cfg={receiver:'',networkMode,ssid:'',password:'',resolution:'1080p',fps:25}
   validateStreamConfig(cfg)
-  for (const patch of [{receiver:'192.168.42.2'},{ssid:'wifi'},{fps:24},{bitrateKbps:2000},{resolution:'480p'},{copy2Sd:true}])
+  validateStreamConfig({...cfg,resolution:'4k',fps:30})
+  validateStreamConfig({...cfg,resolution:'1080p',fps:24})
+  for (const patch of [{receiver:'192.168.42.2'},{ssid:'wifi'},{fps:60},{resolution:'720p',fps:24},{bitrateKbps:2000},{resolution:'480p'},{copy2Sd:true}])
     assert.throws(()=>validateStreamConfig({...cfg,...patch}))
 })
 

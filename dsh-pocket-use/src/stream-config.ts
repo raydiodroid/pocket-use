@@ -13,15 +13,17 @@ export function directInterface(address:unknown, peer:unknown):boolean {
   return address.startsWith(prefix) && /^[1-9]\d{0,2}$/.test(octet) && Number(octet) <= 254
 }
 export type StreamResolution = '480p' | '720p' | '1080p'
+export type ConnectResolution = StreamResolution | '4k'
 export type StreamFps = 25 | 30
+export type ConnectFps = 24 | 25 | 30
 export interface StreamConfig {
   receiver: string
   ssid: string
   password: string
   networkMode?: NetworkMode
-  resolution: StreamResolution
+  resolution: ConnectResolution
   bitrateKbps?: number
-  fps?: StreamFps
+  fps?: ConnectFps
   bitrateAdaptive?: boolean
   copy2Sd?: boolean
   requireNewPair?: boolean
@@ -32,7 +34,8 @@ const text = new TextEncoder()
 // workbench sends an explicit rate and can recommend a different preset.
 const defaultBitrateKbps: Record<StreamResolution, number> = { '480p': 1500, '720p': 2000, '1080p': 4000 }
 export function targetBitrateKbps(c: StreamConfig): number {
-  return c.bitrateKbps === undefined ? defaultBitrateKbps[c.resolution] : c.bitrateKbps
+  if (c.bitrateKbps !== undefined) return c.bitrateKbps
+  return c.resolution === '4k' ? defaultBitrateKbps['1080p'] : defaultBitrateKbps[c.resolution]
 }
 
 export function validBitrateKbps(value: unknown): value is number {
@@ -43,8 +46,9 @@ export function validateStreamConfig(c: StreamConfig): void {
   if (c.networkMode === 'usb_webcam') {
     if (c.receiver !== '' || c.ssid !== '' || c.password !== '' || c.requireNewPair ||
         c.bitrateKbps !== undefined || c.copy2Sd || c.bitrateAdaptive ||
-        (c.resolution !== '720p' && c.resolution !== '1080p') ||
-        (c.fps !== undefined && c.fps !== 25 && c.fps !== 30)) throw Error('Invalid webcam configuration')
+        (c.resolution !== '720p' && c.resolution !== '1080p' && c.resolution !== '4k') ||
+        (c.fps !== undefined && c.fps !== 24 && c.fps !== 25 && c.fps !== 30) ||
+        (c.resolution === '720p' && c.fps === 24)) throw Error('Invalid webcam configuration')
     return
   }
   const address = typeof c.receiver === 'string' ? c.receiver.split('.') : []

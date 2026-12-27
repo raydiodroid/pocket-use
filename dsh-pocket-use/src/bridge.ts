@@ -64,7 +64,7 @@ export interface CropRegion {
 export type WebcamControl = {axis:'panTilt';pan:number;tilt:number} | {axis:'roll'|'zoom';value:number}
 export type WebcamReading = Readonly<{panArcsec?:number;tiltArcsec?:number;roll?:number;zoom?:number}>
 export type WebcamInfo = Readonly<{
-  width:number; height:number; fps:25|30; audio:boolean; controls:readonly WebcamControl['axis'][]
+  width:number; height:number; fps:24|25|30; audio:boolean; controls:readonly WebcamControl['axis'][]
   readback?:true
 }>
 export interface WebcamSource {

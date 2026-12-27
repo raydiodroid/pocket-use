@@ -54,9 +54,9 @@ export interface PanelConnectInput {
   useKeychainPassword?: boolean
   useSavedWifi?: boolean
   rememberWifi?: boolean
-  resolution: '480p' | '720p' | '1080p'
+  resolution: '480p' | '720p' | '1080p' | '4k'
   bitrateKbps?: number
-  fps?: 25 | 30
+  fps?: 24 | 25 | 30
   bitrateAdaptive?: boolean
   copy2Sd?: boolean
   controlRoute: 'ble' | 'sta' | 'uvc'

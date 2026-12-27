@@ -21,10 +21,11 @@ private struct WebcamSettings {
 
     init?(_ args: [String], readbackFlag: String? = nil) {
         guard args.count == 4, args[0] == "--pocket-use-webcam-v1",
-              ["720p", "1080p"].contains(args[1]), ["25", "30"].contains(args[2]),
+              ["720p", "1080p", "4k"].contains(args[1]), ["24", "25", "30"].contains(args[2]),
               ["audio", "silent"].contains(args[3]) else { return nil }
-        edge = args[1] == "720p" ? 1280 : 1920
-        fps = args[2] == "25" ? 25 : 30
+        if args[1] == "720p" && args[2] == "24" { return nil }
+        edge = args[1] == "720p" ? 1280 : args[1] == "1080p" ? 1920 : 3840
+        fps = args[2] == "24" ? 24 : args[2] == "25" ? 25 : 30
         audio = args[3] == "audio"
         readback = readbackFlag == "1"
     }
@@ -766,7 +767,7 @@ final class PocketWebcam: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func configureSession(camera: AVCaptureDevice, mic: AVCaptureDevice?) throws -> (AVCaptureDevice.Format, CMTime) {
-        let candidates = camera.formats.compactMap { format -> (AVCaptureDevice.Format, CMTime)? in
+        let allCandidates = camera.formats.compactMap { format -> (AVCaptureDevice.Format, CMTime)? in
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard settings.accepts(width:Int(dims.width), height:Int(dims.height)) else { return nil }
             for range in format.videoSupportedFrameRateRanges {
@@ -776,6 +777,12 @@ final class PocketWebcam: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             }
             return nil
         }
+        // Pocket 3 advertises both 420v (MJPEG-decoded) and 2vuy (non-streaming on macOS UVC).
+        // Prefer 420v/non-2vuy formats so 1080p and 4K never stall on a zero-frame 2vuy stream.
+        let non2vuy = allCandidates.filter {
+            CMFormatDescriptionGetMediaSubType($0.0.formatDescription) != kCVPixelFormatType_422YpCbCr8
+        }
+        let candidates = non2vuy.isEmpty ? allCandidates : non2vuy
         let active = camera.activeFormat
         let dimensions = CMVideoFormatDescriptionGetDimensions(active.formatDescription)
         let current = candidates.first { $0.0 == active }
@@ -866,15 +873,18 @@ final class PocketWebcam: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         } else if output === video {
             guard accept(pts, video:true), pipe.pending < 32768 else { return }
             do {
-                guard let image = sampleBuffer.imageBuffer,
-                      settings.accepts(width:CVPixelBufferGetWidth(image), height:CVPixelBufferGetHeight(image)) else {
-                    throw WebcamFault.format
+                guard let image = sampleBuffer.imageBuffer else { throw WebcamFault.format }
+                let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+                if !settings.accepts(width:w, height:h) {
+                    // During initial UVC format switch (e.g. 1080p -> 4K), macOS may deliver
+                    // a few transitional frames from the previous format before the new stream locks.
+                    if stream?.ready == true { throw WebcamFault.format }
+                    return
                 }
                 if stream?.ready != true && !startup.accept(pts:pts.seconds,
                     arrival:CMClockGetTime(CMClockGetHostTimeClock()).seconds, fps:settings.fps) { return }
                 guard let frame = WebcamSample.frame(image, context:ci) else { throw WebcamFault.format }
-                let events = try stream?.frame(frame, width:CVPixelBufferGetWidth(image),
-                                               height:CVPixelBufferGetHeight(image), pts:pts)
+                let events = try stream?.frame(frame, width:w, height:h, pts:pts)
                 for event in events ?? [] { pipe.send(event) }
             } catch { finish(.format) }
         }
@@ -1052,7 +1062,12 @@ extension PocketWebcam {
         precondition(!profile.readback && WebcamSettings(args, readbackFlag:"true")?.readback == false)
         precondition(!profile.audio && profile.fps == 25 && profile.accepts(width:1080,height:1920))
         precondition(profile.accepts(width:1920,height:1080) && !profile.accepts(width:1280,height:720))
-        precondition(WebcamSettings(["--pocket-use-webcam-v1","4k","30","audio"]) == nil)
+        guard let profile4k = WebcamSettings(["--pocket-use-webcam-v1","4k","30","audio"]) else { fatalError() }
+        precondition(profile4k.audio && profile4k.fps == 30 && profile4k.accepts(width:3840,height:2160))
+        guard let profile24 = WebcamSettings(["--pocket-use-webcam-v1","1080p","24","silent"]) else { fatalError() }
+        precondition(!profile24.audio && profile24.fps == 24 && profile24.accepts(width:1920,height:1080))
+        precondition(WebcamSettings(["--pocket-use-webcam-v1","720p","24","silent"]) == nil)
+        precondition(WebcamSettings(["--pocket-use-webcam-v1","4k","60","audio"]) == nil)
         precondition(WebcamSettings(["--pocket-use-webcam-v1","720p","60","silent"]) == nil)
         precondition(WebcamSettings(["--pocket-use-webcam-v1","720p","25","default"]) == nil)
         let profile30 = WebcamSettings(["--pocket-use-webcam-v1","720p","30","audio"])!
@@ -1061,7 +1076,7 @@ extension PocketWebcam {
         precondition(profile30.interval(shortest:uvc,longest:uvc) == uvc)
         precondition(profile30.interval(shortest:ntsc,longest:ntsc) == nil)
         precondition(profile.interval(shortest:uvc,longest:uvc) == nil)
-        for fps in [25,30] {
+        for fps in [24,25,30] {
             var gate = WebcamStartup()
             let dt = 1.0 / Double(fps)
             for i in 0...7 {
@@ -1070,7 +1085,7 @@ extension PocketWebcam {
             }
             precondition(!gate.accept(pts:1, arrival:1, fps:fps))
             precondition(!gate.accept(pts:1+dt, arrival:1.001, fps:fps))
-            let required = fps == 25 ? 12 : 15
+            let required = fps / 2
             for i in 1...required {
                 let pts = 1 + Double(i + 1) * dt
                 let arrival = 1.001 + Double(i) * dt

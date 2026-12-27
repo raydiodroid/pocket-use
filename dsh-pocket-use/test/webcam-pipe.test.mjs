@@ -139,6 +139,23 @@ test('native launch errors are sanitized; wrong wire version or mismatched captu
   await assert.rejects(duplicate.opening,{code:'WEBCAM_PROTOCOL'})
 })
 
+test('capture accepts 4K@30 and 1080p@24 profiles with matching ready dimensions',async t=>{
+  const f4k=begin(t,{resolution:'4k',fps:30,audio:false})
+  f4k.send({...ready,width:3840,height:2160,fps:30,audio:false})
+  const lease4k=await f4k.opening
+  assert.equal(lease4k.info.width,3840)
+  assert.equal(lease4k.info.height,2160)
+  assert.equal(lease4k.info.fps,30)
+  await lease4k.stop()
+
+  const f24=begin(t,{resolution:'1080p',fps:24,audio:false})
+  f24.send({...ready,width:1920,height:1080,fps:24,audio:false})
+  const lease24=await f24.opening
+  assert.equal(lease24.info.width,1920)
+  assert.equal(lease24.info.fps,24)
+  await lease24.stop()
+})
+
 test('an early exit drains only a bounded startup error, never a late ready lease',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   for (const packet of [{event:'error',code:'permission'},ready,undefined]) {

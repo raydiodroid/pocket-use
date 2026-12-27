@@ -294,10 +294,9 @@ test('panel /api/device-control validates steerCurve, joystick, stop_gimbal, and
   assert.ok(!html.includes('id="privacy-stage-btn"'), 'Must not render duplicate privacy pause button')
   assert.ok(!html.includes('id="model"'), 'Header must not show noisy model-unknown pill')
   assert.ok(!html.includes('id="dsh"'), 'Header must not show redundant DSH pill')
-  for (const id of ['id="preset-patrol"', 'id="camera-sync-params"', 'id="ctrl-shutter"', 'id="ctrl-iso-max"', 'id="btn-ae-lock"', 'id="btn-showcase"', 'id="camera-level"', 'id="adaptive-target"', 'value="auto"', 'id="stream-copy2sd"', 'value="6000"', 'id="preview-pin"']) {
+  for (const id of ['id="preset-patrol"', 'id="camera-sync-params"', 'id="ctrl-shutter"', 'id="ctrl-iso-max"', 'id="btn-ae-lock"', 'id="btn-showcase"', 'id="camera-level"', 'id="bitrate-mode-adaptive"', 'id="bitrate-mode-fixed"', 'id="ctrl-ev-slider"', 'id="stream-copy2sd"', 'max="20000"', 'value="4k"', 'id="preview-pin"']) {
     assert.ok(html.includes(id), `Expected T1/T2 control ${id} in web/index.html`)
   }
-  assert.ok(!html.includes('value="20000"'), 'Stream bitrate dropdown should omit >6 Mbps drop-prone presets')
   // Verify Sec-Fetch-Site: same-origin proxy POST is accepted on connectionPaths when Origin is absent,
   // while mismatched Origin or missing both Origin & Sec-Fetch-Site remain rejected (403).
   assert.equal((await panel.handleLoopback(new Request(origin + '/api/device-control', {
