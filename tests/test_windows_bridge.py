@@ -444,10 +444,13 @@ class WindowsBridgeTests(unittest.TestCase):
         end_seen = threading.Event()
         audio = None
         def check_emit(kind, data):
-            # Try non-blocking acquire from another thread to verify cv's underlying lock is free.
+            # Acquire from another thread with a short timeout: if the emitting
+            # thread holds audio.cv while waiting on t.join(), acquire times out
+            # (deadlock); transient grabs by the background play() thread clear
+            # immediately without flaking.
             acquired = []
             def probe():
-                ok = audio.cv.acquire(blocking=False)
+                ok = audio.cv.acquire(timeout=0.2)
                 if ok:
                     audio.cv.release()
                 acquired.append(ok)
