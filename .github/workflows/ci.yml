@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-offline:
+    name: Offline Tests & Docs Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run DUML and Python offline unit tests
+        run: |
+          python3 -B tools/duml.py
+          python3 -B -m unittest discover -s tests -v
+      - name: Build ESM and run Node unit tests
+        run: |
+          cd dsh-pocket-use
+          node build.mjs
+          node --test test/*.test.mjs
+      - name: Audit repository docs and links
+        run: python3 -B scripts/check_pocket_use_docs.py
