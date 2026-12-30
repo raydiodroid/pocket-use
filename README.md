@@ -8,7 +8,7 @@
 
 安装后，你常用的 AI（DeepSeek Harness、Codex、Antigravity、Claude、Cursor、Gemini CLI 等）可以在对话中直接读取相机的实时画面与机身麦克风收音，并自主控制三轴云台转动、目标跟随、变焦对焦和机身录卡；同时提供本机控制面板，方便你随时手动摇杆接管或一键暂停画面。
 
-[![GitHub Release](https://img.shields.io/github/v/release/raydiodroid/pocket-use?include_prereleases&style=flat-square&label=release&color=4D6BFE)](https://github.com/raydiodroid/pocket-use/releases) [![Downloads](https://img.shields.io/github/downloads/raydiodroid/pocket-use/total?style=flat-square&label=downloads&color=0ea5e9)](https://github.com/raydiodroid/pocket-use/releases) [![License](https://img.shields.io/github/license/raydiodroid/pocket-use?style=flat-square&color=10b981)](LICENSE) [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-339933?style=flat-square&logo=node.js&logoColor=white)](docs/INSTALL.md) [![GitHub Stars](https://img.shields.io/github/stars/raydiodroid/pocket-use?style=flat-square)](https://github.com/raydiodroid/pocket-use/stargazers)
+[![GitHub Release](https://img.shields.io/github/v/release/raydiodroid/PocketUse?include_prereleases&style=flat-square&label=release&color=4D6BFE)](https://github.com/raydiodroid/PocketUse/releases) [![Downloads](https://img.shields.io/github/downloads/raydiodroid/PocketUse/total?style=flat-square&label=downloads&color=0ea5e9)](https://github.com/raydiodroid/PocketUse/releases) [![License](https://img.shields.io/github/license/raydiodroid/PocketUse?style=flat-square&color=10b981)](LICENSE) [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-339933?style=flat-square&logo=node.js&logoColor=white)](docs/INSTALL.md) [![GitHub Stars](https://img.shields.io/github/stars/raydiodroid/PocketUse?style=flat-square)](https://github.com/raydiodroid/PocketUse/stargazers)
 
 **简体中文** · [English](README_EN.md)
 
@@ -28,8 +28,8 @@
 环境要求：**macOS** 或 **Windows**，已安装 `Node.js 22.13+`（源码构建时 macOS 需 `Swift CLI`，Windows 需 VS C++17 `cl.exe`）。
 
 ```sh
-git clone https://github.com/raydiodroid/pocket-use.git
-cd pocket-use
+git clone https://github.com/raydiodroid/PocketUse.git
+cd PocketUse
 node scripts/install.mjs --target auto
 ```
 
@@ -110,7 +110,7 @@ PocketUse 采用两层无环架构，兼顾跨平台零配置体验与严格的�
 ### 仓库结构
 
 ```text
-pocket-use/
+PocketUse/
 ├── dsh-pocket-use/   # 零依赖核心插件（纯 TS / 预构建 ESM / AI 工具集 / MCP Server / Web 控制台）
 ├── bridges/          # 平台原生硬件桥：apple/（macOS Swift）· windows/（WinRT + Media Foundation C++17）
 ├── scripts/          # 跨平台安装（install.mjs）、离线打包（package_pocket_use.py）与文档校验

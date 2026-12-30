@@ -88,9 +88,9 @@ export function stageNpmRelease(opts) {
   const sourceManifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'))
   const version = sourceManifest.version
   const mainName = opts.mainName || sourceManifest.name
-  const repoUrl = 'git+https://github.com/raydiodroid/pocket-use.git'
-  const homepageUrl = 'https://github.com/raydiodroid/pocket-use#readme'
-  const bugsUrl = 'https://github.com/raydiodroid/pocket-use/issues'
+  const repoUrl = 'git+https://github.com/raydiodroid/PocketUse.git'
+  const homepageUrl = 'https://github.com/raydiodroid/PocketUse#readme'
+  const bugsUrl = 'https://github.com/raydiodroid/PocketUse/issues'
 
   mkdirSync(opts.outDir, { recursive: true })
 

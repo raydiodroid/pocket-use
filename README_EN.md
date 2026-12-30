@@ -8,7 +8,7 @@
 
 Once installed, your AI client (DeepSeek Harness, Codex, Antigravity, Claude, Cursor, Gemini CLI, etc.) can capture live camera views, listen through the onboard microphone, steer the 3-axis gimbal, lock ActiveTrack subject tracking, and adjust zoom, focus, exposure, and microSD recording right from chat — while a built-in local console lets you take over manually with a virtual joystick or pause media sharing in one click.
 
-[![GitHub Release](https://img.shields.io/github/v/release/raydiodroid/pocket-use?include_prereleases&style=flat-square&label=release&color=4D6BFE)](https://github.com/raydiodroid/pocket-use/releases) [![Downloads](https://img.shields.io/github/downloads/raydiodroid/pocket-use/total?style=flat-square&label=downloads&color=0ea5e9)](https://github.com/raydiodroid/pocket-use/releases) [![License](https://img.shields.io/github/license/raydiodroid/pocket-use?style=flat-square&color=10b981)](LICENSE) [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-339933?style=flat-square&logo=node.js&logoColor=white)](docs/INSTALL.md) [![GitHub Stars](https://img.shields.io/github/stars/raydiodroid/pocket-use?style=flat-square)](https://github.com/raydiodroid/pocket-use/stargazers)
+[![GitHub Release](https://img.shields.io/github/v/release/raydiodroid/PocketUse?include_prereleases&style=flat-square&label=release&color=4D6BFE)](https://github.com/raydiodroid/PocketUse/releases) [![Downloads](https://img.shields.io/github/downloads/raydiodroid/PocketUse/total?style=flat-square&label=downloads&color=0ea5e9)](https://github.com/raydiodroid/PocketUse/releases) [![License](https://img.shields.io/github/license/raydiodroid/PocketUse?style=flat-square&color=10b981)](LICENSE) [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-339933?style=flat-square&logo=node.js&logoColor=white)](docs/INSTALL.md) [![GitHub Stars](https://img.shields.io/github/stars/raydiodroid/PocketUse?style=flat-square)](https://github.com/raydiodroid/PocketUse/stargazers)
 
 [简体中文](README.md) · **English**
 
@@ -28,8 +28,8 @@ Once installed, your AI client (DeepSeek Harness, Codex, Antigravity, Claude, Cu
 Requirements: **macOS** or **Windows** with `Node.js 22.13+` (source builds use `Swift CLI` on macOS or VS C++17 `cl.exe` on Windows).
 
 ```sh
-git clone https://github.com/raydiodroid/pocket-use.git
-cd pocket-use
+git clone https://github.com/raydiodroid/PocketUse.git
+cd PocketUse
 node scripts/install.mjs --target auto
 ```
 
@@ -110,7 +110,7 @@ PocketUse uses a two-layer acyclic architecture built for zero-setup portability
 ### Repository Layout
 
 ```text
-pocket-use/
+PocketUse/
 ├── dsh-pocket-use/   # Zero-dep core plugin (Pure TS / prebuilt ESM / AI tools / MCP Server / Web Console)
 ├── bridges/          # Native hardware bridges: apple/ (macOS Swift) · windows/ (WinRT + Media Foundation C++17)
 ├── scripts/          # Cross-platform installer (install.mjs), packager (package_pocket_use.py) & doc checker

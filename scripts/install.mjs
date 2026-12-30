@@ -177,7 +177,7 @@ export function buildAntigravityPluginManifest(version = '0.1.0') {
     displayName: 'PocketUse',
     version,
     description: 'Wireless Pocket camera vision, audio, ActiveTrack 6.0, and 3-axis gimbal perception & control MCP plugin with side-pane console.',
-    repository: 'https://github.com/raydiodroid/pocket-use',
+    repository: 'https://github.com/raydiodroid/PocketUse',
     suggestedPrompts: [
       'Open the PocketUse console and connect my Pocket 3',
       'Look through Pocket 3 and describe what is in front of the camera',

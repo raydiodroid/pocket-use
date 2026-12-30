@@ -13,8 +13,8 @@ PocketUse 通过纯 ESM 核心（`dsh-pocket-use`）与单文件平台原生桥�
 仓库内置零依赖跨平台脚本 [scripts/install.mjs](../scripts/install.mjs)，负责构建 ESM 核心、编译本机原生桥并注册到目标宿主：
 
 ```sh
-git clone https://github.com/raydiodroid/pocket-use.git
-cd pocket-use
+git clone https://github.com/raydiodroid/PocketUse.git
+cd PocketUse
 
 # 自动检测本机已安装的宿主并完成构建与注册（加 --dry-run 可先预览）
 node scripts/install.mjs --target auto
@@ -80,13 +80,13 @@ dsh plugin --profile desktop add ./outputs/release/dsh-pocket-use-0.1.0.tgz
 
 ```sh
 # Claude Code
-claude mcp add -s user pocket-use -- node /abs/path/to/pocket-use/dsh-pocket-use/bin/pocket-use-mcp.mjs
+claude mcp add -s user pocket-use -- node /abs/path/to/PocketUse/dsh-pocket-use/bin/pocket-use-mcp.mjs
 
 # Codex (CLI / Desktop)
-codex mcp add pocket-use -- /abs/path/to/node /abs/path/to/pocket-use/dsh-pocket-use/bin/pocket-use-mcp.mjs --codex-sidebar
+codex mcp add pocket-use -- /abs/path/to/node /abs/path/to/PocketUse/dsh-pocket-use/bin/pocket-use-mcp.mjs --codex-sidebar
 
 # Gemini CLI
-gemini mcp add -s user pocket-use -- node /abs/path/to/pocket-use/dsh-pocket-use/bin/pocket-use-mcp.mjs
+gemini mcp add -s user pocket-use -- node /abs/path/to/PocketUse/dsh-pocket-use/bin/pocket-use-mcp.mjs
 ```
 
 ### 通用 JSON 配置（Antigravity / Cursor / Claude Desktop）
@@ -100,7 +100,7 @@ gemini mcp add -s user pocket-use -- node /abs/path/to/pocket-use/dsh-pocket-use
   "mcpServers": {
     "pocket-use": {
       "command": "node",
-      "args": ["/abs/path/to/pocket-use/dsh-pocket-use/bin/pocket-use-mcp.mjs"]
+      "args": ["/abs/path/to/PocketUse/dsh-pocket-use/bin/pocket-use-mcp.mjs"]
     }
   }
 }
@@ -113,7 +113,7 @@ gemini mcp add -s user pocket-use -- node /abs/path/to/pocket-use/dsh-pocket-use
 ```toml
 [mcp_servers.pocket-use]
 command = "/abs/path/to/node"
-args = ["/abs/path/to/pocket-use/dsh-pocket-use/bin/pocket-use-mcp.mjs", "--codex-sidebar"]
+args = ["/abs/path/to/PocketUse/dsh-pocket-use/bin/pocket-use-mcp.mjs", "--codex-sidebar"]
 ```
 
 将示例中的两个绝对路径替换为本机路径。侧栏模式下，`pocket_console` 提供面板入口与连接状态。
